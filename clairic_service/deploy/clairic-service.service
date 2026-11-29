@@ -27,6 +27,8 @@ User=__USER__
 WorkingDirectory=__REPO_DIR__
 
 # CLAIRIC_API_KEY and the CLAIRIC_* settings. Keep it chmod 600: it holds the key.
+# CLAIRIC_PREFIX_REUSE=1 there prefills an image/PDF prefix once per request
+# instead of once per pass (README: Behaviour).
 EnvironmentFile=__ENV_FILE__
 Environment=CUDA_VISIBLE_DEVICES=__GPU__
 Environment=HF_HOME=__HF_HOME__
