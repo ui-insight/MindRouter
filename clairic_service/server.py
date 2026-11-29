@@ -41,6 +41,10 @@ exception's text (which can quote them). Failures log their type only.
 
 The model is reached through ``MODEL_FACTORY`` so the unit tests can run the
 whole server with no GPU and no torch.
+
+With ``CLAIRIC_PREFIX_REUSE=1`` the passes of an image or PDF request prefill
+the media they share once instead of once per pass (``prefix_reuse.py``);
+text requests are unchanged. ``/health`` (with the key) reports its counters.
 """
 
 # No `from __future__ import annotations` here: the route handlers are defined
@@ -121,6 +125,11 @@ class ServiceConfig:
     # Cap this process's share of the GPU (torch.cuda.set_per_process_memory_fraction).
     # Unset on a card of its own; set it when the card is shared.
     memory_fraction: Optional[float] = None
+    # Prefill the image/PDF tokens a request's passes share once instead of once per
+    # pass (prefix_reuse.py). Off unless CLAIRIC_PREFIX_REUSE=1.
+    prefix_reuse: bool = False
+    # Cached tokens (rows x longest prompt) one decode batch may hold on that path.
+    prefix_kv_tokens: int = 262_144
 
     @classmethod
     def from_env(cls) -> "ServiceConfig":
@@ -138,6 +147,8 @@ class ServiceConfig:
             queue_timeout=float(_env_int("CLAIRIC_QUEUE_TIMEOUT", int(cls.queue_timeout), 0)),
             max_body_bytes=_env_int("CLAIRIC_MAX_BODY_BYTES", cls.max_body_bytes, 1024),
             memory_fraction=_env_fraction("CLAIRIC_MEMORY_FRACTION"),
+            prefix_reuse=os.environ.get("CLAIRIC_PREFIX_REUSE", "") == "1",
+            prefix_kv_tokens=_env_int("CLAIRIC_PREFIX_KV_TOKENS", cls.prefix_kv_tokens, 4096),
         )
 
 
@@ -234,6 +245,18 @@ class ClairicEngine:
         self._queue_full = ClairQueueFull
         self.model, self.processor = load_release_model(path, device=config.device, max_length=config.max_length)
         self.device = str(getattr(self.model, "device", config.device))
+        self._prefix_requested = config.prefix_reuse
+        self.prefix_reuse = None
+        if config.prefix_reuse:
+            from .prefix_reuse import install
+
+            # None (and the runtime untouched) if the runtime lacks anything the path needs.
+            self.prefix_reuse = install(self.model, kv_token_budget=config.prefix_kv_tokens)
+
+    def prefix_reuse_stats(self) -> Dict[str, Any]:
+        if self.prefix_reuse is None:
+            return {"enabled": False, "requested": self._prefix_requested}
+        return self.prefix_reuse.stats()
 
     async def predict(self, body: Dict[str, Any]) -> Dict[str, Any]:
         try:
@@ -393,10 +416,17 @@ def create_app(config: ServiceConfig):
                 memory = engine.memory()
             except Exception:
                 memory = {}
+        prefix_reuse: Dict[str, Any] = {"enabled": False, "requested": config.prefix_reuse}
+        if engine is not None and hasattr(engine, "prefix_reuse_stats"):
+            try:
+                prefix_reuse = engine.prefix_reuse_stats()
+            except Exception:
+                pass
         return {"status": status, "model": config.served_name, "source": config.model,
                 "revision": getattr(engine, "revision", None), "device": getattr(engine, "device", None),
                 "max_length": config.max_length, "max_queue": config.max_queue,
-                "running": gate.running, "waiting": gate.waiting, "memory": memory, "stats": stats.as_dict()}
+                "running": gate.running, "waiting": gate.waiting, "memory": memory, "stats": stats.as_dict(),
+                "prefix_reuse": prefix_reuse}
 
     @app.get("/v1/models")
     async def models(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
