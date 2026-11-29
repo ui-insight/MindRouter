@@ -59,7 +59,7 @@ from backend.app.services.extract import (
     resolve_name,
 )
 from backend.app.services.extract.upstream import remap_spans, strip_diagnostics
-from backend.app.services.extract.wire import ExtractWire, field_text, validate_extract
+from backend.app.services.extract.wire import ExtractWire, field_text, redact_fields, validate_extract
 
 logger = get_logger(__name__)
 
@@ -260,41 +260,47 @@ async def extract(
     request_started = time.perf_counter()
     shape = _shape(wire, requested)
 
-    # --- DLP on the caller's own text (state, field text, PDF text layer) ---
-    pdf_text, pdf_unreadable = (await systemone_dlp.pdf_text(wire.document_bytes)) if wire.document_bytes else ("", 0)
-    input_text = systemone_dlp.scan_text([wire.state, *field_text(wire.fields), pdf_text])
-    # Pictures the scanners cannot read: images, and PDFs without a text layer.
-    # For those the extracted values are scanned instead, after the answer.
-    unscanned_media = len(wire.images) + pdf_unreadable
-    if unscanned_media:
-        shape["dlp_unscanned_media"] = unscanned_media
-    screening = await systemone_dlp.screen(db, input_text)
-    if screening is not None and screening.block is not None:
-        await _record_blocked(db, user, api_key, request, endpoint, name, shape, screening.block,
-                              where="input", alert_text=input_text)
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
-                            detail=systemone_dlp.blocked_detail(screening.block, ["state"]))
-    redactions = screening.redactions if screening is not None else []
-    upstream_state, upstream_fields, segments = wire.state, wire.fields, []
-    if redactions:
-        upstream_state, segments = systemone_dlp.redact_with_map(wire.state, redactions)
-        upstream_fields = systemone_dlp.redact_value(wire.fields, redactions)
-        shape["dlp"] = "redacted"
-    payload = wire.payload(state=upstream_state, fields=upstream_fields)
-    field_names = list(wire.fields)
-
     fallback: dict | None = None
     try:
         target = await _prepare(name, **ctx)
     except _Unavailable as unavailable:
+        # Known to be down before any work is done: go straight to the alternative.
         target = await _prepare_fallback(name, **ctx)
         if target is None:
             raise HTTPException(unavailable.status_code, detail=unavailable.detail, headers=unavailable.headers) from None
         fallback = {"requested": name, "reason": unavailable.reason}
 
-    # Quota + RPM BEFORE any GPU work.
+    # Quota + RPM BEFORE any GPU work, and before PDFs are parsed for DLP.
     await _check_quota(db, user, api_key)
     backend = get_extract_backend()
+
+    # --- DLP on the caller's own text (state, field text, PDF text layer) ---
+    # Images and PDF pages reach the model as pictures, which cannot be masked.
+    # So whenever media are present, the values extracted from them are scanned
+    # (and masked) too, after the answer.
+    media = bool(wire.images or wire.documents)
+    dlp_on = await systemone_dlp.dlp_enabled(db)
+    input_text, redactions, segments = "", [], []
+    upstream_state, upstream_fields = wire.state, wire.fields
+    if dlp_on:
+        pdf_text, pdf_unreadable = (
+            (await systemone_dlp.pdf_text(wire.document_bytes)) if wire.document_bytes else ("", 0))
+        input_text = systemone_dlp.scan_text([wire.state, *field_text(wire.fields), pdf_text])
+        if wire.images or pdf_unreadable:
+            shape["dlp_unscanned_media"] = len(wire.images) + pdf_unreadable
+        screening = await systemone_dlp.screen(db, input_text)
+        if screening is not None and screening.block is not None:
+            await _record_blocked(db, user, api_key, request, endpoint, target.name, shape, screening.block,
+                                  where="input", alert_text=input_text)
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                detail=systemone_dlp.blocked_detail(screening.block, ["state"]))
+        redactions = screening.redactions if screening is not None else []
+    if redactions:
+        upstream_state, segments = systemone_dlp.redact_with_map(wire.state, redactions)
+        upstream_fields = redact_fields(wire.fields, lambda text: systemone_dlp.redact_with_map(text, redactions)[0])
+        shape["dlp"] = "redacted"
+    payload = wire.payload(state=upstream_state, fields=upstream_fields)
+    field_names = list(wire.fields)
 
     async def attempt(target: _Target, fallback: dict | None):
         db_request = await crud.create_request(
@@ -362,83 +368,114 @@ async def extract(
         logger.warning("extract_fallback", requested=fallback["requested"], answered_by=target.name,
                        reason=fallback["reason"])
 
-    answers = answered.answers
-    if segments:
-        # Spans point into the redacted text the model saw; give the caller's own offsets.
-        mapper = systemone_dlp.offset_mapper(segments)
-        answers = {fname: remap_spans(answer, mapper) for fname, answer in answers.items()}
-    dlp_meta: dict[str, Any] | None = (
-        {"action": "redacted", "categories": sorted({c for _, c in redactions})} if redactions else None
-    )
-
-    # --- DLP on the output, standing in for what the scanners could not read ---
-    output_text = systemone_dlp.answer_text(answers) if unscanned_media else ""
-    if output_text:
-        output_screening = await systemone_dlp.screen(db, output_text)
-        if output_screening is not None and output_screening.block is not None:
-            block = systemone_dlp.as_response_block(output_screening.block)
-            # The model has answered; like a blocked chat response, it is recorded
-            # as failed and not charged.
-            await _record_failure(db, db_request.id,
-                                  f"Response blocked by DLP policy ({block.severity}): {', '.join(block.categories)}",
-                                  "422")
-            await systemone_dlp.queue_alert(db, db_request.id, systemone_dlp.scan_text([input_text, output_text]))
-            EXTRACT_REQUESTS.labels(target.name, backend.name, "blocked").inc()
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
-                                detail=systemone_dlp.blocked_detail(block, ["images"]))
-        if output_screening is not None and output_screening.redactions:
-            answers = systemone_dlp.redact_answers(answers, output_screening.redactions)
-            categories = set(dlp_meta["categories"]) if dlp_meta else set()
-            categories |= {c for _, c in output_screening.redactions}
-            dlp_meta = {"action": "redacted", "categories": sorted(categories)}
-
-    if not cfg["diagnostics"]:
-        answers = {fname: strip_diagnostics(answer) for fname, answer in answers.items()}
-    latency_ms = int((time.perf_counter() - request_started) * 1000)
-    usage = dict(answered.usage)
-    usage.setdefault("input_tokens", 0)
-    usage.setdefault("output_tokens", 0)
-    payload_out: dict[str, Any] = {
-        "model": target.name,
-        "answers": answers,
-        "truncated": answered.truncated,
-        "usage": usage,
-    }
-    if answered.state_text is not None:
-        payload_out["state_text"] = answered.state_text
-    payload_out["id"] = request_id
-    metadata: dict[str, Any] = {"backend": backend.name, "upstream_model": answered.upstream_model,
-                                "seconds": round(latency_ms / 1000.0, 3)}
-    if fallback:
-        metadata["fallback"] = dict(fallback)
-    if dlp_meta:
-        metadata["dlp"] = dlp_meta
-    payload_out["metadata"] = metadata
-
-    # MindRouter's usual rule: every token processed is charged, input and output.
-    token_cost = answered.input_tokens + answered.output_tokens
+    # From here until the completion is committed the row is PROCESSING; a
+    # cancellation (the client left during the output scan) must close it.
+    recorded = False
     try:
-        await crud.update_request_completed(
-            db, db_request.id,
-            prompt_tokens=answered.input_tokens,
-            completion_tokens=answered.output_tokens,
-            tokens_estimated=False,
-            backend_id=target.monitor_id,
+        answers = answered.answers
+        mapper = systemone_dlp.offset_mapper(segments) if segments else None
+        if mapper is not None:
+            # Spans point into the redacted text the model saw; give the caller's own offsets.
+            answers = {fname: remap_spans(answer, mapper) for fname, answer in answers.items()}
+        dlp_meta: dict[str, Any] | None = (
+            {"action": "redacted", "categories": sorted({c for _, c in redactions})} if redactions else None
         )
-        await crud.update_quota_usage(db, user.id, token_cost)
-        await db.commit()
-    except Exception as e:
-        logger.error("extract_completion_failed", model=target.name, error_type=type(e).__name__)
-        await _record_failure(db, db_request.id, f"internal error: {type(e).__name__}", "500")
-        EXTRACT_REQUESTS.labels(target.name, backend.name, "error").inc()
-        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail="extraction request failed") from None
+        if redactions and media:
+            # A value read from a picture that matches a finding in the text is masked too.
+            answers = systemone_dlp.redact_answers(answers, redactions)
+
+        # --- DLP on the output, standing in for the pictures the scanners cannot read ---
+        output_text = systemone_dlp.answer_text(answers) if dlp_on and media else ""
+        if output_text:
+            output_screening = await systemone_dlp.screen(db, output_text)
+            if output_screening is not None and output_screening.block is not None:
+                block = systemone_dlp.as_response_block(output_screening.block)
+                # The model has answered; like a blocked chat response, it is recorded
+                # as failed and not charged.
+                await _record_failure(
+                    db, db_request.id,
+                    f"Response blocked by DLP policy ({block.severity}): {', '.join(block.categories)}", "422")
+                recorded = True
+                await systemone_dlp.queue_alert(db, db_request.id, systemone_dlp.scan_text([input_text, output_text]))
+                EXTRACT_REQUESTS.labels(target.name, backend.name, "blocked").inc()
+                raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                    detail=systemone_dlp.blocked_detail(
+                                        block, ["images"] if wire.images else ["documents"]))
+            if output_screening is not None and output_screening.redactions:
+                answers = systemone_dlp.redact_answers(answers, output_screening.redactions)
+                categories = set(dlp_meta["categories"]) if dlp_meta else set()
+                categories |= {c for _, c in output_screening.redactions}
+                dlp_meta = {"action": "redacted", "categories": sorted(categories)}
+
+        state_text = answered.state_text
+        if state_text is not None and mapper is not None:
+            # ``state_text`` is the (redacted) text the model read; spans now point into
+            # the caller's original state, so give that back, or as much of it as was read.
+            if state_text == upstream_state:
+                state_text = wire.state
+            elif upstream_state.startswith(state_text) and mapper(len(state_text)) is not None:
+                state_text = wire.state[:mapper(len(state_text))]
+            else:
+                state_text = None
+
+        if not cfg["diagnostics"]:
+            answers = {fname: strip_diagnostics(answer) for fname, answer in answers.items()}
+        latency_ms = int((time.perf_counter() - request_started) * 1000)
+        usage = dict(answered.usage)
+        usage.setdefault("input_tokens", 0)
+        usage.setdefault("output_tokens", 0)
+        payload_out: dict[str, Any] = {
+            "model": target.name,
+            "answers": answers,
+            "truncated": answered.truncated,
+            "usage": usage,
+        }
+        if state_text is not None:
+            payload_out["state_text"] = state_text
+        payload_out["id"] = request_id
+        metadata: dict[str, Any] = {"backend": backend.name, "upstream_model": answered.upstream_model,
+                                    "seconds": round(latency_ms / 1000.0, 3)}
+        if fallback:
+            metadata["fallback"] = dict(fallback)
+        if dlp_meta:
+            metadata["dlp"] = dlp_meta
+        payload_out["metadata"] = metadata
+
+        # MindRouter's usual rule: input and output tokens, with what the server read
+        # from its prefix cache charged once (the state and images, not once per
+        # field task). The audit row records everything it processed.
+        token_cost = answered.billable_input + answered.output_tokens
+        try:
+            await crud.update_request_completed(
+                db, db_request.id,
+                prompt_tokens=answered.input_tokens,
+                completion_tokens=answered.output_tokens,
+                tokens_estimated=False,
+                backend_id=target.monitor_id,
+            )
+            await crud.update_quota_usage(db, user.id, token_cost)
+            await db.commit()
+            recorded = True
+        except Exception as e:
+            logger.error("extract_completion_failed", model=target.name, error_type=type(e).__name__)
+            await _record_failure(db, db_request.id, f"internal error: {type(e).__name__}", "500")
+            recorded = True
+            EXTRACT_REQUESTS.labels(target.name, backend.name, "error").inc()
+            raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail="extraction request failed") from None
+    except asyncio.CancelledError:
+        if not recorded:
+            await asyncio.shield(_record_failure(db, db_request.id, "cancelled before the answer was recorded", "499"))
+            EXTRACT_REQUESTS.labels(target.name, backend.name, "error").inc()
+        raise
+
     try:
         await crud.incr_quota_redis(user.id, token_cost)
     except Exception:
         logger.warning("extract_quota_redis_failed", user_id=user.id)
 
     # The alert path sees what was scanned inline, plus the output it stood in for.
-    await systemone_dlp.queue_alert(db, db_request.id, systemone_dlp.scan_text([input_text, output_text]))
+    if dlp_on:
+        await systemone_dlp.queue_alert(db, db_request.id, systemone_dlp.scan_text([input_text, output_text]))
 
     EXTRACT_REQUESTS.labels(target.name, backend.name, "ok").inc()
     EXTRACT_LATENCY.labels(target.name).observe(latency_ms / 1000.0)
@@ -454,7 +491,6 @@ async def extract(
     )
     response.headers[REQUEST_ID_HEADER] = request_id
     return payload_out
-
 
 async def _record_blocked(db, user, api_key, request, endpoint, model, shape, block, *, where, alert_text) -> None:
     """Audit a request DLP refused before any model saw it, and alert on it."""

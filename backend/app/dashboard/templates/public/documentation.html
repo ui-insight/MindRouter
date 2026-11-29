@@ -2475,9 +2475,9 @@ with TypeSafeClient() as client:
 
                 <h3>Metering, Privacy and DLP</h3>
                 <ul>
-                    <li>Each request is recorded and charged against your token quota: input and output tokens. A failed or blocked request is charged nothing.</li>
+                    <li>Each request is recorded and charged against your token quota: input and output tokens, with the content (state and images) counted once rather than once per field. A failed or blocked request is charged nothing.</li>
                     <li><strong>The state, field names, instructions, images and documents are never stored or logged.</strong> The audit record keeps only the request's shape: number and types of fields, the state's length, the numbers of images and documents.</li>
-                    <li>Requests go through the site's <a href="#dlp-actions">DLP policy</a>: the state, the fields' instructions and options and the text inside PDFs are scanned. <em>Block</em> refuses the request before any model runs; <em>Redact</em> masks the values before the model sees them, and spans still point into your original text; the response's <code>metadata.dlp</code> says what was masked. Images (and scanned PDFs, which have no text to read) cannot be scanned, so for those requests the <em>extracted values</em> are scanned instead, and a block withholds the answer.</li>
+                    <li>Requests go through the site's <a href="#dlp-actions">DLP policy</a>: the state, the fields' instructions and options and the text inside PDFs are scanned. <em>Block</em> refuses the request before any model runs; <em>Redact</em> masks the values before the model sees them, spans still point into your original text, and the response's <code>metadata.dlp</code> says what was masked. Images and PDF pages reach the model as pictures, which cannot be masked, so whenever a request carries images or documents the <em>extracted values</em> are scanned too: a block withholds the answer, a redaction masks the values.</li>
                 </ul>
 
                 <h3>Administration</h3>

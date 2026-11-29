@@ -30,12 +30,13 @@ from __future__ import annotations
 import base64
 import binascii
 import datetime
+import io
 import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from backend.app.services.decisions.images import MAX_IMAGES, ImageError, normalize_images
+from backend.app.services.decisions.images import MAX_IMAGE_BYTES, MAX_IMAGES, ImageError, normalize_images
 from backend.app.services.decisions.systemone import SystemOneValidationError
 
 REQUEST_KEYS = ("model", "state", "fields", "images", "documents", "reference_date", "options")
@@ -50,6 +51,10 @@ MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
 MAX_MEDIA_BYTES = 8 * 1024 * 1024   # images + documents, decoded
 MAX_DOCUMENT_CHARS = int((MAX_DOCUMENT_BYTES + 2) // 3 * 4 * 1.05) + 16
 ROTATIONS = (0, 90, 180, 270)
+# Nesting deeper than this is refused (422) before anything walks or renders
+# it: JSON parses thousands of levels, Python recursion stops near 1,000.
+MAX_FIELD_DEPTH = 32
+MAX_STATE_DEPTH = 64
 _PDF_DATA_URL = re.compile(r"^data:application/pdf;base64,(?P<data>.*)$", re.IGNORECASE | re.DOTALL)
 _WHITESPACE = str.maketrans("", "", " \t\r\n")
 
@@ -108,7 +113,12 @@ def validate_extract(body: Any, *, max_state_chars: int, max_fields: int) -> Ext
     raw_state = body.get("state", "")
     if not isinstance(raw_state, (str, dict, list)):
         raise _err(["state"], "state must be text, an object or an array")
-    state = render_state(raw_state)
+    if not isinstance(raw_state, str) and _depth(raw_state, MAX_STATE_DEPTH) > MAX_STATE_DEPTH:
+        raise _err(["state"], f"state nests deeper than {MAX_STATE_DEPTH} levels")
+    try:
+        state = render_state(raw_state)
+    except (TypeError, ValueError):
+        raise _err(["state"], "state must be JSON") from None
     if len(state) > max_state_chars:
         raise _err(["state"], f"state exceeds {max_state_chars} characters on this server")
 
@@ -134,6 +144,8 @@ def _fields(raw: Any, max_fields: int) -> dict[str, dict[str, Any]]:
         raise _err(["fields"], "fields must be an object that declares at least one field")
     if len(raw) > max_fields:
         raise _err(["fields"], f"at most {max_fields} fields per request on this server")
+    if _depth(raw, MAX_FIELD_DEPTH + 1) > MAX_FIELD_DEPTH + 1:
+        raise _err(["fields"], f"field specifications nest deeper than {MAX_FIELD_DEPTH} levels")
     for name, spec in raw.items():
         if not isinstance(name, str) or not FIELD_NAME.match(name):
             raise _err(["fields", str(name)[:64]],
@@ -143,9 +155,10 @@ def _fields(raw: Any, max_fields: int) -> dict[str, dict[str, Any]]:
         if spec.get("type") not in FIELD_TYPES:
             raise _err(["fields", name, "type"], f"type must be one of: {', '.join(FIELD_TYPES)}")
     try:
-        size = len(json.dumps(raw, ensure_ascii=False))
+        # allow_nan=False: NaN / Infinity are not JSON, and the body sent upstream refuses them.
+        size = len(json.dumps(raw, ensure_ascii=False, allow_nan=False))
     except (TypeError, ValueError):
-        raise _err(["fields"], "fields must be JSON") from None
+        raise _err(["fields"], "fields must be JSON (no NaN or Infinity)") from None
     if size > MAX_FIELDS_CHARS:
         raise _err(["fields"], f"fields exceed {MAX_FIELDS_CHARS} characters in total")
     return raw
@@ -163,7 +176,7 @@ def _images(raw: Any) -> tuple[list[Any], int]:
     for index, item in enumerate(raw):
         if isinstance(item, dict) and "rotation" in item:
             rotation = item["rotation"]
-            if isinstance(rotation, bool) or rotation not in ROTATIONS:
+            if type(rotation) is not int or rotation not in ROTATIONS:      # 90.0 is refused, as Clairic does
                 raise _err(["images", index, "rotation"], "rotation must be 0, 90, 180 or 270 clockwise degrees")
             rotations[index] = rotation
             item = {k: v for k, v in item.items() if k != "rotation"}
@@ -176,6 +189,11 @@ def _images(raw: Any) -> tuple[list[Any], int]:
     total = 0
     for index, url in enumerate(urls):
         head, _, data = url.partition(",")
+        if head == "data:image/jpeg;base64":
+            plain = _plain_jpeg(base64.b64decode(data), index)
+            if plain is not None:
+                data = base64.b64encode(plain).decode("ascii")
+                url = f"{head},{data}"
         total += len(data) * 3 // 4
         if index in rotations:
             out.append({"content_type": head[len("data:"):-len(";base64")], "base64": data,
@@ -183,6 +201,41 @@ def _images(raw: Any) -> tuple[list[Any], int]:
         else:
             out.append(url)
     return out, total
+
+
+def _depth(value: Any, limit: int) -> int:
+    """Nesting depth of a JSON value, counted without recursion and only as
+    far as ``limit + 1`` (enough to know it is too deep)."""
+    deepest = 0
+    stack = [(value, 1)]
+    while stack:
+        item, level = stack.pop()
+        if isinstance(item, (dict, list)):
+            deepest = max(deepest, level)
+            if deepest > limit:
+                return deepest
+            children = item.values() if isinstance(item, dict) else item
+            stack.extend((child, level + 1) for child in children)
+    return deepest
+
+
+def _plain_jpeg(data: bytes, index: int) -> bytes | None:
+    """A multi-picture JPEG (MPO, written by some phone cameras) as a plain
+    JPEG of its first picture, EXIF kept; None for an ordinary JPEG. The
+    gateway accepts MPO as image/jpeg, but Clairic's runtime refuses it."""
+    from PIL import Image
+
+    with Image.open(io.BytesIO(data), formats=["JPEG"]) as image:
+        if image.format != "MPO":
+            return None
+        image.seek(0)
+        exif = image.info.get("exif", b"")
+        buffer = io.BytesIO()
+        image.convert("RGB").save(buffer, format="JPEG", quality=95, exif=exif)
+    plain = buffer.getvalue()
+    if len(plain) > MAX_IMAGE_BYTES:
+        raise _err(["images", index], f"image exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MiB as a plain JPEG")
+    return plain
 
 
 def _documents(raw: Any) -> tuple[list[str], list[bytes]]:
@@ -254,9 +307,20 @@ def _options(raw: Any) -> dict[str, bool] | None:
     return dict(raw)
 
 
+# Spec keys whose string values are schema words, not the caller's prose
+# (list ``items`` too, when it names a type). Neither scanned nor redacted, so
+# a short finding cannot rewrite the schema.
+SCHEMA_KEYS = frozenset({"type", "interval", "scale", "unit"})
+
+
+def _is_schema_word(key: Any, value: Any) -> bool:
+    return isinstance(value, str) and (key in SCHEMA_KEYS or key == "items")
+
+
 def field_text(fields: dict[str, dict[str, Any]]) -> list[str]:
     """Every piece of caller-written text inside the field specifications
-    (instructions, enum options, units ...), for DLP. Not the names."""
+    (instructions, enum values, nested specs ...), for DLP. Not the field
+    names, not object keys, not schema words."""
     out: list[str] = []
 
     def walk(value: Any) -> None:
@@ -264,7 +328,7 @@ def field_text(fields: dict[str, dict[str, Any]]) -> list[str]:
             out.append(value)
         elif isinstance(value, dict):
             for key, inner in value.items():
-                if key != "type":
+                if not _is_schema_word(key, inner):
                     walk(inner)
         elif isinstance(value, list):
             for inner in value:
@@ -273,3 +337,18 @@ def field_text(fields: dict[str, dict[str, Any]]) -> list[str]:
     for spec in fields.values():
         walk(spec)
     return out
+
+
+def redact_fields(fields: dict[str, dict[str, Any]], redact) -> dict[str, dict[str, Any]]:
+    """The field specifications with ``redact(text) -> text`` applied to the
+    same strings ``field_text`` scans; names, keys and schema words untouched."""
+    def walk(value: Any) -> Any:
+        if isinstance(value, str):
+            return redact(value)
+        if isinstance(value, dict):
+            return {key: (inner if _is_schema_word(key, inner) else walk(inner)) for key, inner in value.items()}
+        if isinstance(value, list):
+            return [walk(inner) for inner in value]
+        return value
+
+    return {name: walk(spec) for name, spec in fields.items()}

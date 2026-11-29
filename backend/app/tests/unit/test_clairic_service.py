@@ -445,3 +445,70 @@ def test_config_rejects_bad_values(monkeypatch, name, value):
     monkeypatch.setenv(name, value)
     with pytest.raises(SystemExit):
         ServiceConfig.from_env()
+
+
+def test_a_long_wait_in_the_queue_is_busy():
+    async def scenario():
+        gate = Gate(max_queue=5, queue_timeout=0.05)
+        release = asyncio.Event()
+
+        async def slow():
+            await release.wait()
+
+        running = asyncio.ensure_future(gate.run(slow))
+        await asyncio.sleep(0)
+        with pytest.raises(Busy):
+            await gate.run(slow)
+        assert gate.waiting == 0 and gate.running == 1
+        release.set()
+        await running
+        assert gate.running == 0
+
+    asyncio.run(scenario())
+
+
+def test_the_place_of_a_woken_waiter_is_kept():
+    """Between a release and the woken waiter running, the lock is free but the
+    waiter still holds its place: one newcomer may wait behind it, a second
+    is turned away (reading the lock instead of the counts let both in)."""
+    async def scenario():
+        gate = Gate(max_queue=1)
+        first_done, second_done = asyncio.Event(), asyncio.Event()
+
+        async def first():
+            await first_done.wait()
+
+        async def second():
+            await second_done.wait()
+            return "second"
+
+        running = asyncio.ensure_future(gate.run(first))
+        await asyncio.sleep(0)
+        waiter = asyncio.ensure_future(gate.run(second))
+        await asyncio.sleep(0)
+        first_done.set()
+        await running                                  # lock released; the waiter has not run yet
+        assert gate.running + gate.waiting == 1         # the waiter holds its place either way
+        newcomer = asyncio.ensure_future(gate.run(second))
+        await asyncio.sleep(0)
+        with pytest.raises(Busy):
+            await gate.run(second)
+        second_done.set()
+        assert await waiter == "second" and await newcomer == "second"
+        assert gate.running == 0 and gate.waiting == 0
+
+    asyncio.run(scenario())
+
+
+def test_queue_timeout_config(monkeypatch):
+    monkeypatch.setenv("CLAIRIC_QUEUE_TIMEOUT", "0")
+    assert ServiceConfig.from_env().queue_timeout == 0.0
+    monkeypatch.delenv("CLAIRIC_QUEUE_TIMEOUT")
+    assert ServiceConfig.from_env().queue_timeout == 60.0
+
+
+def test_the_engine_validates_once_and_retries_the_validated_request():
+    source = (Path(__file__).resolve().parents[4] / "clairic_service" / "server.py").read_text()
+    block = source.split("async def predict(self, body", 1)[1].split("\n    def ", 1)[0]
+    assert "request = self._validate(body)" in block and "predict_async(request)" in block
+

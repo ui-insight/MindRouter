@@ -44,10 +44,10 @@ Normal MindRouter API key auth. Disabled → `404`.
 
 | Key | Rule at the gateway |
 |---|---|
-| `fields` | Required, non-empty object, at most `extract.max_fields` (default 64, hard cap 256). Names match `^[A-Za-z_][A-Za-z0-9_.\-]{0,63}$`. Each spec is an object whose `type` is one of `text number date time datetime duration boolean enum object list compute estimate forecast`. The whole block ≤ 256,000 characters as JSON. |
-| `state` | String, object or array. Objects and arrays are rendered as JSON text (`json.dumps(..., ensure_ascii=False)`, as Cloudflare's helper does). ≤ `extract.max_state_chars` (default 262,144). Required unless images or documents are sent. |
+| `fields` | Required, non-empty object, at most `extract.max_fields` (default 64, hard cap 256). Names match `^[A-Za-z_][A-Za-z0-9_.\-]{0,63}$`. Each spec is an object whose `type` is one of `text number date time datetime duration boolean enum object list compute estimate forecast` (enums list their values in `enum`, objects their members in `properties`, durations need a `unit`). The whole block ≤ 256,000 characters as JSON, nested ≤ 32 levels, no NaN or Infinity. |
+| `state` | String, object or array (nested ≤ 64 levels). Objects and arrays are rendered as JSON text (`json.dumps(..., ensure_ascii=False)`, as Cloudflare's helper does). ≤ `extract.max_state_chars` (default 262,144). Required unless images or documents are sent. |
 | `model` | Optional. `null` or `extract-latest` → `extract.default_model`. A leading `@cf/cloudflare/` is dropped; `clairic-27b` means `clairic`. Otherwise a name in `extract.upstreams`. |
-| `images` | ≤ 4: data URL or `{content_type, base64, rotation}` (rotation 0/90/180/270). PNG, JPEG or WebP, checked to really be that type; 4 MiB and 16 MP each. No remote URLs. |
+| `images` | ≤ 4: data URL or `{content_type, base64, rotation}` (rotation the integer 0/90/180/270). PNG, JPEG or WebP, checked to really be that type; 4 MiB and 16 MP each. A multi-picture phone JPEG (MPO) is sent as a plain JPEG of its first picture. No remote URLs. |
 | `documents` | ≤ 4 PDFs: `data:application/pdf;base64,…` or `{content_type: "application/pdf", base64}`; must start `%PDF-`; 4 MiB each. |
 | media together | Images + documents ≤ 4 items and ≤ 8 MiB decoded. (Clairic also caps rendered pages + images at 4: its 422.) |
 | `reference_date` | Optional ISO date `YYYY-MM-DD`. |
@@ -91,12 +91,17 @@ extraction model 'clairic': …", "type": "value_error"}]`.
   `/v1/systemone` uses).
 - The reply is checked before it is returned: answers must be exactly the
   requested fields, `confidence` / `p_null` / `p_below` / `p_above` /
-  `confidences` / `p_nulls` probabilities, `usage` plausible counts, else `502`.
-- **Runtime diagnostics are removed** unless `extract.diagnostics` is on:
-  `decoder`, `raw`, `tokens`, `log_probability`, `grounding_method` and every
-  `*_method` key (how the local runtime reached the answer; not part of
-  Cloudflare's documented response). They are removed from each answer and from
-  nested answers (`steps`, `fields`, `items`), never from inside a `value`.
+  `confidences` / `p_nulls` probabilities, `usage` counts within the INT range
+  (`input_tokens` legitimately runs to millions: Clairic counts the state once
+  per field task), else `502`.
+- **Only documented answer keys are returned** unless `extract.diagnostics` is
+  on: `type`, `value`, `guess`, `valid`, `complete`, `confidence`,
+  `confidences`, `p_null`, `p_nulls`, `span`, `spans`, `steps`, `quantiles`,
+  `mean`, `median`, `p10`, `p90`, `p_below`, `p_above`, `unit`. Everything else
+  the runtime attaches (`decoder`, `raw`, `tokens`, `log_probability`, the
+  `*_method` keys, `identifier_spelling_attempt`, `failure_reason` …) is how it
+  reached the answer, and is removed from each answer and from nested answers
+  (`steps`), never from inside a `value`.
 - The first request with a new combination of field types takes seconds (the
   server compiles for it); repeated shapes take about 0.4 s for a few fields.
 
@@ -119,27 +124,35 @@ Requests go through the site's DLP policy (Admin → DLP), the same scanners,
 severity rules, ignore list and per-severity Block / Redact / Alert as chat and
 `/v1/systemone` (`services/systemone_dlp.py`).
 
-- **Scanned:** the state, the caller's text inside the field specifications
-  (instructions, enum options, units …, not field names), and the text layer of
-  PDFs (first 4 pages; `pdfplumber`).
-- **Not scanned:** images, and PDFs without a text layer (scans). For those
-  requests the **extracted values** are scanned after the answer, as the
-  readable form of that input, under the same prompt-side actions. The audit
-  row counts them as `dlp_unscanned_media`.
-- **Block:** input → refused before quota or any model call, `422` with
-  `loc: ["body", "state"]`; output → the answer is withheld, `422` with
-  `loc: ["body", "images"]` and a message about "the response"; the row is
-  recorded as failed and nothing is charged (as a blocked chat response).
+- **Scanned before the model:** the state, the caller's text inside the field
+  specifications (instructions, enum values …; not field names, object keys or
+  schema words such as `type`, `unit`, `interval`), and the text layer of PDFs
+  (first 4 pages; `pdfplumber`, 15 s at most). PDFs are parsed only while DLP is
+  on, and only after the quota / RPM check.
+- **Pictures cannot be masked.** Images and PDF pages reach the model as
+  pictures, so for every request with `images` or `documents` the **extracted
+  values** are scanned after the answer as well (every string in an answer, and
+  the numbers in `value` / `guess`), under the same prompt-side actions. The
+  audit row counts images and text-less PDFs as `dlp_unscanned_media`.
+- **Block:** input → refused before any model runs (after the quota / RPM
+  check), `422` with `loc: ["body", "state"]`; output → the answer is
+  withheld, `422` with `loc: ["body", "images"]` (or `"documents"`) and a
+  message about "the response". The row is recorded as failed and nothing is
+  charged (as a blocked chat response).
 - **Redact:** input values are replaced with `[REDACTED: category]` in the
-  state and field text before the model sees them; spans in the answer are
-  translated back to offsets in the caller's original state (a span inside a
-  masked value becomes `null`). Output values are masked in `value` / `guess`
-  and their spans cleared. `metadata.dlp = {"action": "redacted", "categories": [...]}`.
-- **Alert:** the scanned text (and, for images, the extracted values) is handed
-  to the DLP worker in memory (`enqueue_text_for_dlp`); only the masked finding
+  state and field text before the model sees them (overlapping findings are
+  merged into one placeholder); spans in the answer are translated back to
+  offsets in the caller's original state (a span inside a masked value becomes
+  `null`), and `state_text` is the caller's original text. With media, values
+  read from the pictures that match a finding are masked in the answer too.
+  Output findings are masked wherever they appear in an answer, and that
+  answer's spans cleared. `metadata.dlp = {"action": "redacted", "categories": [...]}`.
+- **Alert:** the scanned text (and, with media, the extracted values) is handed
+  to the DLP worker in memory (`enqueue_text_for_dlp`, cut to
+  `dlp.max_scan_chars`, within a per-process budget); only the masked finding
   is written.
-- No Block or Redact severity enabled → no inline scan, no added latency. A
-  scanner outage fails open, as on chat.
+- DLP off → none of this runs. No Block or Redact severity enabled → no inline
+  scan, no added latency. A scanner outage fails open, as on chat.
 
 ## Metering and privacy
 
@@ -147,9 +160,13 @@ Every request writes a `requests` row (endpoint, model, backend, token counts,
 timing, status). `parameters` holds only the shape: number of fields, the set of
 field types, state length, image and document counts, option flags, the
 requested model name, fallback and DLP outcome. **The state, field names,
-instructions, images and documents are never stored or logged.** Quota is
-charged `input_tokens + output_tokens` (MindRouter's usual rule; Cloudflare bills
-input only). A failed or blocked request is charged nothing.
+instructions, images and documents are never stored or logged.** The row
+records every token the server processed (`input_tokens`, `output_tokens`).
+Quota is charged by MindRouter's usual rule, input plus output with cached
+input charged once: `state_tokens + image_tokens + schema_tokens +
+output_tokens`. (`input_tokens` counts the state again for each field task,
+which the server reads from its prefix cache.) Without that breakdown, all of
+`input_tokens`. A failed or blocked request is charged nothing.
 
 Prometheus: `mindrouter_extract_requests_total{model,backend,status}`,
 `mindrouter_extract_fields_total{model,type}`,

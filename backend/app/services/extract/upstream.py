@@ -42,7 +42,7 @@ import httpx
 
 from backend.app.logging_config import get_logger
 from backend.app.services.decisions.systemone import SystemOneValidationError
-from backend.app.services.decisions.upstream import MAX_PLAUSIBLE_TOKENS, _detail_text
+from backend.app.services.decisions.upstream import _detail_text
 
 from . import ExtractBackendError
 
@@ -55,9 +55,18 @@ MAX_TIMEOUT = 300.0
 _KEYS = {"url", "api_key", "model", "timeout", "images", "documents"}
 
 USAGE_KEYS = ("state_tokens", "image_tokens", "schema_tokens", "input_tokens", "output_tokens", "passes")
-# What the local runtime adds to an answer about how it got there. Cloudflare's
-# hosted API does not document them; keys ending in ``_method`` are of the same kind.
-DIAGNOSTIC_KEYS = frozenset({"decoder", "raw", "tokens", "log_probability", "grounding_method"})
+# Token counts land in INT columns. Clairic's ``input_tokens`` re-counts the
+# state for every field task (a 64-field schema over a long document is
+# legitimately millions), so only the column's range is a sanity bound.
+MAX_COUNT = 2_147_483_647
+# The answer keys Cloudflare documents (and the runtime emits for callers).
+# Everything else the local runtime attaches (decoder, raw, tokens,
+# log_probability, *_method, identifier_spelling_attempt, failure_reason ...)
+# is how it reached the answer, removed unless extract.diagnostics is on.
+ANSWER_KEYS = frozenset({
+    "type", "value", "guess", "valid", "complete", "confidence", "confidences", "p_null", "p_nulls",
+    "span", "spans", "steps", "quantiles", "mean", "median", "p10", "p90", "p_below", "p_above", "unit",
+})
 # Where answers nest inside an answer (forecast steps, object members, list items).
 _NESTED_ANSWER_KEYS = ("steps", "fields", "items", "answers")
 _PROBABILITY_KEYS = ("confidence", "p_null", "p_below", "p_above")
@@ -139,6 +148,19 @@ class ExtractAnswer:
     def output_tokens(self) -> int:
         return self.usage.get("output_tokens", 0)
 
+    @property
+    def billable_input(self) -> int:
+        """Input tokens to charge: the state and images once, plus every
+        field's own prompt (``schema_tokens``). ``input_tokens`` counts the
+        state again for each field task, which the server reads once from its
+        prefix cache; MindRouter does not charge cached tokens twice (as the
+        decisions API does not). Falls back to ``input_tokens``."""
+        state, schema = self.usage.get("state_tokens"), self.usage.get("schema_tokens")
+        if isinstance(state, int) and isinstance(schema, int):
+            once = state + self.usage.get("image_tokens", 0) + schema
+            return min(once, self.input_tokens) if self.input_tokens else once
+        return self.input_tokens
+
 
 class ExtractUpstreamBackend:
     name = "systemone_extract_upstream"
@@ -169,8 +191,14 @@ class ExtractUpstreamBackend:
 
         verify = bool(getattr(get_settings(), "internal_tls_verify", True))
         timeout = httpx.Timeout(connect=10.0, read=upstream.timeout, write=30.0, pool=10.0)
+        gate = self._gate(upstream.name, concurrency)
         try:
-            async with self._gate(upstream.name, concurrency), httpx.AsyncClient(timeout=timeout, verify=verify) as client:
+            # Waiting for a slot is bounded too: past the timeout the server is busy, not sick.
+            await asyncio.wait_for(gate.acquire(), upstream.timeout)
+        except asyncio.TimeoutError:
+            raise ExtractBackendError(f"extraction model '{upstream.name}' is busy", 503) from None
+        try:
+            async with httpx.AsyncClient(timeout=timeout, verify=verify) as client:
                 resp = await client.post(f"{upstream.url}/v1/extract", json=body, headers=headers)
         except httpx.TimeoutException as e:
             logger.warning("extract_upstream_timeout", upstream=upstream.name)
@@ -178,6 +206,8 @@ class ExtractUpstreamBackend:
         except httpx.HTTPError as e:
             logger.warning("extract_upstream_unreachable", upstream=upstream.name, error_type=type(e).__name__)
             raise ExtractBackendError(f"extraction model '{upstream.name}' is unreachable", 502) from e
+        finally:
+            gate.release()
 
         if resp.status_code in (400, 413, 422):
             # The server refused the request's content: the caller's to fix. Its
@@ -240,7 +270,7 @@ def check_reply(name: str, data: Any, field_names: list[str]) -> ExtractAnswer:
         # Charged to the caller's quota and stored in an INT column.
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
             raise bad(f"usage.{key} is not a count")
-        if value > MAX_PLAUSIBLE_TOKENS:
+        if value > MAX_COUNT:
             raise bad(f"usage.{key} is implausibly large")
         usage[key] = int(value)
     truncated = data.get("truncated", False)
@@ -253,13 +283,13 @@ def check_reply(name: str, data: Any, field_names: list[str]) -> ExtractAnswer:
 
 
 def is_diagnostic(key: str) -> bool:
-    return key in DIAGNOSTIC_KEYS or key.endswith("_method")
+    return key not in ANSWER_KEYS and key not in _NESTED_ANSWER_KEYS
 
 
 def strip_diagnostics(answer: Any) -> Any:
-    """An answer without the runtime's diagnostic keys. Recurses only into
-    places that hold answers (never into ``value``: an ``object`` field's
-    value is the caller's own member names)."""
+    """An answer with only Cloudflare's documented keys (``ANSWER_KEYS``).
+    Recurses only into places that hold answers (never into ``value``: an
+    ``object`` field's value is the caller's own member names)."""
     if not isinstance(answer, dict):
         return answer
     out = {}

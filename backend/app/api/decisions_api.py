@@ -275,11 +275,13 @@ async def systemone(
     # DLP on the caller's own text, under the site's policy (Admin -> DLP): the
     # state and every question's instructions and criteria. Images cannot be
     # scanned; they are counted in the audit row. No Block/Redact severity on ->
-    # no scan; a scanner outage fails open (services/systemone_dlp.py).
-    dlp_text = systemone_dlp.decision_text(state_text, body.get("questions"))
-    dlp_params: dict = {"dlp_unscanned_media": len(wire.images)} if wire.images else {}
+    # no scan; a scanner outage fails open (services/systemone_dlp.py). DLP off ->
+    # nothing here runs and the request is exactly as before.
+    dlp_on = await systemone_dlp.dlp_enabled(db)
+    dlp_text = systemone_dlp.decision_text(state_text, body.get("questions")) if dlp_on else ""
+    dlp_params: dict = {"dlp_unscanned_media": len(wire.images)} if dlp_on and wire.images else {}
     dlp_meta: dict | None = None
-    screening = await systemone_dlp.screen(db, dlp_text)
+    screening = await systemone_dlp.screen(db, dlp_text) if dlp_on else None
     if screening is not None and screening.block is not None:
         await _record_dlp_block(
             db, user, api_key, request, endpoint, name, screening.block, dlp_text,
@@ -287,18 +289,18 @@ async def systemone(
                         "types": sorted({q.type for q in wire.questions.values()}),
                         "state_chars": len(state_text), "images": len(wire.images or []),
                         "model_requested": requested, **dlp_params, "dlp": "blocked"},
+            # The name is not validated yet: keep the metric's label set bounded.
+            metric_model=name if name in cfg["upstreams"] or name in cfg["allowed_models"] else "other",
         )
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             detail=systemone_dlp.blocked_detail(screening.block, ["state"]))
     if screening is not None and screening.redactions:
-        # Values only: option ids and question ids come back in the answer.
+        # Redacted as the model is shown it (rendered), so findings across JSON
+        # escapes are masked too. Option ids and question ids are never changed.
         redactions = screening.redactions
-        body = {**body, "state": systemone_dlp.redact_value(body["state"], redactions),
-                "questions": {
-                    qid: ({**q, **{k: systemone_dlp.redact_value(q[k], redactions)
-                                   for k in ("instructions", "criteria") if k in q}}
-                          if isinstance(q, dict) else q)
-                    for qid, q in body["questions"].items()}}
+        body = {**body, "state": systemone_dlp.redact_json_content(body["state"], redactions),
+                "questions": {qid: systemone_dlp.redact_question(q, redactions)
+                              for qid, q in body["questions"].items()}}
         try:
             wire = validate_wire(body)
         except SystemOneValidationError as e:
@@ -451,6 +453,11 @@ async def systemone(
             model=model, request_id=request_id, backend_name=backend.name, temperature=cfg["temperature"],
             monitor_id=target.monitor_id, fallback=fallback,
         )
+    except asyncio.CancelledError:
+        # The client left after the model answered: nothing sweeps a PROCESSING row.
+        await asyncio.shield(_record_failure(db, db_request.id, "cancelled before the answer was recorded", "499"))
+        DECISION_REQUESTS.labels(model, backend.name, "error").inc()
+        raise
     except Exception as e:
         # The model answered but the result could not be formatted or recorded.
         # Close the row as failed rather than leaving it in PROCESSING.
@@ -466,7 +473,8 @@ async def systemone(
     if dlp_meta:
         payload.setdefault("metadata", {})["dlp"] = dlp_meta
     # The DLP alert path gets the original text in memory; nothing is stored.
-    await systemone_dlp.queue_alert(db, db_request.id, dlp_text)
+    if dlp_on:
+        await systemone_dlp.queue_alert(db, db_request.id, dlp_text)
 
     prompt_tokens, scoring_tokens, cached_tokens = counts["prompt"], counts["scoring"], counts["cached"]
     DECISION_REQUESTS.labels(model, backend.name, "ok").inc()
@@ -546,7 +554,8 @@ async def _complete(db, row_id, user_id, plan, outcome, answered, *, model, requ
     return payload, token_cost, counts
 
 
-async def _record_dlp_block(db, user, api_key, request, endpoint, model, block, alert_text, *, parameters) -> None:
+async def _record_dlp_block(db, user, api_key, request, endpoint, model, block, alert_text, *, parameters,
+                            metric_model: str) -> None:
     """Audit a request DLP refused before any model saw it, and alert on it.
     The row records shape only; the text goes to the alert worker in memory."""
     try:
@@ -564,7 +573,7 @@ async def _record_dlp_block(db, user, api_key, request, endpoint, model, block, 
     except Exception as e:
         logger.warning("decision_dlp_block_audit_failed", error_type=type(e).__name__)
         return
-    DECISION_REQUESTS.labels(model, "dlp", "blocked").inc()
+    DECISION_REQUESTS.labels(metric_model, "dlp", "blocked").inc()
     await systemone_dlp.queue_alert(db, db_request.id, alert_text)
 
 

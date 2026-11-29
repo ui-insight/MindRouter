@@ -175,8 +175,10 @@ Upstream entry for the marten server:
   types, state characters, image and document counts, the two option flags,
   `model_requested`, fallback info. **Never** the state, field names, instructions
   or media; nothing about a request is logged either.
-- **Billing (decided):** charge `input_tokens + output_tokens`, MindRouter's usual
-  rule. (Cloudflare bills input only.)
+- **Billing (decided):** MindRouter's usual rule, input plus output, with cached
+  input charged once (as decisions discount prefix-cached tokens): quota =
+  `state_tokens + image_tokens + schema_tokens + output_tokens`; the row records
+  `input_tokens` (which repeats the state per field task). (Cloudflare bills input only.)
 - **Metrics:** `mindrouter_extract_requests_total{model,backend,status}`,
   `mindrouter_extract_fields_total{model,type}`, `mindrouter_extract_latency_seconds{model}`,
   `mindrouter_extract_tokens_total{model,kind}`, `mindrouter_extract_fallbacks_total{requested,answered_by}`.
@@ -199,7 +201,8 @@ strict posture sets `dlp.systemone.unscanned_media = "block"` (default `"allow"`
 and an OCR pre-pass through dots.MOCR is a later option.
 
 **Block** (severity set to Block, scope prompt or both): the request is refused
-before quota and before any GPU work. The audit row is recorded and marked failed,
+before any GPU work (for extraction after the quota/RPM check, so PDFs are parsed
+only for callers within quota; for decisions before it), and charged nothing. The audit row is recorded and marked failed,
 the alert worker gets the text (below), and the caller gets a 422 in the System One
 error shape, so TypeSafe's SDK and Clairic clients parse it:
 `{"detail": [{"loc": ["body", "state"], "msg": "<DLP's non-leaking message: categories, never values>", "type": "dlp_blocked"}]}`.

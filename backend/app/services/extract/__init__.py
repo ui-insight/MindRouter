@@ -71,7 +71,7 @@ async def _load_settings(db) -> dict:
 def _int_setting(value, default: int, low: int, high: int) -> int:
     try:
         number = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):      # OverflowError: a hand-edited Infinity
         return default
     return max(low, min(high, number))
 

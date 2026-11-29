@@ -113,6 +113,10 @@ class ServiceConfig:
     allow_no_auth: bool = False
     max_length: int = RUNTIME_MAX_LENGTH  # input tokens per request (the runtime refuses longer ones)
     max_queue: int = 32                   # requests waiting behind the one running; beyond this, 503
+    # Longest a request waits for its turn before it is told the server is busy
+    # (503). Keep it below the gateway's timeout, so queueing reads as "busy",
+    # never as a timed-out (sick) server. 0 = wait as long as it takes.
+    queue_timeout: float = 60.0
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
     # Cap this process's share of the GPU (torch.cuda.set_per_process_memory_fraction).
     # Unset on a card of its own; set it when the card is shared.
@@ -131,6 +135,7 @@ class ServiceConfig:
             allow_no_auth=os.environ.get("CLAIRIC_ALLOW_NO_AUTH", "") == "1",
             max_length=_env_int("CLAIRIC_MAX_LENGTH", cls.max_length, 256, RUNTIME_MAX_LENGTH),
             max_queue=_env_int("CLAIRIC_MAX_QUEUE", cls.max_queue, 0),
+            queue_timeout=float(_env_int("CLAIRIC_QUEUE_TIMEOUT", int(cls.queue_timeout), 0)),
             max_body_bytes=_env_int("CLAIRIC_MAX_BODY_BYTES", cls.max_body_bytes, 1024),
             memory_fraction=_env_fraction("CLAIRIC_MEMORY_FRACTION"),
         )
@@ -220,9 +225,10 @@ class ClairicEngine:
         # The model's code ships with its weights; import it from the snapshot.
         sys.path.insert(0, str(path))
         import pydantic
-        from clairic_model import load_release_model
+        from clairic_model import _request, load_release_model
         from clairic_runtime.errors import ClairQueueFull, ClairRequestError
 
+        self._validate = _request
         self._validation_error = pydantic.ValidationError
         self._request_error = ClairRequestError
         self._queue_full = ClairQueueFull
@@ -231,7 +237,10 @@ class ClairicEngine:
 
     async def predict(self, body: Dict[str, Any]) -> Dict[str, Any]:
         try:
-            return await retry_while_queue_full(lambda: self.model.predict_async(body),
+            # Validated once (base64 and image checks are not cheap); a queue-full
+            # retry then reuses the validated request.
+            request = self._validate(body)
+            return await retry_while_queue_full(lambda: self.model.predict_async(request),
                                                 lambda error: isinstance(error, self._queue_full))
         except self._validation_error as error:
             raise RequestRejected(describe_validation_error(error)) from None
@@ -270,31 +279,37 @@ class Stats:
 
 
 class Gate:
-    """Admits one request to the engine at a time; at most ``max_queue`` wait."""
+    """Admits one request to the engine at a time; at most ``max_queue`` wait,
+    each for at most ``queue_timeout`` seconds (0 = no limit)."""
 
-    def __init__(self, max_queue: int):
+    def __init__(self, max_queue: int, queue_timeout: float = 0.0):
         self.max_queue = max_queue
+        self.queue_timeout = queue_timeout
         self.waiting = 0
         self.running = 0
         self._lock = asyncio.Lock()
 
     async def run(self, work: Callable[[], Awaitable[Any]]) -> Any:
-        if self._lock.locked() and self.waiting >= self.max_queue:
+        # Counted, not read off the lock: between a release and the next waiter
+        # waking, the lock is free but that waiter still holds its place.
+        if self.running + self.waiting > self.max_queue:
             raise Busy()
         self.waiting += 1
-        admitted = False
         try:
-            async with self._lock:
-                self.waiting -= 1
-                admitted = True
-                self.running += 1
-                try:
-                    return await work()
-                finally:
-                    self.running -= 1
+            if self.queue_timeout:
+                await asyncio.wait_for(self._lock.acquire(), self.queue_timeout)
+            else:
+                await self._lock.acquire()
+        except asyncio.TimeoutError:
+            raise Busy() from None
         finally:
-            if not admitted:
-                self.waiting -= 1
+            self.waiting -= 1
+        self.running += 1
+        try:
+            return await work()
+        finally:
+            self.running -= 1
+            self._lock.release()
 
 
 async def _read_body(request: Any, limit: int) -> Optional[bytes]:
@@ -338,7 +353,7 @@ def create_app(config: ServiceConfig):
         raise SystemExit("CLAIRIC_API_KEY is not set. Set it, or CLAIRIC_ALLOW_NO_AUTH=1 to serve without a key.")
 
     state: Dict[str, Any] = {"engine": None}
-    gate = Gate(config.max_queue)
+    gate = Gate(config.max_queue, config.queue_timeout)
     stats = Stats()
 
     @asynccontextmanager

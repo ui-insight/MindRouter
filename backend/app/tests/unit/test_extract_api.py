@@ -340,7 +340,7 @@ class TestReply:
         {"answers": {"vendor": {"confidences": [0.5, 2]}, "total": {}}},
         {"answers": {"vendor": {"confidences": 0.5}, "total": {}}},
         {"usage": {"input_tokens": -1}},
-        {"usage": {"input_tokens": 10**9}},
+        {"usage": {"input_tokens": 10**10}},
         {"usage": {"output_tokens": True}},
         {"truncated": "no"},
     ])
@@ -489,7 +489,7 @@ def _answer(**over):
 
 
 async def _call(body, cfg=None, answer=None, extract=None, registry=None, path="/v1/systemone/extract",
-                screen=None, crud=None):
+                screen=None, crud=None, dlp_on=True):
     backend = MagicMock()
     backend.name = "systemone_extract_upstream"
     if extract is not None:
@@ -513,6 +513,7 @@ async def _call(body, cfg=None, answer=None, extract=None, registry=None, path="
         patch.object(api, "bind_request_context"),
         patch.object(sdlp, "screen", screen_mock),
         patch.object(sdlp, "queue_alert", alert),
+        patch.object(sdlp, "dlp_enabled", AsyncMock(return_value=dlp_on)),
     ):
         try:
             mocks.result = await api.extract(_FakeRequest(body, path), response, db=db,
@@ -535,13 +536,20 @@ class TestRoute:
         assert r["metadata"]["backend"] == "systemone_extract_upstream" and r["metadata"]["upstream_model"] == "clairic"
         assert "fallback" not in r["metadata"] and "dlp" not in r["metadata"]
 
-    async def test_it_is_metered_input_plus_output(self):
+    async def test_it_is_metered_input_plus_output_with_the_state_charged_once(self):
         m = await _call(BODY)
         m.quota.assert_awaited_once()
+        # The row records all 2,008 input tokens processed; quota is charged the
+        # state and schema once (37 + 0 + 1,601) plus 31 output, as decisions do
+        # not charge prefix-cached tokens twice.
         kw = m.crud.update_request_completed.call_args.kwargs
         assert kw == {"prompt_tokens": 2008, "completion_tokens": 31, "tokens_estimated": False, "backend_id": None}
-        m.crud.update_quota_usage.assert_awaited_once_with(m.db, 1, 2039)
-        m.crud.incr_quota_redis.assert_awaited_once_with(1, 2039)
+        m.crud.update_quota_usage.assert_awaited_once_with(m.db, 1, 1669)
+        m.crud.incr_quota_redis.assert_awaited_once_with(1, 1669)
+
+    async def test_without_the_breakdown_all_input_is_charged(self):
+        m = await _call(BODY, answer=_answer(usage={"input_tokens": 500, "output_tokens": 7}))
+        m.crud.update_quota_usage.assert_awaited_once_with(m.db, 1, 507)
 
     async def test_the_state_and_field_names_are_never_stored(self):
         m = await _call({**BODY, "options": {"include_quantiles": True}})
@@ -718,7 +726,7 @@ class TestExtractDlp:
         assert "Jane Roe SSN 123-45-6789" in m.screen.call_args_list[0].args[1]
         assert "dlp_unscanned_media" not in m.crud.create_request.call_args.kwargs["parameters"]
 
-    async def test_a_block_refuses_before_quota_or_any_model(self):
+    async def test_a_block_refuses_before_any_model_and_charges_nothing(self):
         with pytest.raises(HTTPException) as e:
             await _call(BODY, screen=sdlp.Screening(block=_block()))
         assert e.value.status_code == 422
@@ -726,7 +734,8 @@ class TestExtractDlp:
         assert detail["type"] == "dlp_blocked" and detail["loc"] == ["body", "state"]
         assert detail["ctx"] == {"severity": "major", "categories": ["person"]} and SECRET not in detail["msg"]
         mocks = e.value.mocks
-        mocks.quota.assert_not_awaited()
+        mocks.quota.assert_awaited_once()                  # RPM counted: PDFs are parsed only within quota
+        mocks.crud.update_quota_usage.assert_not_awaited()
         mocks.backend.extract.assert_not_awaited()
         params = mocks.crud.create_request.call_args.kwargs["parameters"]
         assert params["dlp"] == "blocked" and SECRET not in json.dumps(params)
@@ -771,7 +780,7 @@ class TestExtractDlp:
             return None
 
         m = await _call({**BODY, "images": [_png_url()]}, screen=screen)
-        assert len(seen) == 2 and SECRET in seen[1] and "1080" not in seen[1]     # text values only
+        assert len(seen) == 2 and SECRET in seen[1] and "1080" in seen[1]          # text and numbers
         assert m.crud.create_request.call_args.kwargs["parameters"]["dlp_unscanned_media"] == 1
         assert SECRET in m.alert.call_args.args[2]
 
@@ -825,7 +834,7 @@ _DEC_BODY = {"state": "Ticket from Jane Roe about a refund.", "model": "clef",
                                      "criteria": {"billing": "Refunds for Jane Roe", "other": "Anything else"}}}}
 
 
-async def _decide(body, screen=None, images=False):
+async def _decide(body, screen=None, images=False, dlp_on=True):
     clef = dec_up.Upstream(name="clef", url="https://aspen4:8001", model="clef", images=images)
     upstream_backend = MagicMock()
     upstream_backend.name = "systemone_upstream"
@@ -854,6 +863,7 @@ async def _decide(body, screen=None, images=False):
         patch.object(decisions_api, "bind_request_context"),
         patch.object(sdlp, "screen", screen_mock),
         patch.object(sdlp, "queue_alert", alert),
+        patch.object(sdlp, "dlp_enabled", AsyncMock(return_value=dlp_on)),
     ):
         try:
             mocks.result = await decisions_api.systemone(
@@ -970,7 +980,7 @@ class TestSystemOneDlp:
     def test_answer_text_reads_values_and_guesses(self):
         answers = {"a": {"value": "Alice", "guess": "Al", "span": [1, 2]}, "b": {"value": ["x", "y"]},
                    "c": {"value": 3.0}, "d": {"steps": [{"value": "z"}]}}
-        assert sdlp.answer_text(answers).split("\n") == ["Alice", "Al", "x", "y", "z"]
+        assert sdlp.answer_text(answers).split("\n") == ["Alice", "Al", "x", "y", "3", "z"]
 
     def test_redact_answers(self):
         answers = {"a": {"value": "Alice", "span": [1, 6]}, "b": {"value": ["Alice", "y"], "spans": [[1, 6], [7, 8]]},
@@ -1111,9 +1121,10 @@ class TestSettingsAndDocs:
         html = (_APP / "dashboard" / "templates" / "public" / "documentation.html").read_text()
         assert html.count('id="extract-api"') == 1 and 'href="#extract-api"' in html
         assert "<code>/v1/systemone/extract</code>" in html and "dlp_blocked" in html
-        text = (_REPO / "docs" / "extract-api.md").read_text()
+        text = (_REPO / "docs" / "extract-api.md").read_text() + (_REPO / "clairic_service" / "README.md").read_text()
         for needle in ("/v1/systemone/extract", "/v1/extract", "extract.upstreams", "dlp_unscanned_media",
-                       "input_tokens + output_tokens", "x-typesafe-request-id", "engine `extract`"):
+                       "state_tokens + image_tokens + schema_tokens +", "x-typesafe-request-id",
+                       "engine `extract`", "Pictures cannot be masked", "CLAIRIC_QUEUE_TIMEOUT"):
             assert needle in text, needle
         index = (_REPO / "docs" / "index.md").read_text()
         assert "(extract-api.md)" in index and "| POST | `/v1/systemone/extract` |" in index
@@ -1121,3 +1132,225 @@ class TestSettingsAndDocs:
 
     def test_the_test_manifest_lists_this_file(self):
         assert "test_extract_api.py" in (_REPO / "TESTING.md").read_text()
+
+
+class TestReviewFindings:
+    """Regressions for the independent review of the first version."""
+
+    async def test_pdf_values_are_masked_under_redact(self):
+        # The PDF reaches the model as pages (it cannot be masked); a value read
+        # from it that matches a finding in its text layer is masked in the answer.
+        answers = {"vendor": {"type": "text", "value": "123-45-6789", "span": None},
+                   "total": {"type": "number", "value": 1080.0, "span": [77, 85]}}
+        m = await _call({**BODY, "documents": [_pdf_url("SSN 123-45-6789")]},
+                        screen=_first_redacts("123-45-6789", "us_ssn"),
+                        answer=_answer(answers=answers))
+        assert m.result["answers"]["vendor"]["value"] == "[REDACTED: us_ssn]"
+        assert m.screen.await_count == 2                     # documents always get the output scan
+        assert m.backend.extract.call_args.args[1]["documents"]       # the PDF itself still goes
+
+    async def test_state_text_matches_the_remapped_spans(self):
+        answers = {"vendor": {"type": "text", "value": "x"}, "total": {"type": "number", "value": 1.0}}
+        redacted = STATE.replace(SECRET, "[REDACTED: organization]")
+        m = await _call({**BODY, "options": {"return_state_text": True}},
+                        screen=sdlp.Screening(redactions=[(SECRET, "organization")]),
+                        answer=_answer(answers=answers, state_text=redacted))
+        assert m.result["state_text"] == STATE
+        cut = redacted[:redacted.index("Total")]
+        m = await _call({**BODY, "options": {"return_state_text": True}},
+                        screen=sdlp.Screening(redactions=[(SECRET, "organization")]),
+                        answer=_answer(answers=answers, state_text=cut))
+        assert m.result["state_text"] == STATE[:STATE.index("Total")]
+        m = await _call({**BODY, "options": {"return_state_text": True}},
+                        screen=sdlp.Screening(redactions=[(SECRET, "organization")]),
+                        answer=_answer(answers=answers, state_text="something else"))
+        assert "state_text" not in m.result
+
+    async def test_a_cancellation_after_the_answer_closes_the_row(self):
+        async def screen(db, text):
+            if "invoice" not in text.lower():                # the output scan
+                raise asyncio.CancelledError()
+            return None
+
+        crud = _crud()
+        with pytest.raises(asyncio.CancelledError):
+            await _call({**BODY, "images": [_png_url()]}, screen=screen, crud=crud)
+        assert crud.update_request_failed.await_args.kwargs["error_code"] == "499"
+        crud.update_request_completed.assert_not_awaited()
+        crud.update_quota_usage.assert_not_awaited()
+
+    async def test_with_dlp_off_nothing_is_parsed_scanned_or_queued(self):
+        with patch.object(sdlp, "pdf_text", AsyncMock()) as pdf:
+            m = await _call({**BODY, "documents": [_pdf_url("x")], "images": [_png_url()]}, dlp_on=False)
+        pdf.assert_not_awaited()
+        m.screen.assert_not_awaited()
+        m.alert.assert_not_awaited()
+        params = m.crud.create_request.call_args.kwargs["parameters"]
+        assert "dlp_unscanned_media" not in params and "dlp" not in params
+
+    async def test_decisions_with_dlp_off_are_unchanged(self):
+        m = await _decide({**_DEC_BODY, "images": [_png_url()]}, images=True, dlp_on=False)
+        m.screen.assert_not_awaited()
+        m.alert.assert_not_awaited()
+        assert "dlp_unscanned_media" not in m.crud.create_request.call_args.kwargs["parameters"]
+
+    def test_overlapping_findings_are_merged(self):
+        out, segments = sdlp.redact_with_map("xx abcdef yy", [("abc", "a"), ("bcdef", "b")])
+        assert out == "xx [REDACTED: b] yy" and len(segments) == 1
+        mapped = sdlp.offset_mapper(segments)
+        assert mapped(out.index(" yy")) == len("xx abcdef")
+
+    def test_findings_inside_placeholders_and_repeats(self):
+        out, _ = sdlp.redact_with_map("RED RED", [("RED", "x"), ("D", "y")])
+        assert out == "[REDACTED: x] [REDACTED: x]"
+
+    async def test_decisions_redact_structured_state_as_rendered(self):
+        body = {**_DEC_BODY, "state": {"Jane Roe": {"note": "line one\nJane Roe"}}}
+        m = await _decide(body, screen=sdlp.Screening(redactions=[("Jane Roe", "person")]))
+        state = m.upstream.answer.call_args.args[1]
+        assert isinstance(state, str) and "Jane Roe" not in state and "[REDACTED: person]" in state
+
+    def test_json_content_without_findings_keeps_its_structure(self):
+        value = {"a": [1, "b"]}
+        assert sdlp.redact_json_content(value, [("zzz", "x")]) is value
+        assert sdlp.redact_json_content("a zzz", [("zzz", "x")]) == "a [REDACTED: x]"
+
+    def test_numbers_are_scanned_and_masked(self):
+        answers = {"ssn": {"value": 123456789.0, "span": [1, 9]}, "n": {"value": 12}}
+        assert sdlp.answer_text(answers).split("\n") == ["123456789", "12"]
+        out = sdlp.redact_answers(answers, [("123456789", "us_ssn")])
+        assert out["ssn"] == {"value": "[REDACTED: us_ssn]", "span": None} and out["n"] == {"value": 12}
+
+    def test_schema_words_are_never_scanned_or_redacted(self):
+        fields = {"t": {"type": "text", "instructions": "text here"},
+                  "l": {"type": "list", "items": "text"},
+                  "f": {"type": "forecast", "interval": "day", "min": 0, "max": 9, "horizon": 2},
+                  "o": {"type": "object", "properties": {"name": {"type": "text", "instructions": "the text"}}}}
+        assert w.field_text(fields) == ["text here", "the text"]
+        out = w.redact_fields(fields, lambda text: text.replace("text", "XX"))
+        assert out["t"] == {"type": "text", "instructions": "XX here"} and out["l"] == fields["l"]
+        assert out["f"] == fields["f"] and out["o"]["properties"]["name"] == {"type": "text", "instructions": "the XX"}
+
+    async def test_alert_text_is_cut_to_the_scan_limit(self):
+        with patch.object(sdlp, "dlp_enabled", AsyncMock(return_value=True)), \
+                patch("backend.app.db.crud.get_config_json", AsyncMock(return_value=5)), \
+                patch("backend.app.services.dlp_worker.enqueue_text_for_dlp", AsyncMock()) as enqueue:
+            await sdlp.queue_alert(MagicMock(), 7, "0123456789")
+        enqueue.assert_awaited_once_with(7, "01234")
+
+    async def test_the_worker_has_a_text_budget(self):
+        from backend.app.services import dlp_worker
+
+        queue = asyncio.Queue()
+        with patch.object(dlp_worker, "_dlp_queue", queue), patch.object(dlp_worker, "MAX_QUEUED_TEXT_CHARS", 10), \
+                patch.object(dlp_worker, "_queued_text_chars", 0):
+            await dlp_worker.enqueue_text_for_dlp(1, "123456")
+            await dlp_worker.enqueue_text_for_dlp(2, "123456")          # over budget: dropped
+            assert queue.qsize() == 1 and dlp_worker._queued_text_chars == 6
+            dlp_worker._release_text_budget(6)
+            await dlp_worker.enqueue_text_for_dlp(3, "123456")
+            assert queue.qsize() == 2
+
+    async def test_a_slow_pdf_counts_as_unreadable(self):
+        import time as _time
+
+        with patch.object(sdlp, "_pdf_text_sync", lambda blobs: (_time.sleep(0.3), ("x", 0))[1]):
+            assert await sdlp.pdf_text([b"%PDF-"], timeout=0.05) == ("", 1)
+
+    async def test_the_output_block_names_documents_when_there_are_no_images(self):
+        async def screen(db, text):
+            return sdlp.Screening(block=_block()) if "invoice" not in text.lower() else None
+
+        with pytest.raises(HTTPException) as e:
+            await _call({**BODY, "documents": [_pdf_url("x")]}, screen=screen)
+        assert e.value.detail[0]["loc"] == ["body", "documents"]
+
+
+def _first_redacts(value, category):
+    """A screen that redacts ``value`` on the input scan only."""
+    async def screen(db, text):
+        if "invoice" in text.lower():
+            return sdlp.Screening(redactions=[(value, category)])
+        return None
+    return screen
+
+
+class TestSecondReviewFindings:
+    """Regressions for the second independent review."""
+
+    def test_a_long_document_with_many_fields_is_a_valid_reply(self):
+        answer = up.check_reply("c", _reply(usage={"input_tokens": 3_500_000, "state_tokens": 60_000,
+                                                   "schema_tokens": 9_000, "output_tokens": 900}), ["vendor", "total"])
+        assert answer.input_tokens == 3_500_000 and answer.billable_input == 69_000
+
+    def test_deep_nesting_is_a_422_not_a_500(self):
+        deep = "x"
+        for _ in range(2000):
+            deep = {"a": deep}
+        with pytest.raises(SystemOneValidationError) as e:
+            _validate({**BODY, "fields": {"f": {"type": "text", "instructions": deep}}})
+        assert _loc(e) == ["body", "fields"]
+        with pytest.raises(SystemOneValidationError) as e:
+            _validate({**BODY, "state": deep})
+        assert _loc(e) == ["body", "state"]
+        ok = "x"
+        for _ in range(20):
+            ok = {"a": ok}
+        assert _validate({**BODY, "state": ok})
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+    def test_nan_and_infinity_in_fields_are_422(self, bad):
+        with pytest.raises(SystemOneValidationError) as e:
+            _validate({**BODY, "fields": {"f": {"type": "estimate", "min": 0, "max": bad}}})
+        assert "NaN" in e.value.detail[0]["msg"]
+
+    def test_rotation_must_be_an_int(self):
+        raw = base64.b64encode(_png()).decode()
+        with pytest.raises(SystemOneValidationError):
+            _validate({**BODY, "images": [{"content_type": "image/png", "base64": raw, "rotation": 90.0}]})
+
+    def test_a_phone_mpo_becomes_a_plain_jpeg(self):
+        from PIL import Image
+
+        first, second = Image.new("RGB", (16, 16), "red"), Image.new("RGB", (16, 16), "blue")
+        buffer = io.BytesIO()
+        first.save(buffer, format="MPO", save_all=True, append_images=[second])
+        url = "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
+        image = _validate({**BODY, "images": [url]}).images[0]
+        data = base64.b64decode(image.split(",", 1)[1])
+        with Image.open(io.BytesIO(data)) as reopened:
+            assert reopened.format == "JPEG" and reopened.size == (16, 16)
+        plain = io.BytesIO()
+        first.save(plain, format="JPEG")
+        url = "data:image/jpeg;base64," + base64.b64encode(plain.getvalue()).decode()
+        assert _validate({**BODY, "images": [url]}).images[0] == url             # ordinary JPEGs untouched
+
+    async def test_an_infinite_setting_falls_back(self):
+        with patch.object(pkg, "_load_settings", AsyncMock(return_value={"extract.max_fields": float("inf")})):
+            assert (await pkg.get_extract_config(MagicMock()))["max_fields"] == pkg.DEFAULT_MAX_FIELDS
+
+    def test_only_documented_answer_keys_are_kept(self):
+        answer = {"type": "text", "value": "v", "confidence": 0.9, "valid": True, "complete": True,
+                  "identifier_spelling_attempt": {"value": "v2"}, "retry_input_tokens": 9, "failure_reason": "x"}
+        assert up.strip_diagnostics(answer) == {"type": "text", "value": "v", "confidence": 0.9, "valid": True,
+                                                "complete": True}
+
+    def test_output_dlp_reads_every_string_in_an_answer(self):
+        answers = {"id": {"type": "text", "value": "ok", "identifier_spelling_attempt": {"value": "123-45-6789"},
+                          "raw": '"123-45-6789"', "unit": "text"}}
+        assert "123-45-6789" in sdlp.answer_text(answers)
+        masked = sdlp.redact_answers(answers, [("123-45-6789", "us_ssn")])["id"]
+        assert "123-45-6789" not in json.dumps(masked) and masked["unit"] == "text" and masked["value"] == "ok"
+
+    async def test_a_full_gateway_queue_is_busy_not_sick(self):
+        backend = up.ExtractUpstreamBackend()
+        upstream = up.ExtractUpstream(name="c", url="https://m", timeout=0.05)
+        gate = backend._gate("c", 1)
+        await gate.acquire()                                   # someone else holds the only slot
+        try:
+            with pytest.raises(ExtractBackendError) as e:
+                await backend.extract(upstream, {"state": "s", "fields": {}}, [], concurrency=1)
+        finally:
+            gate.release()
+        assert e.value.status_code == 503
+

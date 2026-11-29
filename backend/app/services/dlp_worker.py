@@ -35,6 +35,16 @@ _dlp_queue: asyncio.Queue = asyncio.Queue(maxsize=10_000)
 # coverage loss under load is observable (it used to be a log line only).
 _queue_dropped_total: int = 0
 
+# Characters of request text held by queued (request id, text) items, per
+# process (System One requests, whose content is never stored), and the cap.
+MAX_QUEUED_TEXT_CHARS = 64_000_000
+_queued_text_chars: int = 0
+
+
+def _release_text_budget(chars: int) -> None:
+    global _queued_text_chars
+    _queued_text_chars = max(0, _queued_text_chars - chars)
+
 # Concurrent scan consumers per worker process. One serial consumer let scan
 # lag reach p95 ~77s under GLiNER bursts (measured); a few concurrent scans
 # parallelize across the thread-pool executor (torch releases the GIL).
@@ -148,9 +158,17 @@ async def enqueue_text_for_dlp(request_id: int, text: str) -> None:
     endpoints): the worker scans this text instead of reading the request
     back, and writes only the masked alert. Non-blocking, drops if full.
     """
-    global _queue_dropped_total
+    global _queue_dropped_total, _queued_text_chars
+    # The queue's 10,000 slots were sized for request ids; text items also
+    # share a character budget so a burst cannot pin gigabytes in memory.
+    if _queued_text_chars + len(text) > MAX_QUEUED_TEXT_CHARS:
+        _queue_dropped_total += 1
+        logger.warning("dlp_queue_text_budget_full", dropped_request_id=request_id,
+                       dropped_total=_queue_dropped_total)
+        return
     try:
         _dlp_queue.put_nowait((request_id, text))
+        _queued_text_chars += len(text)
     except asyncio.QueueFull:
         _queue_dropped_total += 1
         logger.warning("dlp_queue_full", dropped_request_id=request_id,
@@ -184,6 +202,8 @@ async def _consume_loop(worker_idx: int) -> None:
             item = await _dlp_queue.get()
             # A request id, or (request id, text) for content that is never stored.
             request_id, text = item if isinstance(item, tuple) else (item, None)
+            if text is not None:
+                _release_text_budget(len(text))
             try:
                 await _process_one(request_id, text=text)
             except Exception:

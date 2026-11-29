@@ -29,7 +29,7 @@ timing and token counts.
   one request itself (up to 32 decoded together on the 27B). The server admits
   callers one by one; up to `CLAIRIC_MAX_QUEUE` wait, the rest get `503`. A
   cancelled request is drained by the runtime before the next is admitted; the
-  server retries `ClairQueueFull` for up to 30 s meanwhile.
+  server retries `ClairQueueFull` for up to 30 s meanwhile, reusing the request it validated once.
 - **Disconnects** cancel the caller's work (waiting or running).
 - One instance per GPU. A second copy on the same card holds the weights twice
   and shares the same compute.
@@ -45,6 +45,7 @@ timing and token counts.
 | `CLAIRIC_HOST` / `CLAIRIC_PORT` | `127.0.0.1` / `18011` | |
 | `CLAIRIC_MAX_LENGTH` | `65273` | Input tokens per request (the runtime's maximum) |
 | `CLAIRIC_MAX_QUEUE` | `32` | Requests waiting behind the running one |
+| `CLAIRIC_QUEUE_TIMEOUT` | `60` | Seconds a request waits for its turn before `503` (keep below the gateway's timeout, so queueing reads as busy, not as a timed-out server); `0` = no limit |
 | `CLAIRIC_MAX_BODY_BYTES` | 13 MiB | 8 MiB of media as base64 plus the state |
 | `CLAIRIC_MEMORY_FRACTION` | unset | `torch.cuda.set_per_process_memory_fraction`, for a shared card |
 
