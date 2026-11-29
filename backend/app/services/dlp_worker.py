@@ -35,6 +35,16 @@ _dlp_queue: asyncio.Queue = asyncio.Queue(maxsize=10_000)
 # coverage loss under load is observable (it used to be a log line only).
 _queue_dropped_total: int = 0
 
+# Characters of request text held by queued (request id, text) items, per
+# process (System One requests, whose content is never stored), and the cap.
+MAX_QUEUED_TEXT_CHARS = 64_000_000
+_queued_text_chars: int = 0
+
+
+def _release_text_budget(chars: int) -> None:
+    global _queued_text_chars
+    _queued_text_chars = max(0, _queued_text_chars - chars)
+
 # Concurrent scan consumers per worker process. One serial consumer let scan
 # lag reach p95 ~77s under GLiNER bursts (measured); a few concurrent scans
 # parallelize across the thread-pool executor (torch releases the GIL).
@@ -141,6 +151,30 @@ async def enqueue_for_dlp(request_id: int) -> None:
                        dropped_total=_queue_dropped_total)
 
 
+async def enqueue_text_for_dlp(request_id: int, text: str) -> None:
+    """Enqueue a request for DLP scanning WITH its text, held in memory only.
+
+    For requests whose content is deliberately never stored (the System One
+    endpoints): the worker scans this text instead of reading the request
+    back, and writes only the masked alert. Non-blocking, drops if full.
+    """
+    global _queue_dropped_total, _queued_text_chars
+    # The queue's 10,000 slots were sized for request ids; text items also
+    # share a character budget so a burst cannot pin gigabytes in memory.
+    if _queued_text_chars + len(text) > MAX_QUEUED_TEXT_CHARS:
+        _queue_dropped_total += 1
+        logger.warning("dlp_queue_text_budget_full", dropped_request_id=request_id,
+                       dropped_total=_queue_dropped_total)
+        return
+    try:
+        _dlp_queue.put_nowait((request_id, text))
+        _queued_text_chars += len(text)
+    except asyncio.QueueFull:
+        _queue_dropped_total += 1
+        logger.warning("dlp_queue_full", dropped_request_id=request_id,
+                       dropped_total=_queue_dropped_total)
+
+
 async def _read_worker_concurrency(fallback: int = DLP_WORKER_DEFAULT_CONCURRENCY) -> int:
     """Target consumer count from app_config, clamped.
 
@@ -165,9 +199,13 @@ async def _consume_loop(worker_idx: int) -> None:
     """One scan consumer. Exits only via cancellation (resize/shutdown)."""
     while True:
         try:
-            request_id = await _dlp_queue.get()
+            item = await _dlp_queue.get()
+            # A request id, or (request id, text) for content that is never stored.
+            request_id, text = item if isinstance(item, tuple) else (item, None)
+            if text is not None:
+                _release_text_budget(len(text))
             try:
-                await _process_one(request_id)
+                await _process_one(request_id, text=text)
             except Exception:
                 logger.exception("dlp_process_failed", request_id=request_id)
             finally:
@@ -216,8 +254,13 @@ async def dlp_worker_loop() -> None:
         await asyncio.gather(*consumers, return_exceptions=True)
 
 
-async def _process_one(request_id: int) -> None:
-    """Process a single request for DLP scanning."""
+async def _process_one(request_id: int, text: str | None = None) -> None:
+    """Process a single request for DLP scanning.
+
+    ``text`` is given for requests whose content is not stored (System One):
+    it is scanned as is, and nothing is read back but the request row.
+    """
+    given_text = text
     from backend.app.db import crud
     from backend.app.db.session import get_async_db_context
     from backend.app.services.dlp_scanner import (
@@ -247,20 +290,23 @@ async def _process_one(request_id: int) -> None:
         # backend (_internal_chat) and never re-enters the gateway, so a scan
         # creates no request row of its own.
 
-        # Load response content
-        resp_result = await db.execute(
-            select(Response).where(Response.request_id == request_id)
-        )
-        resp = resp_result.scalar_one_or_none()
-        response_content = resp.content if resp else None
+        if given_text is not None:
+            text = given_text
+        else:
+            # Load response content
+            resp_result = await db.execute(
+                select(Response).where(Response.request_id == request_id)
+            )
+            resp = resp_result.scalar_one_or_none()
+            response_content = resp.content if resp else None
 
-        # Extract scannable text
-        text = extract_scannable_text(
-            messages=req.messages,
-            prompt=req.prompt,
-            response_content=response_content,
-            modality=req.modality if hasattr(req, "modality") else None,
-        )
+            # Extract scannable text
+            text = extract_scannable_text(
+                messages=req.messages,
+                prompt=req.prompt,
+                response_content=response_content,
+                modality=req.modality if hasattr(req, "modality") else None,
+            )
         if not text:
             return
 

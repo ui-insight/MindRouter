@@ -359,6 +359,30 @@ Prometheus: `mindrouter_decisions_requests_total{model,backend,status}`,
 `mindrouter_decisions_tokens_total{model,type=prompt|scoring|cached}`. Log
 event `decision_request`.
 
+### Data-loss prevention
+
+Requests go through the site's DLP policy (Admin → DLP), the same scanners,
+severity rules, ignore list and per-severity actions as chat
+(`services/systemone_dlp.py`). The state and every question's
+`instructions` and `criteria` are scanned; images are not (the audit row
+counts them as `dlp_unscanned_media`).
+
+- **Block** (prompt or both scope): refused before quota or any model call,
+  `422` with `{"detail": [{"loc": ["body", "state"], "msg": "...",
+  "type": "dlp_blocked", "ctx": {"severity", "categories"}}]}`, naming
+  categories, never values. The row is recorded as failed (`parameters.dlp =
+  "blocked"`) and nothing is charged.
+- **Redact**: offending values are replaced with `[REDACTED: category]` in
+  the state, instructions and criteria descriptions before any model sees
+  them; option ids and question ids are never changed. The response carries
+  `metadata.dlp = {"action": "redacted", "categories": [...]}`.
+- **Alert**: the text is handed to the DLP worker in memory
+  (`enqueue_text_for_dlp`) and only the masked finding is written. The state
+  is still never stored.
+
+With no severity set to Block or Redact there is no inline scan (zero added
+latency); a scanner outage fails open, as on chat.
+
 ### Monitoring a decision server
 
 An upstream is only a URL in a setting; by itself nothing watches it. To have

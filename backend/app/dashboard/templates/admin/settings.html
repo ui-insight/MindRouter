@@ -21,6 +21,7 @@
                 {% elif success == 'forward_history_updated' %}Reasoning history setting updated.
                 {% elif success == 'sampling_policies_updated' %}Sampling policies updated.
                 {% elif success == 'decisions_updated' %}Decisions API settings updated.
+                {% elif success == 'extract_updated' %}Extraction API settings updated.
                 {% elif success == 'auto_enrich_updated' %}Auto-enrichment setting updated.
                 {% elif success == 'enrich_config_updated' %}Enrichment configuration saved.
                 {% elif success == 'agreement_updated' %}Use agreement text saved.
@@ -234,6 +235,63 @@
                             </form>
                             {% else %}
                             <p class="mb-0">Decisions API: <span class="badge {% if decisions_enabled %}bg-success">Enabled{% else %}bg-secondary">Disabled{% endif %}</span> &middot; default <code>{{ decisions_default_model }}</code> &middot; vLLM <code>{{ decisions_allowed_models or '(none)' }}</code> &middot; upstream <code>{{ decisions_upstream_names | join(', ') or '(none)' }}</code></p>
+                            {% endif %}
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Extraction / System One: Extract API -->
+                <div class="col-lg-6">
+                    <div class="card">
+                        <div class="card-header"><h5 class="mb-0">Extraction API (System One: Extract) <span class="badge bg-warning text-dark">Experimental</span></h5></div>
+                        <div class="card-body">
+                            <p class="text-muted small"><code>POST /v1/systemone/extract</code> (alias <code>/v1/extract</code>) speaks Cloudflare Clairic's wire format: a <code>state</code> (text, JSON, images, PDFs) plus a schema of typed <code>fields</code> in; one typed value per field out, with a confidence, a null probability and, for text, the span it came from. No answer options are listed in advance; that is what the <a href="#decisions_enabled">decisions API</a> is for. Answered by extraction servers (Clairic behind <code>clairic_service</code>). Requests go through the site's DLP policy, as decisions do. Off by default.</p>
+                            {% if not is_read_only %}
+                            <form method="post" action="/admin/settings">
+                                <input type="hidden" name="action" value="set_extract">
+                                <div class="form-check form-switch mb-3">
+                                    <input class="form-check-input" type="checkbox" role="switch" id="extract_enabled" name="extract_enabled" {% if extract_enabled %}checked{% endif %}>
+                                    <label class="form-check-label" for="extract_enabled">Enable <code>/v1/systemone/extract</code></label>
+                                </div>
+                                <div class="mb-3">
+                                    <label for="extract_default_model" class="form-label">Default model</label>
+                                    <input type="text" class="form-control" id="extract_default_model" name="extract_default_model" value="{{ extract_default_model }}">
+                                    <div class="form-text">Answers <code>extract-latest</code> and requests that name no model. One of the servers below. <code>@cf/cloudflare/</code> names from Workers AI are accepted without the prefix.</div>
+                                </div>
+                                <div class="mb-3">
+                                    <label for="extract_upstreams" class="form-label">Extraction servers (JSON)</label>
+                                    <textarea class="form-control font-monospace" id="extract_upstreams" name="extract_upstreams" rows="5" spellcheck="false" placeholder='{"clairic": {"url": "https://host:8001", "api_key": "...", "model": "clairic", "timeout": 120, "images": true, "documents": true}}'>{{ extract_upstreams_json }}</textarea>
+                                    <div class="form-text">Model name &rarr; <code>url</code> (server root; <code>/v1/extract</code> is appended), optional <code>api_key</code> (its bearer token), <code>model</code> (name sent upstream), <code>timeout</code> seconds (up to 300; the first request of a new field-type combination and PDF pages take seconds), and <code>images</code> / <code>documents</code> (<code>true</code> if the server takes them). A stored key is shown as <code>(stored)</code>; leave it to keep the key, or type a new one. Health-checked only if the server is also registered on the Backends page with engine <em>Extraction server</em> and the same URL.</div>
+                                </div>
+                                <div class="mb-3">
+                                    <label for="extract_fallbacks" class="form-label">Fallbacks (JSON)</label>
+                                    <input type="text" class="form-control font-monospace" id="extract_fallbacks" name="extract_fallbacks" value="{{ extract_fallbacks_json }}" spellcheck="false" placeholder='{"clairic": "clairic-flash"}'>
+                                    <div class="form-text">Model name &rarr; the server that answers instead when it is not working (down, unreachable, timing out or busy). Both must be servers above. One hop only; the response's <code>model</code> names the one that answered and <code>metadata.fallback</code> says why.</div>
+                                </div>
+                                <div class="row g-2 mb-3">
+                                    <div class="col-md-4">
+                                        <label for="extract_max_state_chars" class="form-label">Longest state (characters)</label>
+                                        <input type="number" class="form-control" id="extract_max_state_chars" name="extract_max_state_chars" min="1" max="262144" value="{{ extract_max_state_chars }}">
+                                    </div>
+                                    <div class="col-md-4">
+                                        <label for="extract_max_fields" class="form-label">Most fields per request</label>
+                                        <input type="number" class="form-control" id="extract_max_fields" name="extract_max_fields" min="1" max="256" value="{{ extract_max_fields }}">
+                                    </div>
+                                    <div class="col-md-4">
+                                        <label for="extract_backend_concurrency" class="form-label">Per-server concurrency</label>
+                                        <input type="number" class="form-control" id="extract_backend_concurrency" name="extract_backend_concurrency" min="1" max="64" value="{{ extract_backend_concurrency }}">
+                                    </div>
+                                    <div class="form-text">Clairic reads about 65,000 tokens (262,144 characters at most). It decodes up to 32 fields at once and runs larger schemas in more passes. Concurrency is per app worker; a Clairic server answers one request at a time and queues the rest.</div>
+                                </div>
+                                <div class="form-check form-switch mb-3">
+                                    <input class="form-check-input" type="checkbox" role="switch" id="extract_diagnostics" name="extract_diagnostics" {% if extract_diagnostics %}checked{% endif %}>
+                                    <label class="form-check-label" for="extract_diagnostics">Keep the runtime's diagnostic keys in answers</label>
+                                    <div class="form-text">Off: answers carry Cloudflare's documented keys only. On: also <code>decoder</code>, <code>raw</code>, <code>tokens</code>, <code>log_probability</code> and the <code>*_method</code> keys (for debugging).</div>
+                                </div>
+                                <button type="submit" class="btn btn-primary btn-sm">Save</button>
+                            </form>
+                            {% else %}
+                            <p class="mb-0">Extraction API: <span class="badge {% if extract_enabled %}bg-success">Enabled{% else %}bg-secondary">Disabled{% endif %}</span> &middot; default <code>{{ extract_default_model }}</code> &middot; servers <code>{{ extract_upstream_names | join(', ') or '(none)' }}</code></p>
                             {% endif %}
                         </div>
                     </div>

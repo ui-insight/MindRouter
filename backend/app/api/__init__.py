@@ -32,6 +32,7 @@ from backend.app.api.mesh_api import router as mesh_router
 from backend.app.api.apps_api import router as apps_router
 from backend.app.api.me_api import router as me_router
 from backend.app.api.decisions_api import router as decisions_router
+from backend.app.api.extract_api import router as extract_router
 
 # Create main API router
 api_router = APIRouter()
@@ -53,5 +54,6 @@ api_router.include_router(mesh_router)
 api_router.include_router(apps_router)
 api_router.include_router(me_router)
 api_router.include_router(decisions_router)
+api_router.include_router(extract_router)
 
 __all__ = ["api_router"]
