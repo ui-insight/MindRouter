@@ -162,11 +162,14 @@ field types, state length, image and document counts, option flags, the
 requested model name, fallback and DLP outcome. **The state, field names,
 instructions, images and documents are never stored or logged.** The row
 records every token the server processed (`input_tokens`, `output_tokens`).
-Quota is charged by MindRouter's usual rule, input plus output with cached
+Quota is charged by MindRouter's usual rule, input plus output with repeated
 input charged once: `state_tokens + image_tokens + schema_tokens +
-output_tokens`. (`input_tokens` counts the state again for each field task,
-which the server reads from its prefix cache.) Without that breakdown, all of
-`input_tokens`. A failed or blocked request is charged nothing.
+output_tokens`. (`input_tokens` counts the state and images again for each
+pass, one per field or list item, because Cloudflare's runtime reads them again
+for each. The server's optional prefix reuse reads a shared image or PDF prefix
+once; the reported `usage` and the charge are the same either way.) Without
+that breakdown, all of `input_tokens`. A failed or blocked request is charged
+nothing.
 
 Prometheus: `mindrouter_extract_requests_total{model,backend,status}`,
 `mindrouter_extract_fields_total{model,type}`,
@@ -205,3 +208,9 @@ while unhealthy, disabled, draining or circuit-open (the fallback answers, or
 `clairic_service/` wraps Cloudflare's runtime: one request at a time (the
 runtime's rule) with a bounded queue (`503` when full), a bearer key, a 13 MiB
 body cap and `/health`. See its README for the venv and the systemd unit.
+
+With `CLAIRIC_PREFIX_REUSE=1` the server prefills the image or PDF tokens a
+request's passes share once instead of once per pass. On marten's H200 that
+took receipt photos from 5.4 s to 1.35 s and four PDF pages from 30 s to 4.9 s,
+with text unchanged and 99% of fields identical to the runtime's own path
+(README: Behaviour). It is off by default; `/health` with the key reports it.
