@@ -59,7 +59,13 @@ from backend.app.services.extract import (
     resolve_name,
 )
 from backend.app.services.extract.upstream import remap_spans, strip_diagnostics
-from backend.app.services.extract.wire import ExtractWire, field_text, redact_fields, validate_extract
+from backend.app.services.extract.wire import (
+    ExtractWire,
+    check_pdf_pages,
+    field_text,
+    redact_fields,
+    validate_extract,
+)
 
 logger = get_logger(__name__)
 
@@ -250,6 +256,8 @@ async def extract(
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="The extraction API is not enabled on this server")
     try:
         wire = validate_extract(body, max_state_chars=cfg["max_state_chars"], max_fields=cfg["max_fields"])
+        # A PDF longer than the model reads: refused here, with what to do instead.
+        await check_pdf_pages(wire, cfg["max_state_chars"])
     except SystemOneValidationError as e:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=e.detail) from None
 

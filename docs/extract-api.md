@@ -49,7 +49,7 @@ Normal MindRouter API key auth. Disabled → `404`.
 | `model` | Optional. `null` or `extract-latest` → `extract.default_model`. A leading `@cf/cloudflare/` is dropped; `clairic-27b` means `clairic`. Otherwise a name in `extract.upstreams`. |
 | `images` | ≤ 4: data URL or `{content_type, base64, rotation}` (rotation the integer 0/90/180/270). PNG, JPEG or WebP, checked to really be that type; 4 MiB and 16 MP each. A multi-picture phone JPEG (MPO) is sent as a plain JPEG of its first picture. No remote URLs. |
 | `documents` | ≤ 4 PDFs: `data:application/pdf;base64,…` or `{content_type: "application/pdf", base64}`; must start `%PDF-`; 4 MiB each. |
-| media together | Images + documents ≤ 4 items and ≤ 8 MiB decoded. (Clairic also caps rendered pages + images at 4: its 422.) |
+| media together | Images + documents ≤ 4 items and ≤ 8 MiB decoded, and **images + PDF pages ≤ 4** (the model reads each page as a picture). The gateway counts the pages (page tree only, off the event loop, 5 s at most, up to 100) before quota or the model, and refuses a longer PDF with a 422 that says what to do instead: send its text layer as `state` (up to `extract.max_state_chars`), or run a scanned PDF through `POST /v1/ocr` first and send the text, or send only the pages that hold the answer. A PDF it cannot count goes on; the model server's own refusal for the same reason gets the same advice. |
 | `reference_date` | Optional ISO date `YYYY-MM-DD`. |
 | `options` | Only `include_quantiles` and `return_state_text`, booleans. |
 | anything else | `422` (`extra_forbidden`), as Clairic does. |
@@ -112,7 +112,7 @@ extraction model 'clairic': …", "type": "value_error"}]`.
 | 401 | No or bad API key |
 | 404 | API disabled |
 | 413 | Body too large |
-| 422 | Gateway validation, the model server's refusal, or a DLP block (`type: "dlp_blocked"`) |
+| 422 | Gateway validation (including a PDF longer than 4 pages, with what to send instead), the model server's refusal, or a DLP block (`type: "dlp_blocked"`) |
 | 429 | Quota or RPM |
 | 502 | Server unreachable, failed, or a reply that fails the checks |
 | 503 | Unavailable (down, disabled, circuit open) or busy, with `Retry-After`, and no usable fallback |

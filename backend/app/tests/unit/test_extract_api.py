@@ -88,6 +88,28 @@ def _pdf_url(text="Hello") -> str:
     return "data:application/pdf;base64," + base64.b64encode(_pdf(text)).decode()
 
 
+def _pdf_pages(n: int) -> bytes:
+    """An ``n``-page PDF (empty pages)."""
+    objs = [b"<</Type/Catalog/Pages 2 0 R>>",
+            b"<</Type/Pages/Kids[" + b" ".join(b"%d 0 R" % (3 + i) for i in range(n)) + b"]/Count %d>>" % n]
+    objs += [b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]>>"] * n
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, o in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + o + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    for off in offsets:
+        out += b"%010d 00000 n \n" % off
+    out += b"trailer\n<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
+def _pages_url(n: int) -> str:
+    return "data:application/pdf;base64," + base64.b64encode(_pdf_pages(n)).decode()
+
+
 def _validate(body, max_state_chars=262_144, max_fields=64):
     return w.validate_extract(body, max_state_chars=max_state_chars, max_fields=max_fields)
 
@@ -1354,3 +1376,76 @@ class TestSecondReviewFindings:
             gate.release()
         assert e.value.status_code == 503
 
+
+
+class TestLongPdf:
+    """A PDF longer than the model reads (4 pages and images together) is a 422
+    that says what to do instead: its text layer as `state`, or OCR first."""
+
+    def test_page_count(self):
+        assert w.pdf_page_count(_pdf()) == 1
+        assert w.pdf_page_count(_pdf_pages(5)) == 5
+        assert w.pdf_page_count(b"%PDF-1.4\n" + b"garbage " * 1000) is None
+        assert w.pdf_page_count(_pdf_pages(150)) == w.PAGE_COUNT_LIMIT + 1     # counting stops there
+
+    async def test_five_pages_are_refused_with_advice(self):
+        wire = _validate({**BODY, "documents": [_pages_url(5)]})      # the cheap checks pass
+        with pytest.raises(SystemOneValidationError) as e:
+            await w.check_pdf_pages(wire, 262_144)
+        detail = e.value.detail[0]
+        assert detail["loc"] == ["body", "documents"]
+        msg = detail["msg"]
+        assert "must not exceed 4" in msg and "this request has 5 PDF pages" in msg
+        assert "text layer" in msg and "put it in state" in msg and "262,144 characters" in msg
+        assert "POST /v1/ocr" in msg and "4 at most" in msg
+
+    async def test_pages_and_images_count_together_across_documents(self):
+        wire = _validate({**BODY, "images": [_png_url()] * 2, "documents": [_pages_url(3)]})
+        with pytest.raises(SystemOneValidationError) as e:
+            await w.check_pdf_pages(wire)
+        assert "this request has 3 PDF pages and 2 images" in e.value.detail[0]["msg"]
+        wire = _validate({**BODY, "documents": [_pages_url(3), _pages_url(2)]})
+        with pytest.raises(SystemOneValidationError) as e:
+            await w.check_pdf_pages(wire)
+        assert "this request has 5 PDF pages" in e.value.detail[0]["msg"]
+
+    @pytest.mark.parametrize("images,documents", [(0, [4]), (2, [2]), (3, [1]), (0, [1, 1, 1, 1]), (4, [])])
+    async def test_up_to_four_go_through(self, images, documents):
+        wire = _validate({**BODY, "images": [_png_url()] * images, "documents": [_pages_url(n) for n in documents]})
+        await w.check_pdf_pages(wire)
+
+    async def test_a_very_long_pdf_is_counted_only_so_far(self):
+        wire = _validate({**BODY, "documents": [_pages_url(150)]})
+        with pytest.raises(SystemOneValidationError) as e:
+            await w.check_pdf_pages(wire)
+        assert f"more than {w.PAGE_COUNT_LIMIT} PDF pages" in e.value.detail[0]["msg"]
+
+    async def test_a_pdf_that_cannot_be_counted_goes_on(self):
+        broken = "data:application/pdf;base64," + base64.b64encode(b"%PDF-1.4\n" + b"x" * 2000).decode()
+        await w.check_pdf_pages(_validate({**BODY, "documents": [broken]}))
+
+    async def test_counting_that_takes_too_long_goes_on(self):
+        import time
+
+        slow = lambda data: time.sleep(0.5) or 9   # noqa: E731
+        with patch.object(w, "pdf_page_count", slow):
+            await w.check_pdf_pages(_validate({**BODY, "documents": [_pages_url(9)]}), timeout=0.05)
+
+    async def test_the_route_refuses_before_quota_dlp_or_the_model(self):
+        with pytest.raises(HTTPException) as e:
+            await _call({**BODY, "documents": [_pages_url(21)]})
+        assert e.value.status_code == 422 and "this request has 21 PDF pages" in e.value.detail[0]["msg"]
+        assert "POST /v1/ocr" in e.value.detail[0]["msg"]
+        e.value.mocks.quota.assert_not_awaited()
+        e.value.mocks.screen.assert_not_awaited()
+        e.value.mocks.backend.extract.assert_not_awaited()
+
+    async def test_the_model_servers_own_page_refusal_gets_the_same_advice(self):
+        message = "PDF pages and images together must not exceed 4"
+        handler = lambda r: httpx.Response(422, json={"detail": message})  # noqa: E731
+        with pytest.raises(SystemOneValidationError) as e:
+            await TestUpstreamClient()._call(handler)
+        msg = e.value.detail[0]["msg"]
+        assert msg.startswith("rejected by extraction model 'clairic': " + message)
+        assert "text layer" in msg and "POST /v1/ocr" in msg
+        assert "ocr" not in e.value.audit_message.lower()
