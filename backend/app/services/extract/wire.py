@@ -27,6 +27,7 @@ the shape ``/v1/systemone`` answers with.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import datetime
@@ -47,6 +48,13 @@ FIELD_TYPES = ("text", "number", "date", "time", "datetime", "duration", "boolea
 FIELD_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]{0,63}$")
 MAX_FIELDS_CHARS = 256_000          # the whole ``fields`` block as JSON (the decisions cap on questions)
 MAX_MEDIA_ITEMS = MAX_IMAGES        # images + documents together (Clairic: 4)
+# Clairic renders every PDF page as a picture and takes 4 pictures per request
+# (clairic_runtime: "PDF pages and images together must not exceed 4").
+MAX_MEDIA_PAGES = 4
+# Counting stops past this many pages (the answer is "too many" either way), and
+# gives up after PAGE_COUNT_TIMEOUT seconds (then the model server's own check applies).
+PAGE_COUNT_LIMIT = 100
+PAGE_COUNT_TIMEOUT = 5.0
 MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
 MAX_MEDIA_BYTES = 8 * 1024 * 1024   # images + documents, decoded
 MAX_DOCUMENT_CHARS = int((MAX_DOCUMENT_BYTES + 2) // 3 * 4 * 1.05) + 16
@@ -280,6 +288,69 @@ def _documents(raw: Any) -> tuple[list[str], list[bytes]]:
         urls.append("data:application/pdf;base64," + base64.b64encode(data).decode("ascii"))
         blobs.append(data)
     return urls, blobs
+
+
+async def check_pdf_pages(wire: ExtractWire, max_state_chars: int | None = None,
+                          timeout: float = PAGE_COUNT_TIMEOUT) -> None:
+    """Refuse (422) a request whose PDF pages and images exceed what the model
+    reads, saying what to do instead, before quota or a model call. Counting
+    runs off the event loop; PDFs that cannot be counted, or not in time, go
+    on to the model server, which applies the same limit (and whose refusal
+    gets the same advice)."""
+    if not wire.document_bytes:
+        return
+    try:
+        counts = await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(None, _page_counts, wire.document_bytes), timeout)
+    except asyncio.TimeoutError:
+        return
+    pages = sum(count for count in counts if count is not None)
+    if pages + len(wire.images) > MAX_MEDIA_PAGES:
+        capped = any(count is not None and count > PAGE_COUNT_LIMIT for count in counts)
+        raise _err(["documents"], too_many_pages_message(pages, len(wire.images), max_state_chars, capped))
+
+
+def _page_counts(blobs: list[bytes]) -> list[int | None]:
+    return [pdf_page_count(data) for data in blobs]
+
+
+def pdf_page_count(data: bytes) -> int | None:
+    """Pages in a PDF, read from its page tree (nothing is rendered or
+    extracted), counted up to PAGE_COUNT_LIMIT + 1; None when the file cannot
+    be read (damaged, encrypted ...)."""
+    try:
+        from pdfminer.pdfdocument import PDFDocument
+        from pdfminer.pdfpage import PDFPage
+        from pdfminer.pdfparser import PDFParser
+
+        document = PDFDocument(PDFParser(io.BytesIO(data)))
+        count = 0
+        for _ in PDFPage.create_pages(document):
+            count += 1
+            if count > PAGE_COUNT_LIMIT:
+                break
+        return count
+    except Exception:
+        return None
+
+
+def long_pdf_advice(max_state_chars: int | None = None) -> str:
+    """What to do with a PDF longer than the model reads as pictures."""
+    room = f", which takes up to {max_state_chars:,} characters on this server" if max_state_chars else ""
+    return ("For a longer PDF, send its text instead: extract the text layer (for example with pdfplumber "
+            f"or pypdf) and put it in state{room}. For a scanned PDF with no text layer, run it through "
+            "MindRouter's OCR first (POST /v1/ocr) and send the text it returns. Or send only the pages "
+            f"that hold the answer, {MAX_MEDIA_PAGES} at most.")
+
+
+def too_many_pages_message(pages: int, images: int, max_state_chars: int | None = None,
+                           capped: bool = False) -> str:
+    counted = (f"more than {PAGE_COUNT_LIMIT} PDF pages" if capped
+               else f"{pages} PDF page{'s' if pages != 1 else ''}")
+    if images:
+        counted += f" and {images} image{'s' if images != 1 else ''}"
+    return (f"PDF pages and images together must not exceed {MAX_MEDIA_PAGES} (the model reads each page as "
+            f"a picture); this request has {counted}. {long_pdf_advice(max_state_chars)}")
 
 
 def _reference_date(raw: Any) -> str | None:

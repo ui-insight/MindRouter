@@ -213,9 +213,15 @@ class ExtractUpstreamBackend:
             # The server refused the request's content: the caller's to fix. Its
             # wording goes back to the caller (it is about their own request),
             # never into the audit row or the logs.
+            detail = _detail_text(resp)
+            if "PDF pages and images together" in detail:
+                # A PDF the gateway could not count: same advice as the gateway's own refusal.
+                from .wire import long_pdf_advice
+
+                detail = f"{detail.rstrip('. ')}. {long_pdf_advice()}"
             raise SystemOneValidationError(
                 [{"loc": ["body"], "type": "value_error",
-                  "msg": f"rejected by extraction model '{upstream.name}': {_detail_text(resp)}"}],
+                  "msg": f"rejected by extraction model '{upstream.name}': {detail}"}],
                 audit_message=f"rejected by extraction model '{upstream.name}' (HTTP {resp.status_code})",
             )
         if resp.status_code in (429, 503, 529):
