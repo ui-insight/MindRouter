@@ -1,0 +1,1123 @@
+############################################################
+#
+# mindrouter - unit tests for the extraction API (System One:
+# Extract): services/extract, api/extract_api, the System One
+# DLP layer (services/systemone_dlp) on both /v1/systemone and
+# /v1/systemone/extract, the DLP worker's in-memory text items,
+# and the `extract` backend engine (migration 092).
+#
+# No network, no model: the extraction server is replaced by
+# fakes, httpx by a MockTransport.
+#
+############################################################
+
+"""Unit tests for the extraction API and System One DLP."""
+
+import asyncio
+import base64
+import importlib.util
+import io
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
+from fastapi import HTTPException
+
+import backend.app.api.decisions_api as decisions_api
+import backend.app.api.extract_api as api
+from backend.app.services import extract as pkg
+from backend.app.services import systemone_dlp as sdlp
+from backend.app.services.decisions import upstream as dec_up
+from backend.app.services.decisions.systemone import SystemOneValidationError
+from backend.app.services.extract import ExtractBackendError
+from backend.app.services.extract import upstream as up
+from backend.app.services.extract import wire as w
+
+_APP = Path(__file__).resolve().parents[2]
+_REPO = _APP.parents[1]
+
+SECRET = "Northwind Supply"
+STATE = "Invoice from Northwind Supply. Issued 2026-09-02. Items: Pens; Paper. Total: $1080.00."
+BODY = {"state": STATE, "fields": {"vendor": {"type": "text", "instructions": "The invoice vendor."},
+                                   "total": {"type": "number", "decimals": 2}}}
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+
+def _png(size=(8, 8)) -> bytes:
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", size, "red").save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _png_url(size=(8, 8)) -> str:
+    return "data:image/png;base64," + base64.b64encode(_png(size)).decode()
+
+
+def _pdf(text="Hello") -> bytes:
+    """A one-page PDF whose text layer says ``text``."""
+    stream = ("BT /F1 12 Tf 20 100 Td (%s) Tj ET" % text).encode()
+    objs = [
+        b"<</Type/Catalog/Pages 2 0 R>>",
+        b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+        b"<</Length %d>>stream\n" % len(stream) + stream + b"\nendstream",
+        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, o in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + o + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    for off in offsets:
+        out += b"%010d 00000 n \n" % off
+    out += b"trailer\n<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
+def _pdf_url(text="Hello") -> str:
+    return "data:application/pdf;base64," + base64.b64encode(_pdf(text)).decode()
+
+
+def _validate(body, max_state_chars=262_144, max_fields=64):
+    return w.validate_extract(body, max_state_chars=max_state_chars, max_fields=max_fields)
+
+
+def _loc(excinfo):
+    return excinfo.value.detail[0]["loc"]
+
+
+# --------------------------------------------------------------------------
+# 1. the wire
+# --------------------------------------------------------------------------
+
+class TestWire:
+    def test_a_minimal_request(self):
+        wire = _validate(BODY)
+        assert wire.state == STATE and list(wire.fields) == ["vendor", "total"]
+        assert wire.images == [] and wire.documents == [] and wire.model is None
+        assert wire.payload() == {"state": STATE, "fields": BODY["fields"]}
+
+    def test_structured_state_is_rendered_as_json_text(self):
+        wire = _validate({**BODY, "state": {"vendor": "Café", "lines": [1, 2]}})
+        assert wire.state == '{"vendor": "Café", "lines": [1, 2]}'
+
+    @pytest.mark.parametrize("key", ["questions", "stream", "temperature"])
+    def test_unknown_keys_are_refused_as_clairic_does(self, key):
+        with pytest.raises(SystemOneValidationError) as e:
+            _validate({**BODY, key: 1})
+        assert _loc(e) == ["body", key] and e.value.detail[0]["type"] == "extra_forbidden"
+
+    @pytest.mark.parametrize("body", [[], "text", None, 3])
+    def test_the_body_must_be_an_object(self, body):
+        with pytest.raises(SystemOneValidationError):
+            _validate(body)
+
+    @pytest.mark.parametrize("fields", [None, {}, [], "total"])
+    def test_fields_are_required(self, fields):
+        with pytest.raises(SystemOneValidationError) as e:
+            _validate({**BODY, "fields": fields})
+        assert _loc(e) == ["body", "fields"]
+
+    def test_field_limits(self):
+        many = {f"f{i}": {"type": "text"} for i in range(5)}
+        with pytest.raises(SystemOneValidationError):
+            _validate({**BODY, "fields": many}, max_fields=4)
+        assert len(_validate({**BODY, "fields": many}, max_fields=5).fields) == 5
+        huge = {"f": {"type": "text", "instructions": "x" * (w.MAX_FIELDS_CHARS + 1)}}
+        with pytest.raises(SystemOneValidationError):
+            _validate({**BODY, "fields": huge})
+
+    @pytest.mark.parametrize("name", ["1st", "has space", "x" * 65, "", "é"])
+    def test_field_names_follow_clairics_rule(self, name):
+        with pytest.raises(SystemOneValidationError):
+            _validate({**BODY, "fields": {name: {"type": "text"}}})
+
+    @pytest.mark.parametrize("spec", ["text", {"type": "string"}, {"instructions": "no type"}, {"type": None}])
+    def test_each_field_needs_a_known_type(self, spec):
+        with pytest.raises(SystemOneValidationError):
+            _validate({**BODY, "fields": {"f": spec}})
+
+    def test_every_clairic_type_is_accepted(self):
+        fields = {f"f_{t}": {"type": t} for t in w.FIELD_TYPES}
+        assert len(_validate({**BODY, "fields": fields}).fields) == len(w.FIELD_TYPES)
+
+    def test_state_limits(self):
+        with pytest.raises(SystemOneValidationError) as e:
+            _validate({**BODY, "state": "x" * 11}, max_state_chars=10)
+        assert _loc(e) == ["body", "state"]
+        with pytest.raises(SystemOneValidationError):
+            _validate({**BODY, "state": 12})
+        with pytest.raises(SystemOneValidationError):
+            _validate({**BODY, "state": "   "})          # nothing to read
+        assert _validate({**BODY, "state": "", "images": [_png_url()]}).state == ""
+
+    def test_model_must_be_a_string(self):
+        with pytest.raises(SystemOneValidationError):
+            _validate({**BODY, "model": 7})
+        assert _validate({**BODY, "model": "@cf/cloudflare/clairic"}).model == "@cf/cloudflare/clairic"
+
+    def test_images_are_checked_and_rotation_is_kept(self):
+        url = _png_url()
+        raw = base64.b64encode(_png()).decode()
+        wire = _validate({**BODY, "images": [url, {"content_type": "image/png", "base64": raw, "rotation": 90}]})
+        assert wire.images[0].startswith("data:image/png;base64,")
+        assert wire.images[1] == {"content_type": "image/png", "base64": raw, "rotation": 90}
+
+    @pytest.mark.parametrize("image", [
+        "https://example.com/a.png",
+        "data:image/png;base64,bm90IGFuIGltYWdl",
+        {"content_type": "image/png", "base64": "!!!"},
+        {"content_type": "image/png", "base64": "AAAA", "rotation": 45},
+        {"content_type": "image/png", "base64": "AAAA", "rotation": True},
+    ])
+    def test_bad_images_are_refused(self, image):
+        with pytest.raises(SystemOneValidationError) as e:
+            _validate({**BODY, "images": [image]})
+        assert e.value.detail[0]["loc"][1] == "images"
+
+    def test_documents_are_pdfs(self):
+        wire = _validate({**BODY, "documents": [_pdf_url("hi"),
+                                                {"content_type": "application/pdf",
+                                                 "base64": base64.b64encode(_pdf()).decode()}]})
+        assert len(wire.documents) == 2 and all(d.startswith("data:application/pdf;base64,") for d in wire.documents)
+        assert all(b.startswith(b"%PDF-") for b in wire.document_bytes)
+        assert "documents" in wire.payload() and "document_bytes" not in wire.payload()
+
+    @pytest.mark.parametrize("document", [
+        "https://example.com/a.pdf",
+        "data:application/pdf;base64," + base64.b64encode(b"not a pdf").decode(),
+        {"content_type": "text/plain", "base64": base64.b64encode(_pdf()).decode()},
+        {"content_type": "application/pdf", "base64": base64.b64encode(_pdf()).decode(), "url": "x"},
+        {"content_type": "application/pdf", "base64": "%%%"},
+        7,
+    ])
+    def test_bad_documents_are_refused(self, document):
+        with pytest.raises(SystemOneValidationError) as e:
+            _validate({**BODY, "documents": [document]})
+        assert e.value.detail[0]["loc"][1] == "documents"
+
+    def test_images_and_documents_share_four_slots(self):
+        with pytest.raises(SystemOneValidationError):
+            _validate({**BODY, "images": [_png_url()] * 3, "documents": [_pdf_url()] * 2})
+        assert _validate({**BODY, "images": [_png_url()] * 2, "documents": [_pdf_url()] * 2})
+
+    def test_media_share_eight_mebibytes(self):
+        big = b"%PDF-1.4\n" + b"0" * (3 * 1024 * 1024)
+        url = "data:application/pdf;base64," + base64.b64encode(big).decode()
+        with pytest.raises(SystemOneValidationError) as e:
+            _validate({**BODY, "documents": [url, url, url]})
+        assert "MiB in total" in e.value.detail[0]["msg"]
+
+    @pytest.mark.parametrize("value,ok", [("2026-11-29", True), ("2026-02-30", False), ("11/29/2026", False),
+                                          (20261129, False)])
+    def test_reference_date(self, value, ok):
+        if ok:
+            assert _validate({**BODY, "reference_date": value}).reference_date == value
+        else:
+            with pytest.raises(SystemOneValidationError):
+                _validate({**BODY, "reference_date": value})
+
+    def test_options(self):
+        wire = _validate({**BODY, "options": {"include_quantiles": True}})
+        assert wire.payload()["options"] == {"include_quantiles": True}
+        for bad in ({"include_quantiles": "yes"}, {"diagnostics": True}, ["include_quantiles"]):
+            with pytest.raises(SystemOneValidationError):
+                _validate({**BODY, "options": bad})
+
+    def test_field_text_is_the_callers_words_not_names_or_types(self):
+        fields = {"ssn": {"type": "enum", "instructions": "Pick one", "options": ["alpha", "beta"],
+                          "items": {"type": "text"}}}
+        assert w.field_text(fields) == ["Pick one", "alpha", "beta"]
+
+
+# --------------------------------------------------------------------------
+# 2. configuration
+# --------------------------------------------------------------------------
+
+class TestConfig:
+    async def _cfg(self, rows):
+        with patch.object(pkg, "_load_settings", AsyncMock(return_value=rows)):
+            return await pkg.get_extract_config(MagicMock())
+
+    async def test_defaults_are_off(self):
+        cfg = await self._cfg({})
+        assert cfg["enabled"] is False and cfg["default_model"] == "clairic" and cfg["upstreams"] == {}
+        assert cfg["max_state_chars"] == 262_144 and cfg["max_fields"] == 64 and cfg["backend_concurrency"] == 4
+        assert cfg["diagnostics"] is False and cfg["fallbacks"] == {}
+
+    async def test_limits_are_clamped_and_garbage_falls_back(self):
+        cfg = await self._cfg({"extract.max_state_chars": 10**9, "extract.max_fields": "lots",
+                               "extract.backend_concurrency": 0})
+        assert cfg["max_state_chars"] == pkg.MAX_STATE_CHARS and cfg["max_fields"] == 64
+        assert cfg["backend_concurrency"] == 1
+
+    async def test_upstreams_and_fallbacks(self):
+        servers = {"clairic": {"url": "https://m:8001/", "api_key": "k", "model": "clairic", "images": True},
+                   "flash": {"url": "https://n:8001"}, "bad": {"url": "ftp://x"}}
+        cfg = await self._cfg({"extract.upstreams": servers,
+                               "extract.fallbacks": {"clairic": "flash", "flash": "nowhere"}})
+        assert set(cfg["upstreams"]) == {"clairic", "flash"}
+        assert cfg["upstreams"]["clairic"].url == "https://m:8001" and cfg["upstreams"]["clairic"].images
+        assert cfg["fallbacks"] == {"clairic": "flash"}
+
+    def test_parse_fallbacks(self):
+        ok, problems = pkg.parse_fallbacks({"a": "b"}, ["a", "b"])
+        assert ok == {"a": "b"} and problems == []
+        for raw in ({"a": "a"}, {"a": "z"}, {"z": "a"}, {"a": 1}, ["a"]):
+            assert pkg.parse_fallbacks(raw, ["a", "b"])[1]
+
+    @pytest.mark.parametrize("requested,name", [
+        (None, "clairic"), ("extract-latest", "clairic"), ("@cf/cloudflare/clairic", "clairic"),
+        ("clairic-27b", "clairic"), ("@cf/cloudflare/flash", "flash"), ("other", "other"),
+    ])
+    def test_resolve_name(self, requested, name):
+        cfg = {"default_model": "clairic", "upstreams": {"clairic": 1, "flash": 2}}
+        assert pkg.resolve_name(requested, cfg) == name
+
+    def test_parse_extract_upstreams(self):
+        good, problems = up.parse_extract_upstreams(
+            {"c": {"url": "https://h:8001", "timeout": 300, "documents": True}})
+        assert problems == [] and good["c"].documents and good["c"].timeout == 300.0
+        for spec in ({"url": "https://h", "timeout": 301}, {"url": "https://h", "images": "yes"},
+                     {"url": "https://h", "extra": 1}, {"url": "h"}, {"url": "https://h", "api_key": ""},
+                     {"url": "https://h", "model": ""}, "https://h"):
+            assert up.parse_extract_upstreams({"c": spec})[1], spec
+        assert up.parse_extract_upstreams({"bad name!": {"url": "https://h"}})[1]
+        assert up.parse_extract_upstreams([])[1]
+
+    def test_keys_are_masked_for_the_form_and_restored_on_save(self):
+        stored = {"c": {"url": "https://h", "api_key": "secret"}}
+        masked = dec_up.mask_keys(stored)
+        assert masked["c"]["api_key"] == dec_up.KEY_PLACEHOLDER
+        restored, problems = dec_up.restore_keys(masked, stored)
+        assert restored == stored and problems == []
+
+
+# --------------------------------------------------------------------------
+# 3. the extraction server's reply
+# --------------------------------------------------------------------------
+
+def _reply(**over):
+    data = {
+        "model": "clairic",
+        "answers": {
+            "vendor": {"type": "text", "value": SECRET, "confidence": 0.999, "p_null": 1e-7, "span": [13, 29],
+                       "decoder": "parallel-ar-json-scalar-v1", "raw": '"Northwind Supply"', "tokens": 6,
+                       "log_probability": -0.001, "span_method": "unique_literal_match",
+                       "grounding_method": "literal_source", "confidence_method": "ar_sequence_probability"},
+            "total": {"type": "number", "value": 1080.0, "confidence": 0.99, "p_null": 1e-6, "span": [77, 85]},
+        },
+        "truncated": False,
+        "usage": {"state_tokens": 37, "image_tokens": 0, "schema_tokens": 1601, "input_tokens": 2008,
+                  "output_tokens": 31, "passes": 6},
+    }
+    data.update(over)
+    return data
+
+
+class TestReply:
+    def test_a_good_reply(self):
+        answer = up.check_reply("clairic", _reply(), ["vendor", "total"])
+        assert answer.input_tokens == 2008 and answer.output_tokens == 31 and answer.usage["passes"] == 6
+        assert answer.upstream_model == "clairic" and answer.truncated is False and answer.state_text is None
+
+    @pytest.mark.parametrize("change", [
+        {"answers": None},
+        {"answers": {"vendor": {}}},
+        {"answers": {"vendor": "x", "total": {}}},
+        {"answers": {"vendor": {"confidence": 1.5}, "total": {}}},
+        {"answers": {"vendor": {"p_null": "low"}, "total": {}}},
+        {"answers": {"vendor": {"confidences": [0.5, 2]}, "total": {}}},
+        {"answers": {"vendor": {"confidences": 0.5}, "total": {}}},
+        {"usage": {"input_tokens": -1}},
+        {"usage": {"input_tokens": 10**9}},
+        {"usage": {"output_tokens": True}},
+        {"truncated": "no"},
+    ])
+    def test_bad_replies_are_502(self, change):
+        with pytest.raises(ExtractBackendError) as e:
+            up.check_reply("clairic", _reply(**change), ["vendor", "total"])
+        assert e.value.status_code == 502
+
+    def test_null_probabilities_are_allowed(self):
+        assert up.check_reply("c", _reply(answers={"vendor": {"confidence": None, "confidences": [None, 0.4]},
+                                                   "total": {}}), ["vendor", "total"])
+
+    def test_diagnostics_are_stripped_but_values_are_not_touched(self):
+        answer = {"type": "object", "value": {"raw": "kept", "tokens": 3}, "decoder": "x", "confidence": 0.9,
+                  "p_null_method": "y",
+                  "steps": [{"value": 4, "log_probability": -1.0, "median": 4}],
+                  "fields": {"inner": {"value": "a", "span_method": "z"}}}
+        clean = up.strip_diagnostics(answer)
+        assert clean == {"type": "object", "value": {"raw": "kept", "tokens": 3}, "confidence": 0.9,
+                         "steps": [{"value": 4, "median": 4}], "fields": {"inner": {"value": "a"}}}
+        assert up.strip_diagnostics("not a dict") == "not a dict"
+
+    def test_spans_are_remapped(self):
+        mapper = lambda x: None if x == 5 else x + 100   # noqa: E731
+        answer = {"span": [1, 2], "spans": [[1, 2], [5, 6], None], "steps": [{"span": [3, 4]}], "value": [1, 2]}
+        out = up.remap_spans(answer, mapper)
+        assert out["span"] == [101, 102] and out["spans"] == [[101, 102], None, None]
+        assert out["steps"] == [{"span": [103, 104]}] and out["value"] == [1, 2]
+
+
+class TestUpstreamClient:
+    UP = up.ExtractUpstream(name="clairic", url="https://m:8001", api_key="k", model="clairic", timeout=5)
+
+    async def _call(self, handler, upstream=None, payload=None):
+        real = httpx.AsyncClient
+
+        def client(**kw):
+            kw.pop("verify", None)
+            return real(transport=httpx.MockTransport(handler), **kw)
+
+        with patch.object(up.httpx, "AsyncClient", side_effect=client):
+            return await up.ExtractUpstreamBackend().extract(
+                upstream or self.UP, payload or {"state": "s", "fields": BODY["fields"], "model": "anything"},
+                ["vendor", "total"])
+
+    async def test_posts_to_v1_extract_with_the_key_and_the_configured_model(self):
+        seen = {}
+
+        def handler(request):
+            seen["url"], seen["auth"] = str(request.url), request.headers.get("authorization")
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(200, json=_reply())
+
+        answer = await self._call(handler)
+        assert seen["url"] == "https://m:8001/v1/extract" and seen["auth"] == "Bearer k"
+        assert seen["body"]["model"] == "clairic" and seen["body"]["state"] == "s"
+        assert answer.input_tokens == 2008
+
+    async def test_no_model_configured_omits_it(self):
+        seen = {}
+
+        def handler(request):
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(200, json=_reply())
+
+        await self._call(handler, upstream=up.ExtractUpstream(name="c", url="https://m"))
+        assert "model" not in seen["body"]
+
+    async def test_a_refusal_is_the_callers_422_with_a_fixed_audit_summary(self):
+        handler = lambda r: httpx.Response(422, json={"detail": "fields.total: decimals must be 0-6"})  # noqa: E731
+        with pytest.raises(SystemOneValidationError) as e:
+            await self._call(handler)
+        assert "decimals must be 0-6" in e.value.detail[0]["msg"]
+        assert "decimals" not in e.value.audit_message and "HTTP 422" in e.value.audit_message
+
+    @pytest.mark.parametrize("code,expected", [(503, 503), (429, 503), (500, 502), (401, 502)])
+    async def test_http_errors(self, code, expected):
+        with pytest.raises(ExtractBackendError) as e:
+            await self._call(lambda r: httpx.Response(code, text="quote of the request"))
+        assert e.value.status_code == expected and "quote" not in str(e.value)
+
+    async def test_timeout_is_504_and_unreachable_is_502(self):
+        def slow(request):
+            raise httpx.ReadTimeout("slow", request=request)
+
+        def down(request):
+            raise httpx.ConnectError("refused", request=request)
+
+        with pytest.raises(ExtractBackendError) as e:
+            await self._call(slow)
+        assert e.value.status_code == 504
+        with pytest.raises(ExtractBackendError) as e:
+            await self._call(down)
+        assert e.value.status_code == 502
+
+    async def test_a_malformed_reply_is_502(self):
+        with pytest.raises(ExtractBackendError):
+            await self._call(lambda r: httpx.Response(200, text="not json"))
+
+
+# --------------------------------------------------------------------------
+# 4. the route
+# --------------------------------------------------------------------------
+
+_UPSTREAMS = {
+    "clairic": up.ExtractUpstream(name="clairic", url="https://m:8001", api_key="k", model="clairic",
+                                  images=True, documents=True),
+    "flash": up.ExtractUpstream(name="flash", url="https://n:8001", model="clairic-flash"),
+}
+_CFG = {"enabled": True, "default_model": "clairic", "upstreams": _UPSTREAMS, "fallbacks": {},
+        "max_state_chars": 262_144, "max_fields": 64, "backend_concurrency": 4, "diagnostics": False}
+
+
+class _FakeRequest:
+    client = MagicMock(host="10.0.0.1")
+    headers = {"user-agent": "clairic-client/1"}
+
+    def __init__(self, body, path="/v1/systemone/extract"):
+        self._body = body
+        self.url = MagicMock(path=path)
+
+    async def json(self):
+        if isinstance(self._body, Exception):
+            raise self._body
+        return self._body
+
+
+def _crud():
+    crud = MagicMock()
+    crud.create_request = AsyncMock(return_value=MagicMock(id=55))
+    for n in ("update_request_started", "update_request_completed", "update_request_failed",
+              "update_quota_usage", "incr_quota_redis"):
+        setattr(crud, n, AsyncMock())
+    return crud
+
+
+def _registry(state=(None, None)):
+    reg = MagicMock()
+    reg.extract_server_state = AsyncMock(side_effect=state if callable(state) else None, return_value=state)
+    reg.report_live_failure, reg.report_live_success = AsyncMock(), AsyncMock()
+    return reg
+
+
+def _answer(**over):
+    return up.check_reply("clairic", _reply(**over), list(_reply(**over)["answers"]))
+
+
+async def _call(body, cfg=None, answer=None, extract=None, registry=None, path="/v1/systemone/extract",
+                screen=None, crud=None):
+    backend = MagicMock()
+    backend.name = "systemone_extract_upstream"
+    if extract is not None:
+        backend.extract = AsyncMock(side_effect=extract)
+    else:
+        backend.extract = AsyncMock(return_value=answer or _answer())
+    crud = crud or _crud()
+    db = MagicMock(commit=AsyncMock(), rollback=AsyncMock())
+    quota = AsyncMock()
+    response = MagicMock(headers={})
+    screen_mock = AsyncMock(side_effect=screen) if callable(screen) else AsyncMock(return_value=screen)
+    alert = AsyncMock()
+    mocks = SimpleNamespace(backend=backend, crud=crud, quota=quota, db=db, response=response, alert=alert,
+                            screen=screen_mock)
+    with (
+        patch.object(api, "get_extract_config", AsyncMock(return_value={**_CFG, **(cfg or {})})),
+        patch.object(api, "get_registry", return_value=registry or _registry()),
+        patch.object(api, "_check_quota", quota),
+        patch.object(api, "get_extract_backend", return_value=backend),
+        patch.object(api, "crud", crud),
+        patch.object(api, "bind_request_context"),
+        patch.object(sdlp, "screen", screen_mock),
+        patch.object(sdlp, "queue_alert", alert),
+    ):
+        try:
+            mocks.result = await api.extract(_FakeRequest(body, path), response, db=db,
+                                             auth=(MagicMock(id=1), MagicMock(id=2)))
+        except HTTPException as e:
+            e.mocks = mocks
+            raise
+    return mocks
+
+
+class TestRoute:
+    async def test_success_is_clairics_response_plus_id_and_metadata(self):
+        m = await _call(BODY)
+        r = m.result
+        assert r["model"] == "clairic" and set(r["answers"]) == {"vendor", "total"}
+        assert r["answers"]["vendor"] == {"type": "text", "value": SECRET, "confidence": 0.999, "p_null": 1e-7,
+                                          "span": [13, 29]}              # diagnostics gone
+        assert r["truncated"] is False and r["usage"]["input_tokens"] == 2008 and r["usage"]["passes"] == 6
+        assert r["id"].startswith("ext-") and m.response.headers["x-typesafe-request-id"] == r["id"]
+        assert r["metadata"]["backend"] == "systemone_extract_upstream" and r["metadata"]["upstream_model"] == "clairic"
+        assert "fallback" not in r["metadata"] and "dlp" not in r["metadata"]
+
+    async def test_it_is_metered_input_plus_output(self):
+        m = await _call(BODY)
+        m.quota.assert_awaited_once()
+        kw = m.crud.update_request_completed.call_args.kwargs
+        assert kw == {"prompt_tokens": 2008, "completion_tokens": 31, "tokens_estimated": False, "backend_id": None}
+        m.crud.update_quota_usage.assert_awaited_once_with(m.db, 1, 2039)
+        m.crud.incr_quota_redis.assert_awaited_once_with(1, 2039)
+
+    async def test_the_state_and_field_names_are_never_stored(self):
+        m = await _call({**BODY, "options": {"include_quantiles": True}})
+        kw = m.crud.create_request.call_args.kwargs
+        assert kw["endpoint"] == "/v1/systemone/extract" and kw["model"] == "clairic"
+        assert "messages" not in kw and "prompt" not in kw
+        stored = json.dumps(kw["parameters"])
+        assert SECRET not in stored and "vendor" not in stored and "invoice" not in stored.lower()
+        assert kw["parameters"]["fields"] == 2 and kw["parameters"]["types"] == ["number", "text"]
+        assert kw["parameters"]["state_chars"] == len(STATE) and kw["parameters"]["options"] == ["include_quantiles"]
+
+    async def test_the_alias_path(self):
+        m = await _call(BODY, path="/v1/extract")
+        assert m.crud.create_request.call_args.kwargs["endpoint"] == "/v1/extract"
+
+    async def test_the_body_reaches_the_server(self):
+        m = await _call({**BODY, "reference_date": "2026-11-29", "state": {"a": 1}})
+        upstream, payload, names = m.backend.extract.call_args.args
+        assert upstream.name == "clairic" and names == ["vendor", "total"]
+        assert payload == {"state": '{"a": 1}', "fields": BODY["fields"], "reference_date": "2026-11-29"}
+
+    @pytest.mark.parametrize("model,name", [(None, "clairic"), ("extract-latest", "clairic"),
+                                            ("@cf/cloudflare/clairic", "clairic"), ("flash", "flash")])
+    async def test_model_names(self, model, name):
+        body = {**BODY, **({"model": model} if model else {})}
+        m = await _call(body)
+        assert m.backend.extract.call_args.args[0].name == name and m.result["model"] == name
+
+    async def test_diagnostics_can_be_kept(self):
+        m = await _call(BODY, cfg={"diagnostics": True})
+        assert m.result["answers"]["vendor"]["decoder"] == "parallel-ar-json-scalar-v1"
+
+    async def test_disabled_is_404_and_costs_nothing(self):
+        with pytest.raises(HTTPException) as e:
+            await _call(BODY, cfg={"enabled": False})
+        assert e.value.status_code == 404
+        e.value.mocks.quota.assert_not_awaited()
+        e.value.mocks.crud.create_request.assert_not_awaited()
+
+    async def test_invalid_json_and_invalid_requests_are_422_before_anything(self):
+        with pytest.raises(HTTPException) as e:
+            await _call(ValueError("bad"))
+        assert e.value.status_code == 422 and e.value.detail[0]["type"] == "json_invalid"
+        with pytest.raises(HTTPException) as e:
+            await _call({**BODY, "questions": {}})
+        assert e.value.status_code == 422
+        e.value.mocks.quota.assert_not_awaited()
+        e.value.mocks.screen.assert_not_awaited()
+
+    async def test_an_unknown_model_lists_the_choices(self):
+        with pytest.raises(HTTPException) as e:
+            await _call({**BODY, "model": "gpt-oss-120b"})
+        assert e.value.status_code == 422 and "extract-latest, clairic, flash" in e.value.detail[0]["msg"]
+        e.value.mocks.quota.assert_not_awaited()
+
+    async def test_media_the_server_does_not_take_is_422(self):
+        with pytest.raises(HTTPException) as e:
+            await _call({**BODY, "model": "flash", "images": [_png_url()]})
+        assert e.value.detail[0]["loc"] == ["body", "images"]
+        with pytest.raises(HTTPException) as e:
+            await _call({**BODY, "model": "flash", "documents": [_pdf_url()]})
+        assert e.value.detail[0]["loc"] == ["body", "documents"]
+
+    async def test_a_refusal_by_the_model_is_422_with_a_failed_row_and_no_charge(self):
+        refusal = SystemOneValidationError([{"loc": ["body"], "msg": "rejected: decimals", "type": "value_error"}],
+                                           audit_message="rejected by extraction model 'clairic' (HTTP 422)")
+        with pytest.raises(HTTPException) as e:
+            await _call(BODY, extract=refusal)
+        assert e.value.status_code == 422 and e.value.detail[0]["msg"] == "rejected: decimals"
+        crud = e.value.mocks.crud
+        assert crud.update_request_failed.call_args.args[2] == "rejected by extraction model 'clairic' (HTTP 422)"
+        crud.update_quota_usage.assert_not_awaited()
+
+    async def test_busy_without_a_fallback_is_503_with_retry_after(self):
+        with pytest.raises(HTTPException) as e:
+            await _call(BODY, extract=ExtractBackendError("extraction model 'clairic' is busy", 503))
+        assert e.value.status_code == 503 and e.value.headers == {"Retry-After": "2"}
+
+    async def test_a_failing_model_is_answered_by_its_fallback(self):
+        calls = []
+
+        async def extract(upstream, payload, names, concurrency):
+            calls.append(upstream.name)
+            if upstream.name == "clairic":
+                raise ExtractBackendError("extraction model 'clairic' returned HTTP 500", 502)
+            return _answer()
+
+        m = await _call(BODY, cfg={"fallbacks": {"clairic": "flash"}}, extract=extract)
+        assert calls == ["clairic", "flash"] and m.result["model"] == "flash"
+        assert m.result["metadata"]["fallback"]["requested"] == "clairic"
+        rows = [c.kwargs for c in m.crud.create_request.call_args_list]
+        assert [r["model"] for r in rows] == ["clairic", "flash"] and rows[1]["parameters"]["fallback_from"] == "clairic"
+        m.crud.update_quota_usage.assert_awaited_once()            # charged once, for the answer
+
+    async def test_a_known_down_server_goes_straight_to_the_fallback(self):
+        reg = _registry()
+        reg.extract_server_state = AsyncMock(
+            side_effect=lambda url, db: (9, "unhealthy") if url == "https://m:8001" else (None, None))
+        m = await _call(BODY, cfg={"fallbacks": {"clairic": "flash"}}, registry=reg)
+        assert m.backend.extract.await_count == 1 and m.result["model"] == "flash"
+        assert m.result["metadata"]["fallback"] == {"requested": "clairic", "reason": "unhealthy"}
+
+    async def test_a_known_down_server_without_a_fallback_is_503(self):
+        with pytest.raises(HTTPException) as e:
+            await _call(BODY, registry=_registry((9, "circuit open")))
+        assert e.value.status_code == 503 and "circuit open" in e.value.detail
+        e.value.mocks.backend.extract.assert_not_awaited()
+
+    async def test_a_monitored_server_reports_to_its_circuit(self):
+        reg = _registry((9, None))
+        m = await _call(BODY, registry=reg)
+        reg.report_live_success.assert_awaited_once_with(9)
+        assert m.crud.update_request_started.call_args.kwargs["backend_id"] == 9
+        reg = _registry((9, None))
+        with pytest.raises(HTTPException):
+            await _call(BODY, registry=reg, extract=ExtractBackendError("boom", 502))
+        reg.report_live_failure.assert_awaited_once_with(9)
+        reg = _registry((9, None))
+        with pytest.raises(HTTPException):
+            await _call(BODY, registry=reg, extract=ExtractBackendError("busy", 503))
+        reg.report_live_failure.assert_not_awaited()                # busy is load, not sickness
+
+    async def test_a_lookup_failure_dials_as_if_unregistered(self):
+        reg = _registry()
+        reg.extract_server_state = AsyncMock(side_effect=RuntimeError("db"))
+        m = await _call(BODY, registry=reg)
+        assert m.result["model"] == "clairic"
+
+    async def test_an_unexpected_error_is_500_without_its_text(self):
+        with pytest.raises(HTTPException) as e:
+            await _call(BODY, extract=RuntimeError("quoting " + SECRET))
+        assert e.value.status_code == 500 and SECRET not in str(e.value.detail)
+        assert SECRET not in e.value.mocks.crud.update_request_failed.call_args.args[2]
+
+    async def test_a_redis_failure_does_not_fail_the_request(self):
+        crud = _crud()
+        crud.incr_quota_redis = AsyncMock(side_effect=RuntimeError("redis"))
+        m = await _call(BODY, crud=crud)
+        assert m.result["model"] == "clairic"
+
+    async def test_models_listing(self):
+        with patch.object(api, "get_extract_config", AsyncMock(return_value=_CFG)):
+            listing = await api.extract_models(db=MagicMock(), auth=(MagicMock(), MagicMock()))
+        assert listing["default_model"] == "clairic"
+        assert listing["models"][0] == {"name": "clairic", "default": True, "images": True, "documents": True,
+                                        "max_state_chars": 262_144, "max_fields": 64}
+        with patch.object(api, "get_extract_config", AsyncMock(return_value={**_CFG, "enabled": False})):
+            with pytest.raises(HTTPException) as e:
+                await api.extract_models(db=MagicMock(), auth=(MagicMock(), MagicMock()))
+        assert e.value.status_code == 404
+
+
+# --------------------------------------------------------------------------
+# 5. DLP on the extraction route
+# --------------------------------------------------------------------------
+
+def _block(categories=("person",), severity="major", side="prompt"):
+    from backend.app.services.dlp_enforcement import DlpBlockedError
+
+    return DlpBlockedError(list(categories), severity, side)
+
+
+class TestExtractDlp:
+    async def test_the_alert_path_gets_the_text_in_memory(self):
+        m = await _call(BODY)
+        m.screen.assert_awaited_once()
+        text = m.screen.call_args.args[1]
+        assert STATE in text and "The invoice vendor." in text and "vendor\n" not in text
+        m.alert.assert_awaited_once()
+        assert m.alert.call_args.args[1] == 55 and STATE in m.alert.call_args.args[2]
+
+    async def test_pdf_text_is_scanned(self):
+        m = await _call({**BODY, "documents": [_pdf_url("Jane Roe SSN 123-45-6789")]})
+        assert "Jane Roe SSN 123-45-6789" in m.screen.call_args_list[0].args[1]
+        assert "dlp_unscanned_media" not in m.crud.create_request.call_args.kwargs["parameters"]
+
+    async def test_a_block_refuses_before_quota_or_any_model(self):
+        with pytest.raises(HTTPException) as e:
+            await _call(BODY, screen=sdlp.Screening(block=_block()))
+        assert e.value.status_code == 422
+        detail = e.value.detail[0]
+        assert detail["type"] == "dlp_blocked" and detail["loc"] == ["body", "state"]
+        assert detail["ctx"] == {"severity": "major", "categories": ["person"]} and SECRET not in detail["msg"]
+        mocks = e.value.mocks
+        mocks.quota.assert_not_awaited()
+        mocks.backend.extract.assert_not_awaited()
+        params = mocks.crud.create_request.call_args.kwargs["parameters"]
+        assert params["dlp"] == "blocked" and SECRET not in json.dumps(params)
+        assert mocks.crud.update_request_failed.call_args.kwargs["error_code"] == "422"
+        mocks.alert.assert_awaited_once()
+        assert STATE in mocks.alert.call_args.args[2]
+
+    async def test_redaction_masks_what_the_model_sees_and_spans_come_back_in_original_offsets(self):
+        redacted = STATE.replace(SECRET, "[REDACTED: organization]")
+        total_at = redacted.index("$1080.00")
+        answers = {
+            # A span strictly inside the placeholder, and one after it.
+            "vendor": {"type": "text", "value": "[REDACTED: organization]", "confidence": 0.9,
+                       "span": [15, 20]},
+            "total": {"type": "number", "value": 1080.0, "confidence": 0.99, "span": [total_at, total_at + 8]},
+        }
+        m = await _call(BODY, screen=sdlp.Screening(redactions=[(SECRET, "organization")]),
+                        answer=_answer(answers=answers))
+        payload = m.backend.extract.call_args.args[1]
+        assert payload["state"] == redacted and SECRET not in json.dumps(payload)
+        out = m.result["answers"]
+        assert out["vendor"]["span"] is None
+        start = STATE.index("$1080.00")
+        assert out["total"]["span"] == [start, start + 8] and STATE[start:start + 8] == "$1080.00"
+        assert m.result["metadata"]["dlp"] == {"action": "redacted", "categories": ["organization"]}
+        assert m.crud.create_request.call_args.kwargs["parameters"]["dlp"] == "redacted"
+        # The alert path still sees the original.
+        assert SECRET in m.alert.call_args.args[2]
+
+    async def test_redaction_also_masks_field_text_but_never_names(self):
+        body = {**BODY, "fields": {"vendor": {"type": "text", "instructions": "Is it Northwind Supply?"}}}
+        m = await _call(body, screen=sdlp.Screening(redactions=[(SECRET, "organization")]),
+                        answer=_answer(answers={"vendor": {"value": "x"}}))
+        fields = m.backend.extract.call_args.args[1]["fields"]
+        assert list(fields) == ["vendor"] and fields["vendor"]["instructions"] == "Is it [REDACTED: organization]?"
+
+    async def test_images_mean_the_extracted_values_are_scanned_too(self):
+        seen = []
+
+        async def screen(db, text):
+            seen.append(text)
+            return None
+
+        m = await _call({**BODY, "images": [_png_url()]}, screen=screen)
+        assert len(seen) == 2 and SECRET in seen[1] and "1080" not in seen[1]     # text values only
+        assert m.crud.create_request.call_args.kwargs["parameters"]["dlp_unscanned_media"] == 1
+        assert SECRET in m.alert.call_args.args[2]
+
+    async def test_text_only_requests_scan_once(self):
+        m = await _call(BODY)
+        assert m.screen.await_count == 1
+
+    async def test_a_scanned_pdf_counts_as_unscanned_media(self):
+        image_only_pdf = _pdf("")
+        url = "data:application/pdf;base64," + base64.b64encode(image_only_pdf).decode()
+        m = await _call({**BODY, "documents": [url]})
+        assert m.screen.await_count == 2
+        assert m.crud.create_request.call_args.kwargs["parameters"]["dlp_unscanned_media"] == 1
+
+    async def test_an_output_block_withholds_the_answer_and_charges_nothing(self):
+        async def screen(db, text):
+            return sdlp.Screening(block=_block()) if SECRET in text and "invoice" not in text.lower() else None
+
+        with pytest.raises(HTTPException) as e:
+            await _call({**BODY, "images": [_png_url()]}, screen=screen)
+        assert e.value.status_code == 422
+        detail = e.value.detail[0]
+        assert detail["type"] == "dlp_blocked" and detail["loc"] == ["body", "images"]
+        assert "the response" in detail["msg"]
+        mocks = e.value.mocks
+        mocks.crud.update_quota_usage.assert_not_awaited()
+        mocks.crud.update_request_completed.assert_not_awaited()
+        assert mocks.crud.update_request_failed.call_args.args[2].startswith("Response blocked by DLP policy")
+        mocks.alert.assert_awaited_once()
+
+    async def test_output_redaction_masks_values_and_clears_their_spans(self):
+        async def screen(db, text):
+            if SECRET in text and "invoice" not in text.lower():
+                return sdlp.Screening(redactions=[(SECRET, "organization")])
+            return None
+
+        m = await _call({**BODY, "images": [_png_url()]}, screen=screen)
+        vendor = m.result["answers"]["vendor"]
+        assert vendor["value"] == "[REDACTED: organization]" and vendor["span"] is None
+        assert m.result["answers"]["total"]["span"] == [77, 85]
+        assert m.result["metadata"]["dlp"] == {"action": "redacted", "categories": ["organization"]}
+
+
+# --------------------------------------------------------------------------
+# 6. DLP on /v1/systemone (decisions)
+# --------------------------------------------------------------------------
+
+_DEC_BODY = {"state": "Ticket from Jane Roe about a refund.", "model": "clef",
+             "questions": {"escalate": {"type": "noul", "instructions": "Escalate Jane Roe?"},
+                           "topic": {"type": "choice", "instructions": "Topic?",
+                                     "criteria": {"billing": "Refunds for Jane Roe", "other": "Anything else"}}}}
+
+
+async def _decide(body, screen=None, images=False):
+    clef = dec_up.Upstream(name="clef", url="https://aspen4:8001", model="clef", images=images)
+    upstream_backend = MagicMock()
+    upstream_backend.name = "systemone_upstream"
+    upstream_backend.answer = AsyncMock(return_value=dec_up.UpstreamAnswer(
+        answers={"escalate": {"type": "noul", "noul": 0.8},
+                 "topic": {"type": "choice", "choice": "billing", "probabilities": {"billing": 0.9, "other": 0.1},
+                           "confidence": 0.8}},
+        input_tokens=40, output_tokens=0, upstream_model="clef", extras={}))
+    registry = MagicMock()
+    registry.decision_server_state = AsyncMock(return_value=(None, None))
+    registry.resolve_alias = MagicMock(side_effect=lambda m: (m, None))
+    cfg = {"enabled": True, "default_model": "clef", "allowed_models": [], "max_state_chars": 32_000, "fanout": 8,
+           "backend_concurrency": 4, "upstreams": {"clef": clef}, "fallbacks": {},
+           "permutations": {"noul": 1, "choice": 1, "score": 1}, "temperature": {"noul": 1, "choice": 1, "score": 1}}
+    crud = _crud()
+    quota = AsyncMock()
+    alert = AsyncMock()
+    screen_mock = AsyncMock(return_value=screen)
+    mocks = SimpleNamespace(upstream=upstream_backend, crud=crud, quota=quota, alert=alert, screen=screen_mock)
+    with (
+        patch.object(decisions_api, "get_decisions_config", AsyncMock(return_value=cfg)),
+        patch.object(decisions_api, "get_registry", return_value=registry),
+        patch.object(decisions_api, "_check_quota", quota),
+        patch.object(decisions_api, "get_upstream_backend", return_value=upstream_backend),
+        patch.object(decisions_api, "crud", crud),
+        patch.object(decisions_api, "bind_request_context"),
+        patch.object(sdlp, "screen", screen_mock),
+        patch.object(sdlp, "queue_alert", alert),
+    ):
+        try:
+            mocks.result = await decisions_api.systemone(
+                _FakeRequest(body, "/v1/systemone"), MagicMock(headers={}),
+                db=MagicMock(commit=AsyncMock(), rollback=AsyncMock()), auth=(MagicMock(id=1), MagicMock(id=2)))
+        except HTTPException as e:
+            e.mocks = mocks
+            raise
+    return mocks
+
+
+class TestDecisionsDlp:
+    async def test_state_instructions_and_criteria_are_scanned_not_ids(self):
+        m = await _decide(_DEC_BODY)
+        text = m.screen.call_args.args[1]
+        assert "Ticket from Jane Roe" in text and "Escalate Jane Roe?" in text and "Refunds for Jane Roe" in text
+        assert "billing" not in text.split("Refunds")[0].splitlines()[-1]   # option ids are not words to scan
+        m.alert.assert_awaited_once()
+        assert m.alert.call_args.args[1] == 55 and "Jane Roe" in m.alert.call_args.args[2]
+        assert "dlp" not in m.result.get("metadata", {})
+
+    async def test_a_block_refuses_before_quota_or_the_model(self):
+        with pytest.raises(HTTPException) as e:
+            await _decide(_DEC_BODY, screen=sdlp.Screening(block=_block()))
+        assert e.value.status_code == 422 and e.value.detail[0]["type"] == "dlp_blocked"
+        mocks = e.value.mocks
+        mocks.quota.assert_not_awaited()
+        mocks.upstream.answer.assert_not_awaited()
+        params = mocks.crud.create_request.call_args.kwargs["parameters"]
+        assert params["dlp"] == "blocked" and params["questions"] == 2 and "Jane" not in json.dumps(params)
+        mocks.alert.assert_awaited_once()
+
+    async def test_redaction_masks_values_and_keeps_every_id(self):
+        m = await _decide(_DEC_BODY, screen=sdlp.Screening(redactions=[("Jane Roe", "person")]))
+        state, questions = m.upstream.answer.call_args.args[1], m.upstream.answer.call_args.args[2]
+        assert state == "Ticket from [REDACTED: person] about a refund."
+        assert questions["escalate"]["instructions"] == "Escalate [REDACTED: person]?"
+        assert questions["topic"]["criteria"] == {"billing": "Refunds for [REDACTED: person]", "other": "Anything else"}
+        assert set(m.result["answers"]) == {"escalate", "topic"}
+        assert m.result["metadata"]["dlp"] == {"action": "redacted", "categories": ["person"]}
+        assert m.crud.create_request.call_args.kwargs["parameters"]["dlp"] == "redacted"
+        assert "Jane Roe" in m.alert.call_args.args[2]       # the alert sees the original
+
+    async def test_images_are_counted_as_unscanned(self):
+        m = await _decide({**_DEC_BODY, "images": [_png_url()]}, images=True)
+        assert m.crud.create_request.call_args.kwargs["parameters"]["dlp_unscanned_media"] == 1
+        assert m.upstream.answer.call_args.kwargs["images"]          # the image still goes to the model
+
+
+# --------------------------------------------------------------------------
+# 7. the System One DLP layer itself
+# --------------------------------------------------------------------------
+
+class TestSystemOneDlp:
+    async def test_nothing_is_scanned_while_inline_actions_are_off(self):
+        with patch.object(sdlp, "inline_active", AsyncMock(return_value=False)), \
+                patch("backend.app.services.dlp_enforcement.evaluate_prompt_inline", AsyncMock()) as evaluate:
+            assert await sdlp.screen(MagicMock(), "SSN 123-45-6789") is None
+        evaluate.assert_not_awaited()
+
+    async def test_block_and_redact_are_passed_on(self):
+        from backend.app.services.dlp_enforcement import InlineAction
+
+        with patch.object(sdlp, "inline_active", AsyncMock(return_value=True)):
+            with patch("backend.app.services.dlp_enforcement.evaluate_prompt_inline",
+                       AsyncMock(return_value=InlineAction(block=_block()))):
+                assert (await sdlp.screen(MagicMock(), "x")).block.categories == ["person"]
+            with patch("backend.app.services.dlp_enforcement.evaluate_prompt_inline",
+                       AsyncMock(return_value=InlineAction(redactions=[("a", "email")]))):
+                screening = await sdlp.screen(MagicMock(), "x")
+                assert screening.redactions == [("a", "email")] and screening.categories == ["email"]
+            with patch("backend.app.services.dlp_enforcement.evaluate_prompt_inline",
+                       AsyncMock(side_effect=RuntimeError("scanner down"))):
+                assert await sdlp.screen(MagicMock(), "x") is None            # fails open
+
+    async def test_the_gate_fails_closed_to_off_when_it_cannot_be_read(self):
+        # A session the gate cannot use (as in the route tests) reads as "off", never raises.
+        assert await sdlp.inline_active(MagicMock()) is False
+        assert await sdlp.dlp_enabled(MagicMock()) is False
+
+    async def test_alerts_go_to_the_worker_only_when_dlp_is_on(self):
+        with patch.object(sdlp, "dlp_enabled", AsyncMock(return_value=True)), \
+                patch("backend.app.services.dlp_worker.enqueue_text_for_dlp", AsyncMock()) as enqueue:
+            await sdlp.queue_alert(MagicMock(), 7, "text")
+            await sdlp.queue_alert(MagicMock(), None, "text")
+            await sdlp.queue_alert(MagicMock(), 7, "  ")
+        enqueue.assert_awaited_once_with(7, "text")
+        with patch.object(sdlp, "dlp_enabled", AsyncMock(return_value=False)), \
+                patch("backend.app.services.dlp_worker.enqueue_text_for_dlp", AsyncMock()) as enqueue:
+            await sdlp.queue_alert(MagicMock(), 7, "text")
+        enqueue.assert_not_awaited()
+
+    def test_redaction_with_a_map(self):
+        text = "a@b.c wrote to a@b.c and Bob"
+        out, segments = sdlp.redact_with_map(text, [("a@b.c", "email"), ("Bob", "person")])
+        assert out == "[REDACTED: email] wrote to [REDACTED: email] and [REDACTED: person]"
+        mapped = sdlp.offset_mapper(segments)
+        assert mapped(0) == 0 and mapped(len("[REDACTED: email]")) == len("a@b.c")
+        assert mapped(3) is None
+        after = out.index(" wrote")
+        assert mapped(after) == text.index(" wrote")
+        assert mapped(len(out)) == len(text)
+
+    def test_longest_value_wins(self):
+        out, _ = sdlp.redact_with_map("call 555-1234 ext 5", [("5", "x"), ("555-1234", "phone")])
+        assert out == "call [REDACTED: phone] ext [REDACTED: x]"
+
+    def test_values_change_never_keys(self):
+        value = {"Bob": ["Bob", {"Bob": "hi Bob"}], "n": 3}
+        assert sdlp.redact_value(value, [("Bob", "person")]) == {
+            "Bob": ["[REDACTED: person]", {"Bob": "hi [REDACTED: person]"}], "n": 3}
+        assert sdlp.redact_value(value, []) is value
+
+    def test_answer_text_reads_values_and_guesses(self):
+        answers = {"a": {"value": "Alice", "guess": "Al", "span": [1, 2]}, "b": {"value": ["x", "y"]},
+                   "c": {"value": 3.0}, "d": {"steps": [{"value": "z"}]}}
+        assert sdlp.answer_text(answers).split("\n") == ["Alice", "Al", "x", "y", "z"]
+
+    def test_redact_answers(self):
+        answers = {"a": {"value": "Alice", "span": [1, 6]}, "b": {"value": ["Alice", "y"], "spans": [[1, 6], [7, 8]]},
+                   "c": {"value": "safe", "span": [9, 13]}}
+        out = sdlp.redact_answers(answers, [("Alice", "person")])
+        assert out["a"] == {"value": "[REDACTED: person]", "span": None}
+        assert out["b"] == {"value": ["[REDACTED: person]", "y"], "spans": [None, None]}
+        assert out["c"] == answers["c"]
+
+    def test_blocked_detail_names_categories_never_values(self):
+        detail = sdlp.blocked_detail(_block(("us_ssn",)), ["state"])
+        assert detail[0]["type"] == "dlp_blocked" and detail[0]["loc"] == ["body", "state"]
+        assert "us_ssn" in detail[0]["msg"] and "your prompt" in detail[0]["msg"]
+        assert "the response" in sdlp.as_response_block(_block()).client_message()
+
+    async def test_pdf_text(self):
+        text, unreadable = await sdlp.pdf_text([_pdf("Jane Roe 555-1234"), _pdf(""), b"%PDF-broken"])
+        assert "Jane Roe 555-1234" in text and unreadable == 2
+        assert await sdlp.pdf_text([]) == ("", 0)
+
+
+# --------------------------------------------------------------------------
+# 8. the DLP worker's in-memory text items
+# --------------------------------------------------------------------------
+
+class TestWorkerTextItems:
+    async def test_text_items_are_queued_with_their_text(self):
+        from backend.app.services import dlp_worker
+
+        queue = asyncio.Queue()
+        with patch.object(dlp_worker, "_dlp_queue", queue):
+            await dlp_worker.enqueue_text_for_dlp(5, "secret text")
+            await dlp_worker.enqueue_for_dlp(6)
+        assert queue.get_nowait() == (5, "secret text") and queue.get_nowait() == 6
+
+    async def test_the_consumer_hands_the_text_to_the_scan(self):
+        from backend.app.services import dlp_worker
+
+        queue = asyncio.Queue()
+        seen = []
+
+        async def process(request_id, text=None):
+            seen.append((request_id, text))
+
+        with patch.object(dlp_worker, "_dlp_queue", queue), patch.object(dlp_worker, "_process_one", process):
+            queue.put_nowait((5, "secret text"))
+            queue.put_nowait(6)
+            task = asyncio.create_task(dlp_worker._consume_loop(0))
+            await asyncio.wait_for(queue.join(), 2)
+            task.cancel()
+        assert seen == [(5, "secret text"), (6, None)]
+
+    def test_given_text_replaces_the_stored_content(self):
+        source = (_APP / "services" / "dlp_worker.py").read_text()
+        block = source.split("async def _process_one", 1)[1].split("\nasync def ", 1)[0]
+        assert "if given_text is not None:" in block and "text = given_text" in block
+        # The stored request is still read (for its owner), the stored response is not.
+        assert block.index("if given_text is not None:") < block.index("select(Response)")
+
+
+# --------------------------------------------------------------------------
+# 9. the `extract` backend engine, settings and docs
+# --------------------------------------------------------------------------
+
+class TestEngine:
+    def test_extraction_servers_are_model_less(self):
+        from backend.app.db.models import MODELLESS_ENGINES, BackendEngine
+
+        assert BackendEngine.EXTRACT.value == "extract" and BackendEngine.EXTRACT in MODELLESS_ENGINES
+
+    def test_the_registry_health_checks_one_like_a_decision_server(self):
+        from backend.app.core.telemetry.adapters.decision import DecisionAdapter
+        from backend.app.core.telemetry.registry import BackendRegistry
+        from backend.app.db.models import BackendEngine
+
+        registry = MagicMock()
+        registry._settings.backend_health_timeout = 5
+        adapter = BackendRegistry._create_adapter(registry, MagicMock(url="https://m:8001",
+                                                                      engine=BackendEngine.EXTRACT))
+        assert isinstance(adapter, DecisionAdapter) and adapter.base_url == "https://m:8001"
+
+    async def test_server_state_reads_extract_servers_only(self):
+        from backend.app.core.telemetry import registry as registry_mod
+        from backend.app.core.telemetry.registry import BackendRegistry
+        from backend.app.db.models import BackendStatus
+
+        registry = MagicMock()
+        registry.is_backend_available = AsyncMock(return_value=True)
+        lookup = AsyncMock(return_value=[(9, "https://m:8001/", BackendStatus("healthy"))])
+        decisions = AsyncMock(return_value=[])
+        with patch.object(registry_mod.crud, "get_extract_servers", lookup), \
+                patch.object(registry_mod.crud, "get_decision_servers", decisions):
+            assert await BackendRegistry.extract_server_state(registry, "https://M:8001", "db") == (9, None)
+        lookup.assert_awaited_once_with("db")
+        decisions.assert_not_awaited()
+
+    def test_the_lookup_query_is_for_the_extract_engine(self):
+        source = (_APP / "db" / "crud.py").read_text()
+        block = source.split("async def get_extract_servers", 1)[1].split("\nasync def ", 1)[0]
+        assert "Backend.engine == BackendEngine.EXTRACT" in block
+
+    def test_the_orm_enum_and_the_migration_agree(self):
+        from backend.app.db.models import BackendEngine
+
+        versions = _APP / "db" / "migrations" / "versions"
+        path = versions / "20261129_000000_092_add_extract_backend_engine.py"
+        spec = importlib.util.spec_from_file_location("migration_092", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        assert module.revision == "092" and module.down_revision == "091"
+        assert module.NEW_ENGINE == module.OLD_ENGINE + ",'extract'"
+        assert module.NEW_ENGINE == ",".join(f"'{e.value}'" for e in BackendEngine)
+        previous_spec = importlib.util.spec_from_file_location(
+            "migration_091", versions / "20261123_000000_091_add_mesh_generation.py")
+        previous = importlib.util.module_from_spec(previous_spec)
+        previous_spec.loader.exec_module(previous)
+        assert module.OLD_ENGINE == previous.NEW_ENGINE
+        assert sorted(p.name for p in versions.glob("*_092_*.py")) == [path.name]
+
+    def test_admins_can_register_and_edit_one(self):
+        html = (_APP / "dashboard" / "templates" / "admin" / "backends.html").read_text()
+        assert html.count('<option value="extract"') == 2
+
+
+class TestSettingsAndDocs:
+    def test_the_settings_card_masks_keys_and_validates(self):
+        source = (_APP / "dashboard" / "routes.py").read_text()
+        block = source.split('elif action == "set_extract":', 1)[1].split("\n    elif action == ", 1)[0]
+        for needle in ("restore_keys(", "parse_extract_upstreams(", "parse_fallbacks(", '"extract.enabled"',
+                       '"extract.upstreams"', '"extract.diagnostics"', "settings.set_extract"):
+            assert needle in block, needle
+        assert "api_key" not in block.split("log_admin_action", 1)[1]     # names only in the admin log
+        assert '_mask_upstream_keys(await crud.get_config_json(db, "extract.upstreams"' in source
+        html = (_APP / "dashboard" / "templates" / "admin" / "settings.html").read_text()
+        assert 'value="set_extract"' in html and "extract_updated" in html
+
+    def test_the_documentation(self):
+        html = (_APP / "dashboard" / "templates" / "public" / "documentation.html").read_text()
+        assert html.count('id="extract-api"') == 1 and 'href="#extract-api"' in html
+        assert "<code>/v1/systemone/extract</code>" in html and "dlp_blocked" in html
+        text = (_REPO / "docs" / "extract-api.md").read_text()
+        for needle in ("/v1/systemone/extract", "/v1/extract", "extract.upstreams", "dlp_unscanned_media",
+                       "input_tokens + output_tokens", "x-typesafe-request-id", "engine `extract`"):
+            assert needle in text, needle
+        index = (_REPO / "docs" / "index.md").read_text()
+        assert "(extract-api.md)" in index and "| POST | `/v1/systemone/extract` |" in index
+        assert "### Data-loss prevention" in (_REPO / "docs" / "decisions-api.md").read_text()
+
+    def test_the_test_manifest_lists_this_file(self):
+        assert "test_extract_api.py" in (_REPO / "TESTING.md").read_text()

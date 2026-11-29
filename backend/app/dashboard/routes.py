@@ -6251,6 +6251,10 @@ async def admin_settings(
     # Keys are never rendered back into the page; the form shows a placeholder.
     _dec_up_raw = _mask_upstream_keys(await crud.get_config_json(db, "decisions.upstreams", {}) or {})
     decisions_upstreams_json = json.dumps(_dec_up_raw, indent=2) if _dec_up_raw else ""
+    from backend.app.services.extract import get_extract_config
+    extract_cfg = await get_extract_config(db)
+    _ext_up_raw = _mask_upstream_keys(await crud.get_config_json(db, "extract.upstreams", {}) or {})
+    extract_upstreams_json = json.dumps(_ext_up_raw, indent=2) if _ext_up_raw else ""
 
     # Model auto-enrichment config
     auto_enrich = await crud.get_config_json(db, "catalog.auto_enrich", False)
@@ -6298,6 +6302,15 @@ async def admin_settings(
             "decisions_permutations_json": json.dumps(decisions_cfg["permutations"]),
             "decisions_temperature_json": json.dumps(decisions_cfg["temperature"]),
             "decisions_fallbacks_json": json.dumps(decisions_cfg["fallbacks"]) if decisions_cfg["fallbacks"] else "",
+            "extract_enabled": extract_cfg["enabled"],
+            "extract_default_model": extract_cfg["default_model"],
+            "extract_upstreams_json": extract_upstreams_json,
+            "extract_upstream_names": sorted(extract_cfg["upstreams"]),
+            "extract_fallbacks_json": json.dumps(extract_cfg["fallbacks"]) if extract_cfg["fallbacks"] else "",
+            "extract_max_state_chars": extract_cfg["max_state_chars"],
+            "extract_max_fields": extract_cfg["max_fields"],
+            "extract_backend_concurrency": extract_cfg["backend_concurrency"],
+            "extract_diagnostics": extract_cfg["diagnostics"],
             "auto_enrich": auto_enrich,
             "enrich_model": enrich_model,
             "enrich_api_key": enrich_api_key,
@@ -6556,6 +6569,81 @@ async def admin_settings_post(
         )
         await db.commit()
         return RedirectResponse(url="/admin/settings?success=decisions_updated", status_code=302)
+
+    elif action == "set_extract":
+        # System One: Extract (services/extract, api/extract_api.py). Off by default.
+        from backend.app.services.decisions.upstream import restore_keys
+        from backend.app.services.extract import MAX_FIELDS, MAX_STATE_CHARS, parse_fallbacks
+        from backend.app.services.extract.upstream import parse_extract_upstreams
+
+        def _fail(message: str):
+            return RedirectResponse(url="/admin/settings?error=" + quote_plus("Extraction: " + message[:300]),
+                                    status_code=302)
+
+        enabled = form.get("extract_enabled") == "on"
+        diagnostics = form.get("extract_diagnostics") == "on"
+        default_model = form.get("extract_default_model", "").strip()
+        raw_upstreams = form.get("extract_upstreams", "").strip()
+        try:
+            upstreams_value = json.loads(raw_upstreams) if raw_upstreams else {}
+        except ValueError:
+            return _fail("servers must be valid JSON")
+        # The form shows a placeholder instead of each stored key; put the real keys back.
+        upstreams_value, key_problems = restore_keys(
+            upstreams_value, await crud.get_config_json(db, "extract.upstreams", {}) or {},
+        )
+        upstreams, problems = parse_extract_upstreams(upstreams_value)
+        problems = key_problems + problems
+        if problems:
+            return _fail("servers: " + "; ".join(problems))
+        raw_fallbacks = form.get("extract_fallbacks", "").strip()
+        try:
+            submitted_fallbacks = json.loads(raw_fallbacks) if raw_fallbacks else {}
+        except ValueError:
+            return _fail("fallbacks must be valid JSON")
+        fallbacks, fallback_problems = parse_fallbacks(submitted_fallbacks, upstreams)
+        if fallback_problems:
+            return _fail("fallbacks: " + "; ".join(fallback_problems))
+        if upstreams and default_model not in upstreams:
+            return _fail("the default model must be one of the servers")
+        if enabled and not upstreams:
+            return _fail("add at least one server before enabling the API")
+        limits = {}
+        for field_name, low, high in (("max_state_chars", 1, MAX_STATE_CHARS), ("max_fields", 1, MAX_FIELDS),
+                                      ("backend_concurrency", 1, 64)):
+            raw_value = (form.get(f"extract_{field_name}") or "").strip()
+            try:
+                limits[field_name] = int(raw_value)
+            except ValueError:
+                return _fail(f"{field_name.replace('_', ' ')} must be a whole number")
+            if not low <= limits[field_name] <= high:
+                return _fail(f"{field_name.replace('_', ' ')} must be between {low} and {high}")
+        await crud.set_config(db, "extract.enabled", enabled, description="System One: Extract API on/off")
+        await crud.set_config(db, "extract.default_model", default_model or "clairic",
+                              description="Extraction model for extract-latest or no model")
+        await crud.set_config(
+            db, "extract.upstreams", upstreams_value,
+            description="Extraction servers: name -> {url, api_key, model, timeout, images, documents}",
+        )
+        await crud.set_config(db, "extract.fallbacks", fallbacks,
+                              description="Extraction model that answers instead when one is not working")
+        await crud.set_config(db, "extract.max_state_chars", limits["max_state_chars"],
+                              description="Longest extraction state, in characters")
+        await crud.set_config(db, "extract.max_fields", limits["max_fields"],
+                              description="Most fields in one extraction request")
+        await crud.set_config(db, "extract.backend_concurrency", limits["backend_concurrency"],
+                              description="Extraction requests one app worker sends one server at a time")
+        await crud.set_config(db, "extract.diagnostics", diagnostics,
+                              description="Keep the runtime's diagnostic keys in extraction answers")
+        await crud.log_admin_action(
+            db, user_id=user_id, action="settings.set_extract", entity_type="config",
+            # Names only: a server entry carries a credential.
+            detail=(f"enabled={enabled} default={default_model} servers={sorted(upstreams)} fallbacks={fallbacks} "
+                    f"limits={limits} diagnostics={diagnostics}"),
+            ip_address=_ip,
+        )
+        await db.commit()
+        return RedirectResponse(url="/admin/settings?success=extract_updated", status_code=302)
 
     elif action == "set_auto_enrich":
         val = form.get("auto_enrich") == "on"

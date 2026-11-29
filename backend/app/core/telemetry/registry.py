@@ -651,6 +651,18 @@ class BackendRegistry:
                 servers = await crud.get_matting_servers(own)
         return await _monitored_state(servers, url, self.is_backend_available)
 
+    async def extract_server_state(
+        self, url: str, db: Optional[AsyncSession] = None
+    ) -> tuple[Optional[int], Optional[str]]:
+        """The same question as ``decision_server_state``, for the extraction
+        server at ``url`` (a backend with engine ``extract``)."""
+        if db is not None:
+            servers = await crud.get_extract_servers(db)
+        else:
+            async with get_async_db_context() as own:
+                servers = await crud.get_extract_servers(own)
+        return await _monitored_state(servers, url, self.is_backend_available)
+
     async def model_exists(self, model_name: str) -> bool:
         """Check if a model is available on any healthy backend."""
         backends = await self.get_backends_with_model(model_name)
@@ -1063,9 +1075,10 @@ class BackendRegistry:
             # deliberately discovers ZERO models, so it stays out of routing
             # and the model catalog while remaining a fleet member for status.
             return DlpAdapter(backend.url, timeout=timeout)
-        elif backend.engine in (BackendEngine.DECISION, BackendEngine.MATTING):
-            # A System One decision server (Clef, Laya) or the matting server:
-            # the same contract, GET /health with a status word, zero models.
+        elif backend.engine in (BackendEngine.DECISION, BackendEngine.MATTING, BackendEngine.EXTRACT):
+            # A System One decision server (Clef, Laya), the matting server or
+            # an extraction server (Clairic): the same contract, GET /health
+            # with a status word, zero models.
             return DecisionAdapter(backend.url, timeout=timeout)
         else:
             # Both vLLM and diffusion backends expose OpenAI-compatible

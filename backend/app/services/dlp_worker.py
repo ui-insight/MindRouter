@@ -141,6 +141,22 @@ async def enqueue_for_dlp(request_id: int) -> None:
                        dropped_total=_queue_dropped_total)
 
 
+async def enqueue_text_for_dlp(request_id: int, text: str) -> None:
+    """Enqueue a request for DLP scanning WITH its text, held in memory only.
+
+    For requests whose content is deliberately never stored (the System One
+    endpoints): the worker scans this text instead of reading the request
+    back, and writes only the masked alert. Non-blocking, drops if full.
+    """
+    global _queue_dropped_total
+    try:
+        _dlp_queue.put_nowait((request_id, text))
+    except asyncio.QueueFull:
+        _queue_dropped_total += 1
+        logger.warning("dlp_queue_full", dropped_request_id=request_id,
+                       dropped_total=_queue_dropped_total)
+
+
 async def _read_worker_concurrency(fallback: int = DLP_WORKER_DEFAULT_CONCURRENCY) -> int:
     """Target consumer count from app_config, clamped.
 
@@ -165,9 +181,11 @@ async def _consume_loop(worker_idx: int) -> None:
     """One scan consumer. Exits only via cancellation (resize/shutdown)."""
     while True:
         try:
-            request_id = await _dlp_queue.get()
+            item = await _dlp_queue.get()
+            # A request id, or (request id, text) for content that is never stored.
+            request_id, text = item if isinstance(item, tuple) else (item, None)
             try:
-                await _process_one(request_id)
+                await _process_one(request_id, text=text)
             except Exception:
                 logger.exception("dlp_process_failed", request_id=request_id)
             finally:
@@ -216,8 +234,13 @@ async def dlp_worker_loop() -> None:
         await asyncio.gather(*consumers, return_exceptions=True)
 
 
-async def _process_one(request_id: int) -> None:
-    """Process a single request for DLP scanning."""
+async def _process_one(request_id: int, text: str | None = None) -> None:
+    """Process a single request for DLP scanning.
+
+    ``text`` is given for requests whose content is not stored (System One):
+    it is scanned as is, and nothing is read back but the request row.
+    """
+    given_text = text
     from backend.app.db import crud
     from backend.app.db.session import get_async_db_context
     from backend.app.services.dlp_scanner import (
@@ -247,20 +270,23 @@ async def _process_one(request_id: int) -> None:
         # backend (_internal_chat) and never re-enters the gateway, so a scan
         # creates no request row of its own.
 
-        # Load response content
-        resp_result = await db.execute(
-            select(Response).where(Response.request_id == request_id)
-        )
-        resp = resp_result.scalar_one_or_none()
-        response_content = resp.content if resp else None
+        if given_text is not None:
+            text = given_text
+        else:
+            # Load response content
+            resp_result = await db.execute(
+                select(Response).where(Response.request_id == request_id)
+            )
+            resp = resp_result.scalar_one_or_none()
+            response_content = resp.content if resp else None
 
-        # Extract scannable text
-        text = extract_scannable_text(
-            messages=req.messages,
-            prompt=req.prompt,
-            response_content=response_content,
-            modality=req.modality if hasattr(req, "modality") else None,
-        )
+            # Extract scannable text
+            text = extract_scannable_text(
+                messages=req.messages,
+                prompt=req.prompt,
+                response_content=response_content,
+                modality=req.modality if hasattr(req, "modality") else None,
+            )
         if not text:
             return
 

@@ -151,7 +151,8 @@ class TestWiring:
         from backend.app.db.models import MODELLESS_ENGINES, BackendEngine
 
         assert BackendEngine.DECISION.value == "decision"
-        assert set(MODELLESS_ENGINES) == {BackendEngine.DLP, BackendEngine.DECISION, BackendEngine.MATTING}
+        assert set(MODELLESS_ENGINES) == {BackendEngine.DLP, BackendEngine.DECISION, BackendEngine.MATTING,
+                                          BackendEngine.EXTRACT}
 
     def test_the_orm_enum_and_the_migration_agree(self):
         from backend.app.db.models import BackendEngine

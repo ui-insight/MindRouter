@@ -1,0 +1,51 @@
+############################################################
+# mindrouter - Clairic extraction service (System One: Extract)
+# systemd unit TEMPLATE
+#
+# Placeholders to substitute before installing:
+#
+#   __REPO_DIR__   directory that contains the clairic_service package
+#   __VENV_DIR__   venv with the model's requirements + clairic_service/requirements.txt
+#   __ENV_FILE__   env file with CLAIRIC_API_KEY, CLAIRIC_PORT and CLAIRIC_MODEL (chmod 600)
+#   __USER__       service account
+#   __GPU__        physical GPU index for this instance
+#   __HF_HOME__    HuggingFace cache that holds the Clairic snapshot and the flash-attn3 build
+#   __CACHE_DIR__  local directory for JIT caches (never a network home directory)
+#
+# One instance per GPU: the runtime answers one request at a time and
+# parallelises the fields of that request itself.
+############################################################
+
+[Unit]
+Description=MindRouter Clairic extraction service (Cloudflare Clairic 27B, System One: Extract, GPU __GPU__)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__REPO_DIR__
+
+# CLAIRIC_API_KEY and the CLAIRIC_* settings. Keep it chmod 600: it holds the key.
+EnvironmentFile=__ENV_FILE__
+Environment=CUDA_VISIBLE_DEVICES=__GPU__
+Environment=HF_HOME=__HF_HOME__
+# Serve the snapshot (and the flash-attn3 build) already on disk; never reach out at start.
+Environment=HF_HUB_OFFLINE=1
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=__VENV_DIR__/bin:/usr/local/bin:/usr/bin:/bin
+# Triton 3.7.1 bundles ptxas 12.8; torch cu130 needs the CUDA 13.0 one.
+Environment=TRITON_PTXAS_PATH=__VENV_DIR__/lib/python3.11/site-packages/nvidia/cu13/bin/ptxas
+Environment=TRITON_CACHE_DIR=__CACHE_DIR__/triton
+Environment=XDG_CACHE_HOME=__CACHE_DIR__
+
+ExecStart=__VENV_DIR__/bin/python -m clairic_service
+
+Restart=on-failure
+RestartSec=15
+# Loading 56 GB of weights and capturing CUDA graphs takes about half a minute.
+TimeoutStartSec=1800
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

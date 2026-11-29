@@ -1497,7 +1497,9 @@ class TestEngine:
         later_module = importlib.util.module_from_spec(later_spec)
         later_spec.loader.exec_module(later_module)
         assert later_module.OLD_ENGINE == module.NEW_ENGINE
-        assert later_module.NEW_ENGINE == ",".join(f"'{e.value}'" for e in BackendEngine)
+        # Later migrations (092, extract) only append, so 091's list is the ORM enum's beginning.
+        orm = ",".join(f"'{e.value}'" for e in BackendEngine)
+        assert orm == later_module.NEW_ENGINE or orm.startswith(later_module.NEW_ENGINE + ",")
         previous = (versions / "20261004_000000_087_add_decision_backend_engine.py").read_text()
         assert f'NEW_ENGINE = "{module.OLD_ENGINE}"' in previous       # 089 starts where 087 ended
         assert sorted(p.name for p in versions.glob("*_089_*.py")) == [path.name]
@@ -1534,7 +1536,7 @@ class TestDocs:
         for engine in BackendEngine:
             assert f"(<code>{engine.value}</code>)</td>" in html, engine.value
             assert f"(`{engine.value}`) |" in markdown, engine.value
-        words = {8: "eight", 9: "nine", 10: "ten"}[len(BackendEngine)]
+        words = {8: "eight", 9: "nine", 10: "ten", 11: "eleven"}[len(BackendEngine)]
         assert f"exactly these {words} values" in html and f"exactly these {words} values" in markdown
 
     def test_the_test_manifest_lists_both_new_files(self):

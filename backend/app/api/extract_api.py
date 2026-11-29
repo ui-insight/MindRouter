@@ -1,0 +1,487 @@
+############################################################
+#
+# mindrouter - LLM Inference Translator and Load Balancer
+#
+# api/extract_api.py: POST /v1/systemone/extract (alias
+#     /v1/extract) — typed extraction, Cloudflare Clairic's
+#     "System One: Extract" wire format.
+#
+# Luke Sheneman
+# Research Computing and Data Services (RCDS)
+# Institute for Interdisciplinary Data Sciences (IIDS)
+# University of Idaho
+#
+############################################################
+
+"""POST /v1/systemone/extract (alias /v1/extract) and GET /v1/extract/models.
+
+A state (text, JSON, images, PDFs) and a schema of typed fields in; one typed
+value per field out, with a confidence, a null probability and, for text, the
+span it came from. The request and response are Cloudflare Clairic's, so code
+written for Workers AI or Cloudflare's Python helper works by changing the base
+URL and the key.
+
+Operationally this is ``/v1/systemone`` again: an enable switch, a default
+model, admin-managed servers with fallbacks, a monitored backend (engine
+``extract``) with a circuit breaker, quota and RPM before any GPU work, an audit
+row that records the request's shape only, DLP under the site's policy
+(services/systemone_dlp.py), a request id and metrics. The state is never
+logged or stored.
+
+See docs/extract-api.md.
+"""
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Any, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from prometheus_client import Counter, Histogram
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from backend.app.api.auth import authenticate_request
+from backend.app.api.voice_api import _check_quota
+from backend.app.core.telemetry.registry import get_registry
+from backend.app.db import crud
+from backend.app.db.models import ApiKey, Modality, User
+from backend.app.db.session import get_async_db
+from backend.app.logging_config import bind_request_context, get_logger
+from backend.app.services import systemone_dlp
+from backend.app.services.decisions.systemone import SystemOneValidationError
+from backend.app.services.extract import (
+    LATEST_ALIASES,
+    ExtractBackendError,
+    get_extract_backend,
+    get_extract_config,
+    resolve_name,
+)
+from backend.app.services.extract.upstream import remap_spans, strip_diagnostics
+from backend.app.services.extract.wire import ExtractWire, field_text, validate_extract
+
+logger = get_logger(__name__)
+
+router = APIRouter(tags=["extract"])
+
+EXTRACT_REQUESTS = Counter(
+    "mindrouter_extract_requests_total",
+    "Extraction requests by model, backend implementation and outcome",
+    ["model", "backend", "status"],
+)
+EXTRACT_FIELDS = Counter(
+    "mindrouter_extract_fields_total",
+    "Fields extracted by model and field type",
+    ["model", "type"],
+)
+EXTRACT_LATENCY = Histogram(
+    "mindrouter_extract_latency_seconds",
+    "End-to-end latency of an extraction request (all fields)",
+    ["model"],
+    buckets=(0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120),
+)
+EXTRACT_TOKENS = Counter(
+    "mindrouter_extract_tokens_total",
+    "Input and output tokens of extraction requests",
+    ["model", "type"],
+)
+EXTRACT_FALLBACKS = Counter(
+    "mindrouter_extract_fallbacks_total",
+    "Extraction requests answered by the configured fallback instead of the requested model",
+    ["requested", "answered_by"],
+)
+
+# The same header /v1/systemone sets, so one client helper reads both APIs.
+REQUEST_ID_HEADER = "x-typesafe-request-id"
+
+# A model that answers one of these is "not working" for this request: the
+# configured fallback (extract.fallbacks) takes over. 4xx are the caller's.
+_FALLBACK_STATUSES = frozenset({500, 502, 503, 504})
+# Of those, the ones that count against a monitored server's circuit breaker.
+# 503 is "busy", which is load, not sickness.
+_SICK_STATUSES = frozenset({500, 502, 504})
+
+
+@dataclass
+class _Target:
+    """One extraction server that could answer the request, checked and ready."""
+
+    name: str                       # the name it goes by in the settings (and in the reply)
+    upstream: Any
+    monitor_id: Optional[int] = None
+
+
+class _Unavailable(Exception):
+    """The model cannot take a request right now (known before any work)."""
+
+    def __init__(self, status_code: int, detail: str, headers: Optional[dict] = None, reason: str = "unavailable"):
+        super().__init__(detail)
+        self.status_code, self.detail, self.headers, self.reason = status_code, detail, headers, reason
+
+
+class _AttemptFailed(Exception):
+    """A model was tried and failed; ``error`` is the HTTP error to send."""
+
+    def __init__(self, error: HTTPException, retryable: bool = False, reason: str = "failed"):
+        super().__init__(reason)
+        self.error, self.retryable, self.reason = error, retryable, reason
+
+
+def _invalid(loc: list, msg: str, kind: str = "value_error") -> HTTPException:
+    """A 422 in FastAPI's shape (the one /v1/systemone uses)."""
+    return HTTPException(
+        status.HTTP_422_UNPROCESSABLE_ENTITY, detail=[{"loc": ["body", *loc], "msg": msg, "type": kind}]
+    )
+
+
+async def _report(report, backend_id: int) -> None:
+    """Tell the registry how a live request to a monitored server went."""
+    try:
+        await report(backend_id)
+    except Exception:
+        logger.warning("extract_circuit_report_failed", backend_id=backend_id)
+
+
+async def _prepare(name: str, *, wire: ExtractWire, cfg: dict, requested, registry, db) -> _Target:
+    """Check that ``name`` can answer this request. Raises HTTPException(422)
+    when the request does not fit the model, _Unavailable when it is down."""
+    upstream = cfg["upstreams"].get(name)
+    if upstream is None:
+        offered = [*LATEST_ALIASES, *cfg["upstreams"]]
+        raise _invalid(
+            ["model"],
+            f"model '{str(requested)[:100]}' is not available for extraction here; use one of: {', '.join(offered)}",
+        )
+    if wire.images and not upstream.images:
+        raise _invalid(["images"], f"model '{name}' does not accept images")
+    if wire.documents and not upstream.documents:
+        raise _invalid(["documents"], f"model '{name}' does not accept documents")
+    try:
+        monitor_id, problem = await registry.extract_server_state(upstream.url, db)
+    except Exception as e:
+        # Monitoring is an optimisation: dial as if unregistered rather than fail.
+        logger.warning("extract_server_lookup_failed", model=name, error_type=type(e).__name__)
+        monitor_id, problem = None, None
+    if problem:
+        raise _Unavailable(
+            status.HTTP_503_SERVICE_UNAVAILABLE, f"model '{name}' is unavailable ({problem})",
+            {"Retry-After": "15"}, reason=problem,
+        )
+    return _Target(name=name, upstream=upstream, monitor_id=monitor_id)
+
+
+async def _prepare_fallback(name: str, **ctx) -> Optional[_Target]:
+    """The configured alternative for ``name``, ready to call, or None."""
+    alternative = ctx["cfg"].get("fallbacks", {}).get(name)
+    if not alternative:
+        return None
+    try:
+        return await _prepare(alternative, **ctx)
+    except (HTTPException, _Unavailable):
+        return None
+    except Exception as e:
+        logger.warning("extract_fallback_unusable", model=alternative, error_type=type(e).__name__)
+        return None
+
+
+def _shape(wire: ExtractWire, requested) -> dict[str, Any]:
+    """What the audit row may say about a request: its shape, never its text,
+    field names or media."""
+    return {
+        "fields": len(wire.fields),
+        "types": sorted({spec.get("type") for spec in wire.fields.values()}),
+        "state_chars": len(wire.state),
+        "images": len(wire.images),
+        "documents": len(wire.documents),
+        "options": sorted(k for k, v in (wire.options or {}).items() if v),
+        "model_requested": requested,
+    }
+
+
+def _origin(request: Request) -> dict[str, Any]:
+    """Where the request came from, for the audit row (as every route records it)."""
+    return {"client_ip": request.client.host if request.client else None,
+            "user_agent": request.headers.get("user-agent")}
+
+
+@router.get("/v1/extract/models")
+@router.get("/v1/systemone/extract/models")
+async def extract_models(
+    db: AsyncSession = Depends(get_async_db),
+    auth: tuple[User, ApiKey] = Depends(authenticate_request),
+):
+    """The extraction models a caller may name, with what each accepts."""
+    cfg = await get_extract_config(db)
+    if not cfg["enabled"]:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="The extraction API is not enabled on this server")
+    return {
+        "default_model": cfg["default_model"],
+        "models": [
+            {"name": name, "default": name == cfg["default_model"], "images": up.images,
+             "documents": up.documents, "max_state_chars": cfg["max_state_chars"], "max_fields": cfg["max_fields"]}
+            for name, up in sorted(cfg["upstreams"].items())
+        ],
+    }
+
+
+@router.post("/v1/systemone/extract")
+@router.post("/v1/extract")
+async def extract(
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_async_db),
+    auth: tuple[User, ApiKey] = Depends(authenticate_request),
+):
+    user, api_key = auth
+    endpoint = request.url.path
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise _invalid([], "Request body is not valid JSON", "json_invalid") from None
+
+    request_id = f"ext-{uuid.uuid4().hex[:24]}"
+    bind_request_context(request_id=request_id, user_id=user.id)
+
+    cfg = await get_extract_config(db)
+    if not cfg["enabled"]:
+        # 404, not 503: a client that retries 5xx should not retry a feature that is off.
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="The extraction API is not enabled on this server")
+    try:
+        wire = validate_extract(body, max_state_chars=cfg["max_state_chars"], max_fields=cfg["max_fields"])
+    except SystemOneValidationError as e:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=e.detail) from None
+
+    requested = wire.model
+    name = resolve_name(requested, cfg)
+    registry = get_registry()
+    ctx = {"wire": wire, "cfg": cfg, "requested": requested, "registry": registry, "db": db}
+    request_started = time.perf_counter()
+    shape = _shape(wire, requested)
+
+    # --- DLP on the caller's own text (state, field text, PDF text layer) ---
+    pdf_text, pdf_unreadable = (await systemone_dlp.pdf_text(wire.document_bytes)) if wire.document_bytes else ("", 0)
+    input_text = systemone_dlp.scan_text([wire.state, *field_text(wire.fields), pdf_text])
+    # Pictures the scanners cannot read: images, and PDFs without a text layer.
+    # For those the extracted values are scanned instead, after the answer.
+    unscanned_media = len(wire.images) + pdf_unreadable
+    if unscanned_media:
+        shape["dlp_unscanned_media"] = unscanned_media
+    screening = await systemone_dlp.screen(db, input_text)
+    if screening is not None and screening.block is not None:
+        await _record_blocked(db, user, api_key, request, endpoint, name, shape, screening.block,
+                              where="input", alert_text=input_text)
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail=systemone_dlp.blocked_detail(screening.block, ["state"]))
+    redactions = screening.redactions if screening is not None else []
+    upstream_state, upstream_fields, segments = wire.state, wire.fields, []
+    if redactions:
+        upstream_state, segments = systemone_dlp.redact_with_map(wire.state, redactions)
+        upstream_fields = systemone_dlp.redact_value(wire.fields, redactions)
+        shape["dlp"] = "redacted"
+    payload = wire.payload(state=upstream_state, fields=upstream_fields)
+    field_names = list(wire.fields)
+
+    fallback: dict | None = None
+    try:
+        target = await _prepare(name, **ctx)
+    except _Unavailable as unavailable:
+        target = await _prepare_fallback(name, **ctx)
+        if target is None:
+            raise HTTPException(unavailable.status_code, detail=unavailable.detail, headers=unavailable.headers) from None
+        fallback = {"requested": name, "reason": unavailable.reason}
+
+    # Quota + RPM BEFORE any GPU work.
+    await _check_quota(db, user, api_key)
+    backend = get_extract_backend()
+
+    async def attempt(target: _Target, fallback: dict | None):
+        db_request = await crud.create_request(
+            db=db,
+            user_id=user.id,
+            api_key_id=api_key.id,
+            endpoint=endpoint,
+            model=target.name,
+            modality=Modality.CHAT,
+            parameters={
+                "backend": backend.name, **shape,
+                **({"fallback_from": fallback["requested"], "fallback_reason": fallback["reason"]} if fallback else {}),
+            },
+            **_origin(request),
+        )
+        # Commit the audit row BEFORE dialing out (the 2.9.81 lock-order rule).
+        await crud.update_request_started(db, db_request.id, backend_id=target.monitor_id)
+        await db.commit()
+        try:
+            answered = await backend.extract(target.upstream, payload, field_names,
+                                             concurrency=cfg["backend_concurrency"])
+        except SystemOneValidationError as e:
+            await _record_failure(db, db_request.id, e.audit_message, "422")
+            EXTRACT_REQUESTS.labels(target.name, backend.name, "error").inc()
+            raise _AttemptFailed(HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=e.detail)) from None
+        except ExtractBackendError as e:
+            await _record_failure(db, db_request.id, str(e), str(e.status_code))
+            EXTRACT_REQUESTS.labels(target.name, backend.name, "error").inc()
+            logger.warning("extract_request_failed", model=target.name, status=e.status_code, error=str(e),
+                           fields=len(field_names))
+            if target.monitor_id is not None and e.status_code in _SICK_STATUSES:
+                await _report(registry.report_live_failure, target.monitor_id)
+            headers = {"Retry-After": "2"} if e.status_code == 503 else None
+            raise _AttemptFailed(HTTPException(e.status_code, detail=str(e), headers=headers),
+                                 retryable=e.status_code in _FALLBACK_STATUSES, reason=str(e)[:160]) from e
+        except asyncio.CancelledError:
+            # The client went away. Nothing sweeps a row left in PROCESSING.
+            await asyncio.shield(_record_failure(db, db_request.id, "cancelled before the model answered", "499"))
+            EXTRACT_REQUESTS.labels(target.name, backend.name, "error").inc()
+            raise
+        except Exception as e:
+            logger.error("extract_request_crashed", model=target.name, error_type=type(e).__name__)
+            await _record_failure(db, db_request.id, f"internal error: {type(e).__name__}", "500")
+            EXTRACT_REQUESTS.labels(target.name, backend.name, "error").inc()
+            raise _AttemptFailed(
+                HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail="extraction request failed")) from None
+        if target.monitor_id is not None:
+            await _report(registry.report_live_success, target.monitor_id)
+        return db_request, answered
+
+    try:
+        db_request, answered = await attempt(target, fallback)
+    except _AttemptFailed as failed:
+        alternative = await _prepare_fallback(name, **ctx) if failed.retryable and fallback is None else None
+        if alternative is None:
+            raise failed.error from None
+        fallback = {"requested": name, "reason": failed.reason}
+        target = alternative
+        try:
+            db_request, answered = await attempt(target, fallback)
+        except _AttemptFailed as failed_again:
+            raise failed_again.error from None
+    if fallback:
+        EXTRACT_FALLBACKS.labels(fallback["requested"], target.name).inc()
+        logger.warning("extract_fallback", requested=fallback["requested"], answered_by=target.name,
+                       reason=fallback["reason"])
+
+    answers = answered.answers
+    if segments:
+        # Spans point into the redacted text the model saw; give the caller's own offsets.
+        mapper = systemone_dlp.offset_mapper(segments)
+        answers = {fname: remap_spans(answer, mapper) for fname, answer in answers.items()}
+    dlp_meta: dict[str, Any] | None = (
+        {"action": "redacted", "categories": sorted({c for _, c in redactions})} if redactions else None
+    )
+
+    # --- DLP on the output, standing in for what the scanners could not read ---
+    output_text = systemone_dlp.answer_text(answers) if unscanned_media else ""
+    if output_text:
+        output_screening = await systemone_dlp.screen(db, output_text)
+        if output_screening is not None and output_screening.block is not None:
+            block = systemone_dlp.as_response_block(output_screening.block)
+            # The model has answered; like a blocked chat response, it is recorded
+            # as failed and not charged.
+            await _record_failure(db, db_request.id,
+                                  f"Response blocked by DLP policy ({block.severity}): {', '.join(block.categories)}",
+                                  "422")
+            await systemone_dlp.queue_alert(db, db_request.id, systemone_dlp.scan_text([input_text, output_text]))
+            EXTRACT_REQUESTS.labels(target.name, backend.name, "blocked").inc()
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                detail=systemone_dlp.blocked_detail(block, ["images"]))
+        if output_screening is not None and output_screening.redactions:
+            answers = systemone_dlp.redact_answers(answers, output_screening.redactions)
+            categories = set(dlp_meta["categories"]) if dlp_meta else set()
+            categories |= {c for _, c in output_screening.redactions}
+            dlp_meta = {"action": "redacted", "categories": sorted(categories)}
+
+    if not cfg["diagnostics"]:
+        answers = {fname: strip_diagnostics(answer) for fname, answer in answers.items()}
+    latency_ms = int((time.perf_counter() - request_started) * 1000)
+    usage = dict(answered.usage)
+    usage.setdefault("input_tokens", 0)
+    usage.setdefault("output_tokens", 0)
+    payload_out: dict[str, Any] = {
+        "model": target.name,
+        "answers": answers,
+        "truncated": answered.truncated,
+        "usage": usage,
+    }
+    if answered.state_text is not None:
+        payload_out["state_text"] = answered.state_text
+    payload_out["id"] = request_id
+    metadata: dict[str, Any] = {"backend": backend.name, "upstream_model": answered.upstream_model,
+                                "seconds": round(latency_ms / 1000.0, 3)}
+    if fallback:
+        metadata["fallback"] = dict(fallback)
+    if dlp_meta:
+        metadata["dlp"] = dlp_meta
+    payload_out["metadata"] = metadata
+
+    # MindRouter's usual rule: every token processed is charged, input and output.
+    token_cost = answered.input_tokens + answered.output_tokens
+    try:
+        await crud.update_request_completed(
+            db, db_request.id,
+            prompt_tokens=answered.input_tokens,
+            completion_tokens=answered.output_tokens,
+            tokens_estimated=False,
+            backend_id=target.monitor_id,
+        )
+        await crud.update_quota_usage(db, user.id, token_cost)
+        await db.commit()
+    except Exception as e:
+        logger.error("extract_completion_failed", model=target.name, error_type=type(e).__name__)
+        await _record_failure(db, db_request.id, f"internal error: {type(e).__name__}", "500")
+        EXTRACT_REQUESTS.labels(target.name, backend.name, "error").inc()
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail="extraction request failed") from None
+    try:
+        await crud.incr_quota_redis(user.id, token_cost)
+    except Exception:
+        logger.warning("extract_quota_redis_failed", user_id=user.id)
+
+    # The alert path sees what was scanned inline, plus the output it stood in for.
+    await systemone_dlp.queue_alert(db, db_request.id, systemone_dlp.scan_text([input_text, output_text]))
+
+    EXTRACT_REQUESTS.labels(target.name, backend.name, "ok").inc()
+    EXTRACT_LATENCY.labels(target.name).observe(latency_ms / 1000.0)
+    EXTRACT_TOKENS.labels(target.name, "input").inc(answered.input_tokens)
+    EXTRACT_TOKENS.labels(target.name, "output").inc(answered.output_tokens)
+    for spec in wire.fields.values():
+        EXTRACT_FIELDS.labels(target.name, str(spec.get("type"))).inc()
+    logger.info(
+        "extract_request",
+        endpoint=endpoint, model=target.name, model_requested=requested, fields=len(field_names),
+        input_tokens=answered.input_tokens, output_tokens=answered.output_tokens, charged_tokens=token_cost,
+        latency_ms=latency_ms, truncated=answered.truncated, dlp=(dlp_meta or {}).get("action"),
+    )
+    response.headers[REQUEST_ID_HEADER] = request_id
+    return payload_out
+
+
+async def _record_blocked(db, user, api_key, request, endpoint, model, shape, block, *, where, alert_text) -> None:
+    """Audit a request DLP refused before any model saw it, and alert on it."""
+    try:
+        db_request = await crud.create_request(
+            db=db, user_id=user.id, api_key_id=api_key.id, endpoint=endpoint, model=model,
+            modality=Modality.CHAT, parameters={"backend": "dlp", **shape, "dlp": "blocked", "dlp_side": where},
+            **_origin(request),
+        )
+        await crud.update_request_failed(
+            db, db_request.id,
+            error_message=f"Blocked by DLP policy ({block.severity}): {', '.join(block.categories)}",
+            error_code="422",
+        )
+        await db.commit()
+    except Exception as e:
+        logger.warning("extract_dlp_block_audit_failed", error_type=type(e).__name__)
+        return
+    EXTRACT_REQUESTS.labels(model, "dlp", "blocked").inc()
+    await systemone_dlp.queue_alert(db, db_request.id, alert_text)
+
+
+async def _record_failure(db: AsyncSession, request_id: int, message: str, code: str) -> None:
+    """Mark the audit row failed. Never masks the error being reported."""
+    try:
+        await db.rollback()
+        await crud.update_request_failed(db, request_id, message, error_code=code)
+        await db.commit()
+    except Exception:
+        logger.exception("extract_failure_record_failed", request_id=request_id)

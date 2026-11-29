@@ -59,6 +59,7 @@
                                     <option value="dlp">DLP (GLiNER)</option>
                                     <option value="decision">Decision server (System One)</option>
                                     <option value="matting">Matting server (transparent backgrounds)</option>
+                                    <option value="extract">Extraction server (System One: Extract)</option>
                                 </select>
                             </div>
                         </div>
@@ -193,6 +194,7 @@
                                             <option value="dlp" {% if item.backend.engine.value == 'dlp' %}selected{% endif %}>DLP (GLiNER)</option>
                                             <option value="decision" {% if item.backend.engine.value == 'decision' %}selected{% endif %}>Decision server (System One)</option>
                                             <option value="matting" {% if item.backend.engine.value == 'matting' %}selected{% endif %}>Matting server (transparent backgrounds)</option>
+                                            <option value="extract" {% if item.backend.engine.value == 'extract' %}selected{% endif %}>Extraction server (System One: Extract)</option>
                                         </select>
                                     </div>
                                 </div>

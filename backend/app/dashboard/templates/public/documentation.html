@@ -80,6 +80,7 @@
                 <li class="nav-item"><a class="nav-link" href="#ocr">Document OCR</a></li>
                 <li class="nav-item"><a class="nav-link" href="#web-search">Web Search</a></li>
                 <li class="nav-item"><a class="nav-link" href="#decisions-api">Decisions (System One)</a></li>
+                <li class="nav-item"><a class="nav-link" href="#extract-api">Extraction (System One)</a></li>
                 <li class="nav-item"><a class="nav-link" href="#mcp-servers">MCP Servers</a></li>
                 <li class="nav-item"><a class="nav-link" href="#agent-skills">Agent Skills</a></li>
                 <li class="nav-item"><a class="nav-link" href="#request-id">Request ID</a></li>
@@ -341,6 +342,8 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                         <tr><td>POST</td><td><code>/v1/ocrmd</code></td><td>API Key</td><td>Same OCR pipeline as <code>/v1/ocr</code>, returns raw <code>text/markdown</code></td></tr>
                         <tr><td>POST</td><td><code>/v1/search</code></td><td>API Key</td><td><a href="#web-search">Web search</a> via the configured provider (also served at <code>/api/search</code>)</td></tr>
                         <tr><td>POST</td><td><code>/v1/systemone</code></td><td>API Key</td><td><a href="#decisions-api">Decisions (System One)</a>: typed yes/no, choice and score answers with probabilities, text and images (also served at <code>/v1/decisions</code>; TypeSafe/Jev compatible)</td></tr>
+                        <tr><td>POST</td><td><code>/v1/systemone/extract</code></td><td>API Key</td><td><a href="#extract-api">Extraction (System One: Extract)</a>: typed values (text, numbers, dates, lists, estimates, forecasts) pulled from text, JSON, images and PDFs, each with a confidence (also served at <code>/v1/extract</code>; Cloudflare Clairic compatible)</td></tr>
+                        <tr><td>GET</td><td><code>/v1/extract/models</code></td><td>API Key</td><td>The extraction models you can name, and what each accepts (also <code>/v1/systemone/extract/models</code>)</td></tr>
                         <tr><td>POST</td><td><code>/v1/images/generations</code></td><td>API Key</td><td><a href="#image-generation">Image generation</a> (diffusion models; requires per-account enablement)</td></tr>
                         <tr><td>POST</td><td><code>/v1/images/edits</code></td><td>API Key</td><td><a href="#image-edits">Image-to-image / reference edit</a> (multipart)</td></tr>
                         <tr><td>POST</td><td><code>/v1/moderations</code></td><td>API Key</td><td>Check text against the image content policy without generating, in the <strong>standard OpenAI moderations shape</strong> &mdash; <code>moderations.create()</code> parses it. <code>input</code> accepts a string or up to 4 strings; a rejected input reports <code>flagged: true</code> with the explanation in the <code>policy_reason</code> extension field (the OpenAI category booleans are always false &mdash; verdicts come from the institutional policy, not that taxonomy). The <code>policy_category</code> extension field distinguishes <code>"policy"</code> (a real content violation) from <code>"unclear"</code> (the input is simply not a usable image description, e.g. a follow-up like &ldquo;make it red&rdquo;) &mdash; both are flagged, but only the first should be shown to a user as a policy problem. MindRouter extension <code>context: "prompt"|"edit"</code> selects the edit-aware judge template (pass via <code>extra_body</code> in the SDK). Rate-limited and recorded like other endpoints.</td></tr>
@@ -1859,9 +1862,10 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                         <tr><td><strong>Decision server</strong> (<code>decision</code>)</td><td><code>GET /health</code> (200, and not reporting <code>loading</code>)</td><td>None: serves no chat models; reached through <a href="#decisions-api">the decisions API</a></td><td>Sidecar GPU data only</td></tr>
                         <tr><td><strong>Matting server</strong> (<code>matting</code>)</td><td><code>GET /health</code> (200, and not reporting <code>loading</code> or <code>unhealthy</code>; it answers 503 <code>unhealthy</code> when its model is stuck on a picture)</td><td>None: serves no chat models; reached by the images API for <a href="#image-transparent">transparent backgrounds</a></td><td>Sidecar GPU data only</td></tr>
                         <tr><td><strong>Mesh</strong> (<code>mesh</code>)</td><td><code>GET /health</code> (fallback: <code>GET /v1/models</code>)</td><td><code>GET /v1/models</code></td><td>Sidecar GPU data only</td></tr>
+                        <tr><td><strong>Extraction server</strong> (<code>extract</code>)</td><td><code>GET /health</code> (200, and not reporting <code>loading</code>)</td><td>None: serves no chat models; reached through <a href="#extract-api">the extraction API</a></td><td>Sidecar GPU data only</td></tr>
                     </tbody>
                 </table>
-                <p>The <code>BackendEngine</code> enum has exactly these ten values. The registry builds an <code>OllamaAdapter</code> for <code>ollama</code> backends and a <code>DlpAdapter</code> for <code>dlp</code>, a <code>DecisionAdapter</code> for <code>decision</code> and for <code>matting</code> (the background-removal server behind <code>background: "transparent"</code>; while it is unhealthy callers get the opaque picture), and a <code>VLLMAdapter</code> for every other engine, so diffusion, video, mesh and voice servers must expose the same OpenAI-compatible <code>/health</code> and <code>/v1/models</code> surface as vLLM. Discovery then assigns modality by engine before looking at the model name: every model found on a <code>diffusion</code> backend becomes <code>IMAGE_GENERATION</code>, every model on a <code>video</code> backend becomes <code>VIDEO_GENERATION</code>, every model on a <code>mesh</code> backend (the image-to-3D <code>mesh-worker/</code>, reached through <code>/v1/meshes</code>) becomes <code>MESH_GENERATION</code>, every model on a <code>tts</code> backend becomes <code>TTS</code>, and every model on an <code>stt</code> backend becomes <code>STT</code>.</p>
+                <p>The <code>BackendEngine</code> enum has exactly these eleven values. The registry builds an <code>OllamaAdapter</code> for <code>ollama</code> backends and a <code>DlpAdapter</code> for <code>dlp</code>, a <code>DecisionAdapter</code> for <code>decision</code>, for <code>extract</code> (the Clairic extraction server behind <code>/v1/systemone/extract</code>) and for <code>matting</code> (the background-removal server behind <code>background: "transparent"</code>; while it is unhealthy callers get the opaque picture), and a <code>VLLMAdapter</code> for every other engine, so diffusion, video, mesh and voice servers must expose the same OpenAI-compatible <code>/health</code> and <code>/v1/models</code> surface as vLLM. Discovery then assigns modality by engine before looking at the model name: every model found on a <code>diffusion</code> backend becomes <code>IMAGE_GENERATION</code>, every model on a <code>video</code> backend becomes <code>VIDEO_GENERATION</code>, every model on a <code>mesh</code> backend (the image-to-3D <code>mesh-worker/</code>, reached through <code>/v1/meshes</code>) becomes <code>MESH_GENERATION</code>, every model on a <code>tts</code> backend becomes <code>TTS</code>, and every model on an <code>stt</code> backend becomes <code>STT</code>.</p>
                 <p><strong>Registering a voice backend (2.9.10+).</strong> <code>tts</code> and <code>stt</code> were added by migration 072 so speech services join the registry like any other backend, gaining health checks, circuit breakers and load balancing. Both reference implementations already speak the required surface &mdash; Kokoro advertises <code>kokoro</code>/<code>tts-1</code>/<code>tts-1-hd</code> and speaches advertises its whisper model &mdash; so no adapter work is needed. Register through the admin API (<code>POST /api/admin/backends/register</code> with <code>"engine": "tts"</code> or <code>"stt"</code>); the Admin &rarr; Backends form does not yet offer these engines. Until a voice backend is registered, requests continue to use the single <code>voice.tts_url</code> / <code>voice.stt_url</code> values on Admin &rarr; Voice Config, which remain the fallback. The upstream credential still comes from <code>voice.tts_api_key</code> / <code>voice.stt_api_key</code> &mdash; <code>backends</code> has no per-backend credential column.</p>
 
                 <h3>Registration</h3>
@@ -2389,6 +2393,7 @@ with TypeSafeClient() as client:
                     <li>Each request is recorded like any other (model, token counts, timing, status) and charged against your token quota using the counts in <code>usage</code>. A failed request is charged nothing.</li>
                     <li><strong>The state, the question text and images are never stored or logged.</strong> The audit record keeps only the request's shape: how many questions of which types, the state's length and the number of images.</li>
                     <li>When a fallback answers, the failed attempt and the answer are recorded separately, each under its own model.</li>
+                    <li><strong>Data-loss prevention.</strong> Requests go through the site's <a href="#dlp-actions">DLP policy</a>, as chat does: the state and the questions' instructions and criteria are scanned. A severity set to <em>Block</em> refuses the request with a <code>422</code> (<code>type: "dlp_blocked"</code>, naming the categories, never the values) before any model runs or quota is charged; <em>Redact</em> masks the values before the model sees them (option ids are never changed) and the response says so in <code>metadata.dlp</code>; <em>Alert</em> scans the text in memory and records only masked findings. Images are not scanned.</li>
                 </ul>
 
                 <h3>Administration</h3>
@@ -2402,6 +2407,81 @@ with TypeSafeClient() as client:
                 </ul>
                 <p><strong>Monitoring a decision server.</strong> Register the server on <strong>Admin &rarr; Backends</strong> with engine <em>Decision server</em>, the same URL as its upstream entry, and its node and GPU. It then appears on the backends page with health status, GPU telemetry from the node's sidecar and health alerts, like any other backend, and it never receives chat traffic. Its health is used by the decisions API: a server that is unhealthy, disabled or draining is skipped at once (straight to the fallback, or a 503), instead of each caller waiting for a timeout. Disabling the backend is therefore how to take a decision server out of service for maintenance.</p>
                 <p>Cloudflare publishes Clef as weights and a Python function, not a server; <code>clef_service/</code> in the MindRouter repository is the server used here. Full reference, benchmark method and results: <a href="https://github.com/ui-insight/MindRouter/blob/main/docs/decisions-api.md">docs/decisions-api.md</a>.</p>
+                {% endraw %}
+            </section>
+
+            <hr>
+
+            <section id="extract-api">
+                {% raw %}
+                <h2><i class="bi bi-input-cursor-text"></i> Extraction API (System One: Extract)</h2>
+                <p><span class="badge bg-warning text-dark">Experimental</span> <code>POST /v1/systemone/extract</code> (alias <code>POST /v1/extract</code>) pulls <strong>typed values out of content</strong>: an invoice total, a delivery date, the line items of a receipt, an estimated repair cost. You send the content (the <code>state</code>: text, JSON, up to four images or PDF pages) and a schema of named, typed <code>fields</code>; you get back one value per field with a confidence, a null probability and, for text, the character span it came from. Where the <a href="#decisions-api">decisions API</a> picks among options you list, this one answers when the values cannot be listed in advance.</p>
+                <p>The wire format is <strong>Cloudflare's Clairic</strong> ("System One: Extract"), so code written for Workers AI (<code>@cf/cloudflare/clairic</code>) or Cloudflare's Python helper works with a MindRouter API key by changing the base URL. The model runs on MindRouter's own GPUs.</p>
+
+                <h3>Quick Example</h3>
+<pre><code>curl -X POST https://mindrouter.uidaho.edu/v1/systemone/extract \
+  -H "Authorization: Bearer $MINDROUTER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "state": "Invoice from Northwind Supply. Issued 2026-09-02. Items: Pens; Paper. Total: $1080.00.",
+    "fields": {
+      "vendor": {"type": "text", "instructions": "The invoice vendor."},
+      "total":  {"type": "number", "decimals": 2},
+      "issued": {"type": "date"},
+      "items":  {"type": "list", "items": "text", "instructions": "The purchased item names, in order."}
+    }
+  }'</code></pre>
+<pre><code>{
+  "model": "clairic",
+  "answers": {
+    "vendor": {"type": "text", "value": "Northwind Supply", "confidence": 0.999, "p_null": 0.0000002,
+               "span": [13, 29], "valid": true, "complete": true},
+    "total":  {"type": "number", "value": 1080.0, "confidence": 0.9998, "p_null": 0.000001,
+               "span": [77, 85], "valid": true, "complete": true},
+    "issued": {"type": "date", "value": "2026-09-02", "guess": "2026-09-02", "confidence": 0.953, "p_null": 0.004},
+    "items":  {"type": "list", "value": ["Pens", "Paper"], "confidences": [0.998, 0.999],
+               "spans": [[57, 61], [63, 68]], "confidence": 0.998, "p_null": 0.0002}
+  },
+  "truncated": false,
+  "usage": {"state_tokens": 37, "image_tokens": 0, "schema_tokens": 1601, "input_tokens": 2008,
+            "output_tokens": 31, "passes": 6},
+  "id": "ext-…",
+  "metadata": {"backend": "systemone_extract_upstream", "upstream_model": "clairic", "seconds": 0.41}
+}</code></pre>
+
+                <h3>Request</h3>
+                <div class="table-responsive">
+                <table class="table table-sm table-bordered">
+                    <thead class="table-light"><tr><th>Field</th><th>Type</th><th>Description</th></tr></thead>
+                    <tbody>
+                        <tr><td><code>fields</code></td><td>object</td><td>Required. Field name &rarr; specification. Names start with a letter or underscore (letters, digits, <code>_ . -</code>; 64 characters at most). Up to 64 fields by default.</td></tr>
+                        <tr><td><code>state</code></td><td>string, object or array</td><td>The content. Objects and arrays are read as JSON text. Required unless images or documents are sent.</td></tr>
+                        <tr><td><code>model</code></td><td>string</td><td>Optional. <code>clairic</code> (or the server's default; <code>extract-latest</code> means the default). Workers AI names such as <code>@cf/cloudflare/clairic</code> are accepted.</td></tr>
+                        <tr><td><code>images</code></td><td>array</td><td>Up to 4 PNG, JPEG or WebP images, each a base64 data URL or <code>{"content_type", "base64", "rotation"}</code> (rotation 0/90/180/270). 4 MiB each. Remote URLs are not accepted.</td></tr>
+                        <tr><td><code>documents</code></td><td>array</td><td>Up to 4 PDFs as <code>data:application/pdf;base64,…</code> or <code>{"content_type": "application/pdf", "base64"}</code>, 4 MiB each. Images and PDF pages together: 4 at most. Images and documents: 8 MiB together.</td></tr>
+                        <tr><td><code>reference_date</code></td><td>string</td><td>Optional ISO date (<code>YYYY-MM-DD</code>) for relative dates such as "next Friday".</td></tr>
+                        <tr><td><code>options</code></td><td>object</td><td><code>include_quantiles</code> (all quantiles for estimates and forecasts) and <code>return_state_text</code> (the text the model read). Booleans.</td></tr>
+                    </tbody>
+                </table>
+                </div>
+                <p>Any other key is a <code>422</code>. Field <code>type</code>s: <code>text</code>, <code>number</code> (<code>decimals</code> 0&ndash;6), <code>date</code>, <code>time</code>, <code>datetime</code>, <code>duration</code>, <code>boolean</code>, <code>enum</code>, <code>object</code>, <code>list</code> (of <code>text</code>, <code>number</code> or <code>date</code>), <code>compute</code> (arithmetic over the content), <code>estimate</code> (needs <code>min</code> and <code>max</code>; returns a median and an 80% interval) and <code>forecast</code> (an estimate per step, <code>horizon</code> 1&ndash;64, <code>interval</code> such as <code>day</code>). <code>instructions</code> says what to return; <code>nullable</code> (default true), <code>source_only</code> (literal printed values only) and <code>knowledge</code> (allow general knowledge) refine it. The model checks these rules itself; its <code>422</code> is passed back to you.</p>
+
+                <h3>Response</h3>
+                <p><code>model</code> is the server that answered; <code>answers</code> has one entry per field, with <code>value</code> (null when the content does not say), <code>confidence</code> and <code>p_null</code> (probabilities), and <code>span</code> / <code>spans</code> (character offsets into your <code>state</code>, null for images or ambiguous evidence). Check <code>valid</code>, <code>complete</code> and the top-level <code>truncated</code> before relying on an answer. <code>usage</code> counts tokens; <code>id</code> (also the <code>x-typesafe-request-id</code> header) identifies the request; <code>metadata.fallback</code> appears when another server answered. Scores are model probabilities: set your own acceptance thresholds. A well-formed answer is not necessarily a correct one.</p>
+                <p>The first request with a new combination of field types takes a few seconds longer (the server compiles for it); repeated shapes take about half a second.</p>
+
+                <h3>Errors</h3>
+                <p><code>401</code> no key &middot; <code>404</code> the API is off &middot; <code>413</code> body too large &middot; <code>422</code> invalid request, the model refused it, or blocked by data-loss prevention (<code>type: "dlp_blocked"</code>) &middot; <code>429</code> quota or rate limit &middot; <code>502</code> the server failed or answered wrongly &middot; <code>503</code> unavailable or busy (with <code>Retry-After</code>) &middot; <code>504</code> timed out. Errors use FastAPI's <code>{"detail": [{"loc", "msg", "type"}]}</code> shape, as the decisions API does.</p>
+
+                <h3>Metering, Privacy and DLP</h3>
+                <ul>
+                    <li>Each request is recorded and charged against your token quota: input and output tokens. A failed or blocked request is charged nothing.</li>
+                    <li><strong>The state, field names, instructions, images and documents are never stored or logged.</strong> The audit record keeps only the request's shape: number and types of fields, the state's length, the numbers of images and documents.</li>
+                    <li>Requests go through the site's <a href="#dlp-actions">DLP policy</a>: the state, the fields' instructions and options and the text inside PDFs are scanned. <em>Block</em> refuses the request before any model runs; <em>Redact</em> masks the values before the model sees them, and spans still point into your original text; the response's <code>metadata.dlp</code> says what was masked. Images (and scanned PDFs, which have no text to read) cannot be scanned, so for those requests the <em>extracted values</em> are scanned instead, and a block withholds the answer.</li>
+                </ul>
+
+                <h3>Administration</h3>
+                <p>Under <strong>Admin &rarr; Settings &rarr; Extraction API</strong>, effective immediately: enable (off by default), the default model, the extraction servers as JSON (<code>{"clairic": {"url": "https://host:8001", "api_key": "...", "model": "clairic", "timeout": 120, "images": true, "documents": true}}</code>; keys are never shown again), fallbacks, limits, and whether answers keep the runtime's diagnostic keys. Register each server on <strong>Admin &rarr; Backends</strong> with engine <em>Extraction server</em> and the same URL to have it health-checked and skipped while down. Cloudflare publishes Clairic as weights and a Python runtime; <code>clairic_service/</code> in the MindRouter repository is the server.</p>
                 {% endraw %}
             </section>
 
@@ -3423,6 +3503,14 @@ Hello from MindRouter!</code></pre>
                         <tr><td><code>decisions.upstreams</code></td><td>JSON object</td><td><code>{}</code></td><td>Decision models served by their own System One server: name &rarr; <code>url</code>, <code>api_key</code>, <code>model</code>, <code>images</code>, <code>timeout</code></td><td>Site Settings</td></tr>
                         <tr><td><code>decisions.fallbacks</code></td><td>JSON object</td><td><code>{}</code></td><td>Model that answers instead when a decisions model is not working: name &rarr; name</td><td>Site Settings</td></tr>
                         <tr><td><code>decisions.permutations</code> / <code>decisions.temperature</code></td><td>JSON object</td><td>per type</td><td>Letter-scoring tuning: option orders averaged and probability temperature, per question type</td><td>Site Settings</td></tr>
+                        <tr><td><code>extract.enabled</code></td><td>bool</td><td><code>false</code></td><td>Enable the <a href="#extract-api">extraction API</a> (<code>/v1/systemone/extract</code>)</td><td>Site Settings</td></tr>
+                        <tr><td><code>extract.default_model</code></td><td>string</td><td><code>"clairic"</code></td><td>Server used for <code>extract-latest</code> or a missing <code>model</code></td><td>Site Settings</td></tr>
+                        <tr><td><code>extract.upstreams</code></td><td>JSON object</td><td><code>{}</code></td><td>Extraction servers: name &rarr; <code>url</code>, <code>api_key</code>, <code>model</code>, <code>timeout</code>, <code>images</code>, <code>documents</code></td><td>Site Settings</td></tr>
+                        <tr><td><code>extract.fallbacks</code></td><td>JSON object</td><td><code>{}</code></td><td>Server that answers instead when an extraction server is not working: name &rarr; name</td><td>Site Settings</td></tr>
+                        <tr><td><code>extract.max_state_chars</code></td><td>int</td><td><code>262144</code></td><td>Longest state accepted, in characters</td><td>Site Settings</td></tr>
+                        <tr><td><code>extract.max_fields</code></td><td>int</td><td><code>64</code></td><td>Most fields in one request (256 at most)</td><td>Site Settings</td></tr>
+                        <tr><td><code>extract.backend_concurrency</code></td><td>int</td><td><code>4</code></td><td>Requests one app worker sends one server at a time</td><td>Site Settings</td></tr>
+                        <tr><td><code>extract.diagnostics</code></td><td>bool</td><td><code>false</code></td><td>Keep the runtime's diagnostic keys in answers</td><td>Site Settings</td></tr>
                         <tr><td><code>search.enabled</code></td><td>bool</td><td><code>true</code></td><td>Enable/disable the <code>/v1/search</code> API</td><td>Search</td></tr>
                         <tr><td><code>search.provider</code></td><td>string</td><td><code>"brave"</code></td><td>Active search provider: <code>brave</code> or <code>searxng</code></td><td>Search</td></tr>
                         <tr><td><code>search.max_results</code></td><td>int</td><td><code>10</code></td><td>Default max results per search (clients can override up to 50)</td><td>Search</td></tr>
@@ -4183,7 +4271,10 @@ WHERE ENCRYPTION_SCHEME = 1;</code></pre>
   }
 }</code></pre>
                 <p class="text-muted"><small>Blocking is enforced on the chat/completions surfaces
-                   (<code>/v1/chat/completions</code>, <code>/v1/completions</code>, <code>/api/chat</code>).
+                   (<code>/v1/chat/completions</code>, <code>/v1/completions</code>, <code>/api/chat</code>) and on
+                   the System One endpoints (<a href="#decisions-api"><code>/v1/systemone</code></a> and
+                   <a href="#extract-api"><code>/v1/systemone/extract</code></a>), where the state and the
+                   caller's instructions are scanned, and for extractions from images the extracted values.
                    The inline scan reads the live request text, so prompt blocking works even when audit
                    content capture is disabled.</small></p>
 

@@ -1670,6 +1670,15 @@ async def get_matting_servers(db: AsyncSession) -> list:
     return [(row[0], row[1], row[2]) for row in result.all()]
 
 
+async def get_extract_servers(db: AsyncSession) -> list:
+    """(id, url, status) of every backend with engine ``extract``. Lean on
+    purpose: /v1/systemone/extract asks on each request."""
+    result = await db.execute(
+        select(Backend.id, Backend.url, Backend.status).where(Backend.engine == BackendEngine.EXTRACT)
+    )
+    return [(row[0], row[1], row[2]) for row in result.all()]
+
+
 async def create_backend(
     db: AsyncSession,
     name: str,

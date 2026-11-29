@@ -91,11 +91,15 @@ class BackendEngine(str, PyEnum):
     # OpenAI-compatible /health + /v1/models, so it reuses VLLMAdapter for
     # health and discovery; its models get modality `mesh_generation`.
     MESH = "mesh"
+    # System One: Extract server (migration 092): Cloudflare Clairic behind
+    # clairic_service. Like DECISION it discovers NO models; /v1/systemone/extract
+    # reaches it through extract.upstreams (matched by URL). Health: /health.
+    EXTRACT = "extract"
 
 
 # Engines that serve no chat models: fleet members for status and telemetry
 # only, never routable and never in the model catalog.
-MODELLESS_ENGINES = (BackendEngine.DLP, BackendEngine.DECISION, BackendEngine.MATTING)
+MODELLESS_ENGINES = (BackendEngine.DLP, BackendEngine.DECISION, BackendEngine.MATTING, BackendEngine.EXTRACT)
 
 
 class BackendStatus(str, PyEnum):
