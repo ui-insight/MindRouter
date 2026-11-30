@@ -2339,6 +2339,55 @@ class InferenceService:
             and last_backend_id != backend_id
         )
 
+    # Substrings of a backend 5xx saying the ENGINE could not parse what the
+    # MODEL wrote: vLLM's gpt-oss ("harmony") output parser raises on a
+    # malformed message header and answers 500. The backend is healthy and the
+    # request is valid; that one sample was malformed. On 2026-11-28/29 a
+    # gpt-oss-20b request with a fixed seed hit this on every attempt, and the
+    # three attempts on its only backend opened the breaker: the model was
+    # unavailable to everyone, again and again, for two hours.
+    _OUTPUT_PARSE_SIGNATURES = (
+        "unexpected tokens remaining in message header",
+        "while expecting start token",
+        "harmonyerror",
+    )
+
+    _UNPARSEABLE_OUTPUT_DETAIL = {
+        "error": {
+            "message": (
+                "The model's output could not be read by its inference server "
+                "(for example, a malformed tool call), and a retry failed the "
+                "same way, so it was not retried further. The server is healthy. "
+                "A request with a fixed seed produces the same output every "
+                "time: change the seed or the conversation and try again."
+            ),
+            "type": "upstream_error",
+            "code": "model_output_unparseable",
+        }
+    }
+
+    def _is_output_parse_fault(self, exc: Any) -> bool:
+        """Is this 5xx the engine failing to parse the model's own output?"""
+        try:
+            body = (exc.response.text or "").lower()
+        except Exception:
+            body = str(exc).lower()
+        return any(sig in body for sig in self._OUTPUT_PARSE_SIGNATURES)
+
+    async def _charge_live_failure(self, backend_id: int, charged: set) -> None:
+        """Count a failure against a backend's circuit breaker, once per request.
+
+        A model with one backend is retried on that same backend, so a request
+        that fails identically every time used to charge it once per attempt:
+        three attempts reached the breaker threshold, and ONE request made the
+        model unavailable to every user. However often a request is retried on
+        a backend, it is one piece of evidence against that backend.
+        """
+        if backend_id in charged:
+            return
+        charged.add(backend_id)
+        await self._registry.report_live_failure(backend_id)
+
     def _guard_structured_output(self, request: Any) -> None:
         """Reject a schema that would crash the backend's grammar compiler.
 
@@ -2416,6 +2465,8 @@ class InferenceService:
         # backend_request_fault_detection).
         last_5xx_fingerprint: Optional[str] = None
         last_5xx_backend_id: Optional[int] = None
+        # Backends this request has already charged (see _charge_live_failure).
+        charged_backends: Set[int] = set()
 
         for attempt in range(max_attempts):
             # First attempt waits normally for capacity; retries fail fast.
@@ -2538,7 +2589,7 @@ class InferenceService:
                 # only retries on other replicas when configured to.
                 await self._scheduler.on_job_failed(job, backend.id)
                 if self._settings.backend_timeout_trips_breaker:
-                    await self._registry.report_live_failure(backend.id)
+                    await self._charge_live_failure(backend.id, charged_backends)
                 if not self._settings.backend_retry_on_timeout:
                     logger.warning(
                         "backend_timeout_no_retry",
@@ -2567,6 +2618,33 @@ class InferenceService:
             except httpx.HTTPStatusError as e:
                 if e.response.status_code >= 500:
                     _fp = self._error_fingerprint(e)
+                    if self._is_output_parse_fault(e):
+                        # The engine could not parse what the model wrote. The
+                        # backend is healthy and the request valid, so the
+                        # breaker is never charged. A retry may sample
+                        # differently; the same error again is deterministic
+                        # (a fixed seed), so stop instead of burning attempts.
+                        await self._scheduler.on_job_failed(job, backend.id)
+                        if _fp == last_5xx_fingerprint:
+                            logger.warning(
+                                "backend_5xx_output_unparseable",
+                                backend_id=backend.id,
+                                attempt=attempt + 1,
+                            )
+                            raise HTTPException(
+                                status_code=status.HTTP_502_BAD_GATEWAY,
+                                detail=self._UNPARSEABLE_OUTPUT_DETAIL,
+                            ) from None
+                        logger.warning(
+                            "backend_5xx_output_parse",
+                            backend_id=backend.id,
+                            status=e.response.status_code,
+                            attempt=attempt + 1,
+                        )
+                        last_5xx_fingerprint = _fp
+                        last_5xx_backend_id = backend.id
+                        last_error = e
+                        continue
                     if self._is_request_fault(
                         e, _fp, last_5xx_fingerprint, last_5xx_backend_id, backend.id
                     ):
@@ -2606,7 +2684,7 @@ class InferenceService:
                         attempt=attempt + 1,
                     )
                     await self._scheduler.on_job_failed(job, backend.id)
-                    await self._registry.report_live_failure(backend.id)
+                    await self._charge_live_failure(backend.id, charged_backends)
                     last_error = e
                 else:
                     # 4xx — not retryable, but must release slot
@@ -2654,7 +2732,7 @@ class InferenceService:
                     error=str(e),
                 )
                 await self._scheduler.on_job_failed(job, backend.id)
-                await self._registry.report_live_failure(backend.id)
+                await self._charge_live_failure(backend.id, charged_backends)
                 last_error = e
 
         # All attempts exhausted. str() of an httpx timeout is empty, so name
@@ -2733,6 +2811,8 @@ class InferenceService:
         # backend_request_fault_detection).
         last_5xx_fingerprint: Optional[str] = None
         last_5xx_backend_id: Optional[int] = None
+        # Backends this request has already charged (see _charge_live_failure).
+        charged_backends: Set[int] = set()
 
         for attempt in range(max_attempts):
             # First attempt waits normally for capacity; retries fail fast.
@@ -2838,7 +2918,7 @@ class InferenceService:
                     error=str(e),
                 )
                 await self._scheduler.on_job_failed(job, backend.id)
-                await self._registry.report_live_failure(backend.id)
+                await self._charge_live_failure(backend.id, charged_backends)
                 last_error = e
 
             except httpx.HTTPStatusError as e:
@@ -2882,6 +2962,29 @@ class InferenceService:
                 if first_chunk_received:
                     raise
                 _fp = self._error_fingerprint(e)
+                if self._is_output_parse_fault(e):
+                    # See _proxy_with_retry: never charged; stop on a repeat.
+                    await self._scheduler.on_job_failed(job, backend.id)
+                    if _fp == last_5xx_fingerprint:
+                        logger.warning(
+                            "stream_backend_5xx_output_unparseable",
+                            backend_id=backend.id,
+                            attempt=attempt + 1,
+                        )
+                        raise HTTPException(
+                            status_code=status.HTTP_502_BAD_GATEWAY,
+                            detail=self._UNPARSEABLE_OUTPUT_DETAIL,
+                        ) from None
+                    logger.warning(
+                        "stream_backend_5xx_output_parse",
+                        backend_id=backend.id,
+                        status=e.response.status_code,
+                        attempt=attempt + 1,
+                    )
+                    last_5xx_fingerprint = _fp
+                    last_5xx_backend_id = backend.id
+                    last_error = e
+                    continue
                 if self._is_request_fault(
                     e, _fp, last_5xx_fingerprint, last_5xx_backend_id, backend.id
                 ):
@@ -2920,7 +3023,7 @@ class InferenceService:
                     attempt=attempt + 1,
                 )
                 await self._scheduler.on_job_failed(job, backend.id)
-                await self._registry.report_live_failure(backend.id)
+                await self._charge_live_failure(backend.id, charged_backends)
                 last_error = e
 
         raise HTTPException(

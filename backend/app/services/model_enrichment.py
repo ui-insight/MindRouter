@@ -132,8 +132,12 @@ def _extract_huggingface_url(
     best_url = hf_urls[0]
     best_score = -1
     for url in hf_urls:
-        url_lower = url.lower()
-        score = sum(1 for t in tokens if t in url_lower)
+        # Whole tokens of the repo path, not substrings: "20b" must not match
+        # "openai/gpt-oss-120b" (gpt-oss-20b's catalog link pointed there,
+        # because both URLs then scored the same and the first one won).
+        path = url.lower().split("huggingface.co/", 1)[-1].split("?", 1)[0].split("#", 1)[0]
+        url_tokens = set(re.split(r"[-_.:/]", path))
+        score = sum(1 for t in tokens if t in url_tokens)
         if score > best_score:
             best_score = score
             best_url = url
