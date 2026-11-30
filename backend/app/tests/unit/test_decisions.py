@@ -27,6 +27,7 @@ from pydantic import ValidationError
 
 import backend.app.api.decisions_api as api
 from backend.app.services import decisions as pkg
+from backend.app.services import systemone_audit as saudit
 from backend.app.services.decisions import DecisionBackendError, DecisionOutcome
 from backend.app.services.decisions import systemone as so
 from backend.app.services.decisions import upstream as up
@@ -1120,6 +1121,18 @@ def _auth():
     return u, k
 
 
+@pytest.fixture(autouse=True)
+def audit_policy(tmp_path, monkeypatch):
+    """The audit policy System One follows, as on prod (prompts and responses
+    kept), with media written under the test's own directory."""
+    from types import SimpleNamespace
+
+    policy = SimpleNamespace(audit_log_enabled=True, audit_log_prompts=True, audit_log_responses=True,
+                             artifact_storage_path=str(tmp_path))
+    monkeypatch.setattr(saudit, "_settings", lambda: policy)
+    return policy
+
+
 _BODY = {"state": "secret ticket text", "model": "jev-latest",
          "questions": {"escalate": {"type": "noul", "instructions": "Escalate?"}}}
 _NEUTRAL = {"permutations": {"noul": 1, "choice": 1, "score": 1},
@@ -1141,7 +1154,7 @@ def _crud():
     crud = MagicMock()
     crud.create_request = AsyncMock(return_value=MagicMock(id=55))
     for n in ("update_request_started", "update_request_completed", "update_request_failed",
-              "update_quota_usage", "incr_quota_redis"):
+              "update_quota_usage", "incr_quota_redis", "create_response"):
         setattr(crud, n, AsyncMock())
     return crud
 
@@ -1195,15 +1208,46 @@ class TestRoute:
         crud.incr_quota_redis.assert_awaited_once_with(1, 57)
         db.commit.assert_awaited()
 
-    async def test_state_is_never_stored(self):
-        _, _, crud, _, _, _ = await _call(_BODY)
+    async def test_the_audit_row_keeps_the_request_and_its_shape(self):
+        result, _, crud, _, db, _ = await _call(_BODY)
         kw = crud.create_request.call_args.kwargs
         assert kw["endpoint"] == "/v1/systemone" and kw["model"] == "qwen3.8-27b"
-        assert "messages" not in kw and "prompt" not in kw
+        # The request as sent, like a chat request's messages; the parameters stay its shape.
+        assert kw["messages"] == {"systemone": "decisions", **_BODY} and "prompt" not in kw
         assert "secret" not in json.dumps(kw["parameters"]) and "Escalate" not in json.dumps(kw["parameters"])
         assert kw["parameters"]["questions"] == 1 and kw["parameters"]["state_chars"] == len("secret ticket text")
         assert kw["parameters"]["types"] == ["noul"] and kw["parameters"]["model_requested"] == "jev-latest"
         assert kw["parameters"]["permutations"] == "default"   # the caller did not name it
+        # And the answer the caller received, in the responses row.
+        crud.create_response.assert_awaited_once()
+        args, rkw = crud.create_response.call_args.args, crud.create_response.call_args.kwargs
+        assert args == (db, 55) and rkw["finish_reason"] == "stop"
+        assert json.loads(rkw["content"]) == result
+
+    async def test_with_the_audit_policy_off_only_the_shape_is_kept(self, audit_policy):
+        audit_policy.audit_log_prompts = audit_policy.audit_log_responses = False
+        _, _, crud, _, _, _ = await _call(_BODY)
+        assert crud.create_request.call_args.kwargs["messages"] is None
+        assert crud.create_response.call_args.kwargs["content"] is None     # the row, without the answer
+
+    async def test_audit_log_enabled_off_turns_both_off(self, audit_policy):
+        audit_policy.audit_log_enabled = False
+        _, _, crud, _, _, _ = await _call(_BODY)
+        assert crud.create_request.call_args.kwargs["messages"] is None
+        assert crud.create_response.call_args.kwargs["content"] is None
+
+    async def test_a_failed_request_keeps_the_request_but_writes_no_response(self):
+        with pytest.raises(HTTPException) as e:
+            await _call(_BODY, outcome=DecisionBackendError("engine said no", 502))
+        _, crud, _, _ = e.value.mocks
+        assert crud.create_request.call_args.kwargs["messages"]["state"] == "secret ticket text"
+        crud.create_response.assert_not_awaited()
+
+    async def test_a_request_refused_by_validation_writes_nothing(self, tmp_path):
+        with pytest.raises(HTTPException) as e:
+            await _call({"state": "x", "questions": {}})
+        e.value.mocks[1].create_request.assert_not_awaited()
+        assert not (tmp_path / "request_images").exists()
 
     async def test_decisions_path_is_an_alias_with_the_same_shape(self):
         result, _, crud, _, _, _ = await _call(_BODY, path="/v1/decisions")

@@ -4,6 +4,12 @@
 [extract-api.md](extract-api.md). This file keeps the design and the decisions
 behind it. The model server it fronts (`clairic_service/`) runs on marten GPU0.
 
+**Changed in 2.9.110:** the audit row is no longer shape only. Like LLM requests,
+both System One endpoints now keep the original request (`requests.messages`)
+and answer (`responses.content`) under `AUDIT_LOG_PROMPTS` / `AUDIT_LOG_RESPONSES`
+(see extract-api.md, Metering and privacy). The "shape only" and "nothing is
+stored" statements below describe 2.9.106 to 2.9.109.
+
 ## 1. What it is for
 
 `POST /v1/systemone` answers *decisions*: the caller lists the options and gets a

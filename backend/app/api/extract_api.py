@@ -24,9 +24,10 @@ URL and the key.
 Operationally this is ``/v1/systemone`` again: an enable switch, a default
 model, admin-managed servers with fallbacks, a monitored backend (engine
 ``extract``) with a circuit breaker, quota and RPM before any GPU work, an audit
-row that records the request's shape only, DLP under the site's policy
-(services/systemone_dlp.py), a request id and metrics. The state is never
-logged or stored.
+row with the request's shape (and, under the audit policy, the request and the
+answer, services/systemone_audit.py, as for LLM requests), DLP under the site's
+policy (services/systemone_dlp.py), a request id and metrics. Logs never carry
+the request's text.
 
 See docs/extract-api.md.
 """
@@ -49,7 +50,7 @@ from backend.app.db import crud
 from backend.app.db.models import ApiKey, Modality, User
 from backend.app.db.session import get_async_db
 from backend.app.logging_config import bind_request_context, get_logger
-from backend.app.services import systemone_dlp
+from backend.app.services import systemone_audit, systemone_dlp
 from backend.app.services.decisions.systemone import SystemOneValidationError
 from backend.app.services.extract import (
     LATEST_ALIASES,
@@ -281,6 +282,9 @@ async def extract(
     # Quota + RPM BEFORE any GPU work, and before PDFs are parsed for DLP.
     await _check_quota(db, user, api_key)
     backend = get_extract_backend()
+    # The audit log keeps the caller's original request (and below, the original
+    # answer) under the same policy as LLM requests (AUDIT_LOG_PROMPTS/RESPONSES).
+    audit_record = systemone_audit.LazyRecord("extract", body)
 
     # --- DLP on the caller's own text (state, field text, PDF text layer) ---
     # Images and PDF pages reach the model as pictures, which cannot be masked.
@@ -299,7 +303,7 @@ async def extract(
         screening = await systemone_dlp.screen(db, input_text)
         if screening is not None and screening.block is not None:
             await _record_blocked(db, user, api_key, request, endpoint, target.name, shape, screening.block,
-                                  where="input", alert_text=input_text)
+                                  where="input", alert_text=input_text, messages=await audit_record.get())
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                                 detail=systemone_dlp.blocked_detail(screening.block, ["state"]))
         redactions = screening.redactions if screening is not None else []
@@ -318,6 +322,7 @@ async def extract(
             endpoint=endpoint,
             model=target.name,
             modality=Modality.CHAT,
+            messages=await audit_record.get(),
             parameters={
                 "backend": backend.name, **shape,
                 **({"fallback_from": fallback["requested"], "fallback_reason": fallback["reason"]} if fallback else {}),
@@ -385,6 +390,14 @@ async def extract(
         if mapper is not None:
             # Spans point into the redacted text the model saw; give the caller's own offsets.
             answers = {fname: remap_spans(answer, mapper) for fname, answer in answers.items()}
+        # The audit log keeps the model's ORIGINAL answer (before any DLP masking),
+        # as chat keeps the original response. Serialized now, so nothing below
+        # can change it; None when the audit policy does not keep responses.
+        audit_content = systemone_audit.response_text({
+            "model": target.name, "upstream_model": answered.upstream_model,
+            "answers": answers if cfg["diagnostics"] else {f: strip_diagnostics(a) for f, a in answers.items()},
+            "truncated": answered.truncated, "usage": dict(answered.usage),
+        })
         dlp_meta: dict[str, Any] | None = (
             {"action": "redacted", "categories": sorted({c for _, c in redactions})} if redactions else None
         )
@@ -404,6 +417,7 @@ async def extract(
                     db, db_request.id,
                     f"Response blocked by DLP policy ({block.severity}): {', '.join(block.categories)}", "422")
                 recorded = True
+                await _store_response_apart(db, db_request.id, audit_content, "dlp_blocked")
                 await systemone_dlp.queue_alert(db, db_request.id, systemone_dlp.scan_text([input_text, output_text]))
                 EXTRACT_REQUESTS.labels(target.name, backend.name, "blocked").inc()
                 raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -462,6 +476,8 @@ async def extract(
                 backend_id=target.monitor_id,
             )
             await crud.update_quota_usage(db, user.id, token_cost)
+            # The responses row, as chat writes one per completion.
+            await crud.create_response(db, db_request.id, content=audit_content, finish_reason="stop")
             await db.commit()
             recorded = True
         except Exception as e:
@@ -500,12 +516,30 @@ async def extract(
     response.headers[REQUEST_ID_HEADER] = request_id
     return payload_out
 
-async def _record_blocked(db, user, api_key, request, endpoint, model, shape, block, *, where, alert_text) -> None:
-    """Audit a request DLP refused before any model saw it, and alert on it."""
+
+async def _store_response_apart(db: AsyncSession, request_id: int, content: str | None, finish_reason: str) -> None:
+    """The audit ``responses`` row for an answer that was not returned (blocked),
+    in its own transaction. Never masks the error being reported."""
+    try:
+        await crud.create_response(db, request_id, content=content, finish_reason=finish_reason)
+        await db.commit()
+    except Exception as e:
+        logger.warning("extract_audit_response_failed", request_id=request_id, error_type=type(e).__name__)
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+
+
+async def _record_blocked(db, user, api_key, request, endpoint, model, shape, block, *, where, alert_text,
+                          messages=None) -> None:
+    """Audit a request DLP refused before any model saw it (with the request
+    itself when the audit policy keeps requests), and alert on it."""
     try:
         db_request = await crud.create_request(
             db=db, user_id=user.id, api_key_id=api_key.id, endpoint=endpoint, model=model,
-            modality=Modality.CHAT, parameters={"backend": "dlp", **shape, "dlp": "blocked", "dlp_side": where},
+            modality=Modality.CHAT, messages=messages,
+            parameters={"backend": "dlp", **shape, "dlp": "blocked", "dlp_side": where},
             **_origin(request),
         )
         await crud.update_request_failed(

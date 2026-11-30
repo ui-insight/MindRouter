@@ -2392,7 +2392,7 @@ with TypeSafeClient() as client:
                 <h3>Metering and Privacy</h3>
                 <ul>
                     <li>Each request is recorded like any other (model, token counts, timing, status) and charged against your token quota using the counts in <code>usage</code>. A failed request is charged nothing.</li>
-                    <li><strong>The state, the question text and images are never stored or logged.</strong> The audit record keeps only the request's shape: how many questions of which types, the state's length and the number of images.</li>
+                    <li><strong>The audit log keeps the request and the answer, as it does for chat.</strong> When the site's audit log keeps prompts and responses (as MindRouter's does), the request as sent (state, questions; images saved as files) and the answer are recorded with the request's shape, under the same retention. Server logs never carry request text.</li>
                     <li>When a fallback answers, the failed attempt and the answer are recorded separately, each under its own model.</li>
                     <li><strong>Data-loss prevention.</strong> Requests go through the site's <a href="#dlp-actions">DLP policy</a>, as chat does: the state and the questions' instructions and criteria are scanned. A severity set to <em>Block</em> refuses the request with a <code>422</code> (<code>type: "dlp_blocked"</code>, naming the categories, never the values) before any model runs or quota is charged; <em>Redact</em> masks the values before the model sees them (option ids are never changed) and the response says so in <code>metadata.dlp</code>; <em>Alert</em> scans the text in memory and records only masked findings. Images are not scanned.</li>
                 </ul>
@@ -2477,7 +2477,7 @@ with TypeSafeClient() as client:
                 <h3>Metering, Privacy and DLP</h3>
                 <ul>
                     <li>Each request is recorded and charged against your token quota: input and output tokens, with the content (state and images) counted once rather than once per field. A failed or blocked request is charged nothing.</li>
-                    <li><strong>The state, field names, instructions, images and documents are never stored or logged.</strong> The audit record keeps only the request's shape: number and types of fields, the state's length, the numbers of images and documents.</li>
+                    <li><strong>The audit log keeps the request and the answer, as it does for chat.</strong> When the site's audit log keeps prompts and responses (as MindRouter's does), the request as sent (state, fields and instructions; images and PDFs saved as files) and the model's answer are recorded with the request's shape, under the same retention. Server logs never carry request text.</li>
                     <li>Requests go through the site's <a href="#dlp-actions">DLP policy</a>: the state, the fields' instructions and options and the text inside PDFs are scanned. <em>Block</em> refuses the request before any model runs; <em>Redact</em> masks the values before the model sees them, spans still point into your original text, and the response's <code>metadata.dlp</code> says what was masked. Images and PDF pages reach the model as pictures, which cannot be masked, so whenever a request carries images or documents the <em>extracted values</em> are scanned too: a block withholds the answer, a redaction masks the values.</li>
                 </ul>
 
