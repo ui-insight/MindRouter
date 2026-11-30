@@ -243,7 +243,7 @@
                 <!-- Extraction / System One: Extract API -->
                 <div class="col-lg-6">
                     <div class="card">
-                        <div class="card-header"><h5 class="mb-0">Extraction API (System One: Extract) <span class="badge bg-warning text-dark">Experimental</span></h5></div>
+                        <div class="card-header"><h5 class="mb-0">Extraction API (System One: Extract)</h5></div>
                         <div class="card-body">
                             <p class="text-muted small"><code>POST /v1/systemone/extract</code> (alias <code>/v1/extract</code>) speaks Cloudflare Clairic's wire format: a <code>state</code> (text, JSON, images, PDFs) plus a schema of typed <code>fields</code> in; one typed value per field out, with a confidence, a null probability and, for text, the span it came from. No answer options are listed in advance; that is what the <a href="#decisions_enabled">decisions API</a> is for. Answered by extraction servers (Clairic behind <code>clairic_service</code>). Requests go through the site's DLP policy, as decisions do. Off by default.</p>
                             {% if not is_read_only %}
