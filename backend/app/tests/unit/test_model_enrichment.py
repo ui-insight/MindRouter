@@ -522,6 +522,23 @@ class TestExtractHuggingFaceUrl:
         assert _extract_huggingface_url(results, "qwen2.5:14b") == \
             "https://huggingface.co/Qwen/Qwen2.5-14B-Instruct"
 
+    @pytest.mark.parametrize("order", ["120b_first", "20b_first"])
+    def test_size_is_a_whole_token_not_a_substring(self, order):
+        """gpt-oss-20b's link pointed at gpt-oss-120b: "20b" is inside "120b"."""
+        big = {"url": "https://huggingface.co/openai/gpt-oss-120b"}
+        small = {"url": "https://huggingface.co/openai/gpt-oss-20b"}
+        results = [big, small] if order == "120b_first" else [small, big]
+        assert _extract_huggingface_url(results, "openai/gpt-oss-20b") == small["url"]
+        assert _extract_huggingface_url(results, "openai/gpt-oss-120b") == big["url"]
+
+    def test_query_and_fragment_do_not_count(self):
+        results = [
+            {"url": "https://huggingface.co/org/other?ref=gpt-oss-20b"},
+            {"url": "https://huggingface.co/openai/gpt-oss-20b#model-card"},
+        ]
+        assert _extract_huggingface_url(results, "openai/gpt-oss-20b") == \
+            "https://huggingface.co/openai/gpt-oss-20b#model-card"
+
     def test_distinguishes_aya_expanse_8b(self):
         """aya-expanse:8b should pick the 8b variant, not 32b."""
         results = [
