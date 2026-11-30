@@ -1410,7 +1410,7 @@ class TestLongPdf:
         msg = detail["msg"]
         assert "must not exceed 4" in msg and "this request has 5 PDF pages" in msg
         assert "text layer" in msg and "put it in state" in msg and "262,144 characters" in msg
-        assert "POST /v1/ocr" in msg and "4 at most" in msg
+        assert "POST /v1/ocrmd, which returns the text as Markdown" in msg and "4 at most" in msg
 
     async def test_pages_and_images_count_together_across_documents(self):
         wire = _validate({**BODY, "images": [_png_url()] * 2, "documents": [_pages_url(3)]})
@@ -1448,7 +1448,7 @@ class TestLongPdf:
         with pytest.raises(HTTPException) as e:
             await _call({**BODY, "documents": [_pages_url(21)]})
         assert e.value.status_code == 422 and "this request has 21 PDF pages" in e.value.detail[0]["msg"]
-        assert "POST /v1/ocr" in e.value.detail[0]["msg"]
+        assert "POST /v1/ocrmd" in e.value.detail[0]["msg"]
         e.value.mocks.quota.assert_not_awaited()
         e.value.mocks.screen.assert_not_awaited()
         e.value.mocks.backend.extract.assert_not_awaited()
@@ -1460,7 +1460,7 @@ class TestLongPdf:
             await TestUpstreamClient()._call(handler)
         msg = e.value.detail[0]["msg"]
         assert msg.startswith("rejected by extraction model 'clairic': " + message)
-        assert "text layer" in msg and "POST /v1/ocr" in msg
+        assert "text layer" in msg and "POST /v1/ocrmd" in msg
         assert "ocr" not in e.value.audit_message.lower()
 
 

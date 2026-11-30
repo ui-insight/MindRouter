@@ -2036,6 +2036,12 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                 <h2>Document OCR</h2>
                 <p>MindRouter provides a dedicated <code>POST /v1/ocr</code> endpoint that converts images, PDFs, and Office documents into structured markdown or JSON using a multimodal LLM. This is particularly useful for extracting text from scanned documents, research papers, forms, and spreadsheets while preserving layout, tables, and formatting.</p>
 
+                <p><strong>Two endpoints, one pipeline.</strong> Both read the document the same way; they differ only in what they send back:</p>
+                <ul>
+                    <li><code>POST /v1/ocr</code> returns a <strong>JSON object</strong>: the text in <code>content</code> (Markdown by default, or per-page JSON with <code>output_format=json</code>), plus the page count, token usage and a <code>degraded</code> flag. Use it when your program needs those details.</li>
+                    <li><code>POST /v1/ocrmd</code> returns <strong>just the text, as Markdown</strong> (<code>Content-Type: text/markdown</code>); the <code>degraded</code> flag comes as an <code>X-OCR-Degraded</code> header. Use it when you only want the text: to save it, or to pass it on, for example as the <code>state</code> of an <a href="#extract-api">extraction</a> request.</li>
+                </ul>
+
                 <h4>Supported Formats</h4>
                 <ul>
                     <li><strong>Images:</strong> PNG, JPEG, WebP, GIF, TIFF, BMP (including multi-frame GIF/TIFF)</li>
@@ -2416,7 +2422,7 @@ with TypeSafeClient() as client:
             <section id="extract-api">
                 {% raw %}
                 <h2><i class="bi bi-input-cursor-text"></i> Extraction API (System One: Extract)</h2>
-                <p><span class="badge bg-warning text-dark">Experimental</span> <code>POST /v1/systemone/extract</code> (alias <code>POST /v1/extract</code>) pulls <strong>typed values out of content</strong>: an invoice total, a delivery date, the line items of a receipt, an estimated repair cost. You send the content (the <code>state</code>: text, JSON, up to four images or PDF pages) and a schema of named, typed <code>fields</code>; you get back one value per field with a confidence, a null probability and, for text, the character span it came from. Where the <a href="#decisions-api">decisions API</a> picks among options you list, this one answers when the values cannot be listed in advance.</p>
+                <p><code>POST /v1/systemone/extract</code> (alias <code>POST /v1/extract</code>) pulls <strong>typed values out of content</strong>: an invoice total, a delivery date, the line items of a receipt, an estimated repair cost. You send the content (the <code>state</code>: text, JSON, up to four images or PDF pages) and a schema of named, typed <code>fields</code>; you get back one value per field with a confidence, a null probability and, for text, the character span it came from. Where the <a href="#decisions-api">decisions API</a> picks among options you list, this one answers when the values cannot be listed in advance.</p>
                 <p>The wire format is <strong>Cloudflare's Clairic</strong> ("System One: Extract"), so code written for Workers AI (<code>@cf/cloudflare/clairic</code>) or Cloudflare's Python helper works with a MindRouter API key by changing the base URL. The model runs on MindRouter's own GPUs.</p>
 
                 <h3>Quick Example</h3>
@@ -2459,7 +2465,7 @@ with TypeSafeClient() as client:
                         <tr><td><code>state</code></td><td>string, object or array</td><td>The content. Objects and arrays are read as JSON text. Required unless images or documents are sent.</td></tr>
                         <tr><td><code>model</code></td><td>string</td><td>Optional. <code>clairic</code> (or the server's default; <code>extract-latest</code> means the default). Workers AI names such as <code>@cf/cloudflare/clairic</code> are accepted.</td></tr>
                         <tr><td><code>images</code></td><td>array</td><td>Up to 4 PNG, JPEG or WebP images, each a base64 data URL or <code>{"content_type", "base64", "rotation"}</code> (rotation 0/90/180/270). 4 MiB each. Remote URLs are not accepted.</td></tr>
-                        <tr><td><code>documents</code></td><td>array</td><td>Up to 4 PDFs as <code>data:application/pdf;base64,…</code> or <code>{"content_type": "application/pdf", "base64"}</code>, 4 MiB each. Images and PDF pages together: 4 at most (the model reads each page as a picture); a longer PDF is refused (422) with what to do instead: send its text layer as <code>state</code>, or run a scanned PDF through <a href="#ocr">OCR</a> (<code>POST /v1/ocr</code>) first and send the text, or send only the pages that hold the answer. Images and documents: 8 MiB together.</td></tr>
+                        <tr><td><code>documents</code></td><td>array</td><td>Up to 4 PDFs as <code>data:application/pdf;base64,…</code> or <code>{"content_type": "application/pdf", "base64"}</code>, 4 MiB each. Images and PDF pages together: 4 at most (the model reads each page as a picture); a longer PDF is refused (422) with what to do instead: send its text layer as <code>state</code>, or run a scanned PDF through <a href="#ocr">OCR</a> first (<code>POST /v1/ocrmd</code>, which returns the text as Markdown) and send that as <code>state</code>, or send only the pages that hold the answer. Images and documents: 8 MiB together.</td></tr>
                         <tr><td><code>reference_date</code></td><td>string</td><td>Optional ISO date (<code>YYYY-MM-DD</code>) for relative dates such as "next Friday".</td></tr>
                         <tr><td><code>options</code></td><td>object</td><td><code>include_quantiles</code> (all quantiles for estimates and forecasts) and <code>return_state_text</code> (the text the model read). Booleans.</td></tr>
                     </tbody>

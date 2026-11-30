@@ -339,8 +339,8 @@ def long_pdf_advice(max_state_chars: int | None = None) -> str:
     room = f", which takes up to {max_state_chars:,} characters on this server" if max_state_chars else ""
     return ("For a longer PDF, send its text instead: extract the text layer (for example with pdfplumber "
             f"or pypdf) and put it in state{room}. For a scanned PDF with no text layer, run it through "
-            "MindRouter's OCR first (POST /v1/ocr) and send the text it returns. Or send only the pages "
-            f"that hold the answer, {MAX_MEDIA_PAGES} at most.")
+            "MindRouter's OCR first (POST /v1/ocrmd, which returns the text as Markdown) and send that as "
+            f"state. Or send only the pages that hold the answer, {MAX_MEDIA_PAGES} at most.")
 
 
 def too_many_pages_message(pages: int, images: int, max_state_chars: int | None = None,
