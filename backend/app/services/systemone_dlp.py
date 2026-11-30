@@ -22,9 +22,10 @@ Block / Redact / Alert. Nothing here is a second rule set.
 * Inline (Block / Redact) uses ``dlp_enforcement``'s prompt gate: no severity
   set to Block or Redact (or DLP off) -> no scan and no added latency; a
   scanner outage fails open, as on chat.
-* Alerts: System One never stores the state, so the post-hoc worker cannot
-  read it back. The text is handed to the worker in memory
-  (``enqueue_text_for_dlp``) and only the masked alert is written.
+* Alerts: the text is handed to the worker in memory (``enqueue_text_for_dlp``):
+  the values to scan, not the JSON keys of the stored audit record
+  (``systemone_audit``), which the post-hoc worker would read as chat messages.
+  Only the masked alert is written.
 
 What is scanned is the caller's own text: the state, question instructions and
 criteria, field instructions and options, and the text layer of PDFs. Images
@@ -387,8 +388,9 @@ def redact_answers(answers: dict[str, Any], redactions: list[tuple[str, str]]) -
 
 
 async def queue_alert(db, request_id: Optional[int], text: str) -> None:
-    """Hand the text to the DLP alert worker in memory (nothing is stored).
-    Best effort: never fails the request it belongs to."""
+    """Hand the text to the DLP alert worker in memory (the queue itself stores
+    nothing; the alert keeps only masked findings). Best effort: never fails the
+    request it belongs to."""
     if request_id is None or not text or not text.strip():
         return
     try:

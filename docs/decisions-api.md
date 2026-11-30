@@ -339,12 +339,25 @@ Admin → Settings → "Decisions API (System One)", or `app_config`:
 ### Metering
 
 Every request writes a `requests` row (`endpoint`, model, backend, token
-counts, timings, status). Its `parameters` column holds only the request's
-shape (question count and types, state length, the requested model name):
-**the state and question text are never stored or logged.** That includes
-failures: error bodies from an engine or an upstream are not logged, an
-upstream's rejection text is returned to the caller but the row records only
-a fixed summary, and an unexpected error records its type, not its message.
+counts, timings, status). Its `parameters` column holds the request's shape
+(question count and types, state length, the requested model name).
+
+**The audit log keeps the request and the answer under the same policy as LLM
+requests** (`AUDIT_LOG_ENABLED` with `AUDIT_LOG_PROMPTS` /
+`AUDIT_LOG_RESPONSES`, `services/systemone_audit.py`): the caller's original
+body (before any DLP redaction) as a JSON object in `requests.messages`
+(`{"systemone": "decisions", "state", "questions", ...}`, images written to
+`<artifact_storage_path>/request_images/<dir>/` and referenced by path, under
+`retention.request_images_days`), and the response the caller received as JSON
+text in `responses.content`. Kept for completed, failed and DLP-blocked
+requests; a request refused by validation or quota writes no row and no files.
+Building the record is best effort: if the media cannot be written, the failure
+is logged by type and the request goes on with `messages` empty.
+
+Logs still never carry request text: error bodies from an engine or an
+upstream are not logged, an upstream's rejection text is returned to the caller
+but the row records only a fixed summary, and an unexpected error records its
+type, not its message.
 A request cancelled mid-flight is closed as failed (`error_code` 499) rather
 than left in `processing`.
 
@@ -377,8 +390,9 @@ counts them as `dlp_unscanned_media`).
   them; option ids and question ids are never changed. The response carries
   `metadata.dlp = {"action": "redacted", "categories": [...]}`.
 - **Alert**: the text is handed to the DLP worker in memory
-  (`enqueue_text_for_dlp`) and only the masked finding is written. The state
-  is still never stored.
+  (`enqueue_text_for_dlp`, values only, not JSON keys) and the alert keeps only
+  the masked finding. (The audit log keeps the request itself under the audit
+  policy; see Metering.)
 
 With no severity set to Block or Redact there is no inline scan (zero added
 latency); a scanner outage fails open, as on chat.

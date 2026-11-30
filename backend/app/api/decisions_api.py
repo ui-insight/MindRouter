@@ -25,7 +25,8 @@ model MindRouter routes to, not from Jev (see services/decisions/systemone.py).
 The route owns everything MindRouter-specific — auth, the enable switch, the
 model allow-list, quota + RPM, the audited ``requests`` row, metrics and logs.
 How answers are obtained lives behind ``services.decisions.DecisionBackend``.
-The state is never logged or stored.
+Under the audit policy the request and the answer are kept with the audit row,
+as for LLM requests (services/systemone_audit.py); logs never carry the state.
 
 See docs/decisions-api.md.
 """
@@ -50,7 +51,7 @@ from backend.app.db import crud
 from backend.app.db.models import ApiKey, BackendEngine, Modality, User
 from backend.app.db.session import get_async_db
 from backend.app.logging_config import bind_request_context, get_logger
-from backend.app.services import systemone_dlp
+from backend.app.services import systemone_audit, systemone_dlp
 from backend.app.services.decisions import (
     DecisionBackendError,
     DecisionOutcome,
@@ -271,6 +272,10 @@ async def systemone(
     # (decisions.allowed_models). Jev's aliases mean "this server's default".
     requested = wire.model
     name = cfg["default_model"] if requested is None or requested in JEV_MODEL_ALIASES else requested
+    # The audit log keeps the caller's ORIGINAL request (before any DLP redaction
+    # below) and the answer, under the same policy as LLM requests
+    # (AUDIT_LOG_PROMPTS / AUDIT_LOG_RESPONSES). Built only when a row is written.
+    audit_record = systemone_audit.LazyRecord("decisions", body)
 
     # DLP on the caller's own text, under the site's policy (Admin -> DLP): the
     # state and every question's instructions and criteria. Images cannot be
@@ -291,6 +296,7 @@ async def systemone(
                         "model_requested": requested, **dlp_params, "dlp": "blocked"},
             # The name is not validated yet: keep the metric's label set bounded.
             metric_model=name if name in cfg["upstreams"] or name in cfg["allowed_models"] else "other",
+            messages=await audit_record.get(),
         )
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             detail=systemone_dlp.blocked_detail(screening.block, ["state"]))
@@ -342,7 +348,9 @@ async def systemone(
             endpoint=endpoint,
             model=model,
             modality=Modality.CHAT,
-            # Shape only — never the state or the question text.
+            # The request itself, when the audit policy keeps requests; the
+            # parameters below are its shape.
+            messages=await audit_record.get(),
             parameters={
                 "backend": backend.name,
                 "questions": len(wire.questions),
@@ -451,7 +459,7 @@ async def systemone(
         payload, token_cost, counts = await _complete(
             db, db_request.id, user.id, plan, outcome, answered,
             model=model, request_id=request_id, backend_name=backend.name, temperature=cfg["temperature"],
-            monitor_id=target.monitor_id, fallback=fallback,
+            monitor_id=target.monitor_id, fallback=fallback, dlp_meta=dlp_meta,
         )
     except asyncio.CancelledError:
         # The client left after the model answered: nothing sweeps a PROCESSING row.
@@ -470,9 +478,7 @@ async def systemone(
     except Exception:
         # The durable quota row is already committed; the Redis counter is a cache of it.
         logger.warning("decision_quota_redis_failed", user_id=user.id)
-    if dlp_meta:
-        payload.setdefault("metadata", {})["dlp"] = dlp_meta
-    # The DLP alert path gets the original text in memory; nothing is stored.
+    # The DLP alert path gets the original text in memory (values, not JSON keys).
     if dlp_on:
         await systemone_dlp.queue_alert(db, db_request.id, dlp_text)
 
@@ -499,7 +505,7 @@ async def systemone(
 
 
 async def _complete(db, row_id, user_id, plan, outcome, answered, *, model, request_id, backend_name, temperature,
-                    monitor_id=None, fallback=None):
+                    monitor_id=None, fallback=None, dlp_meta=None):
     """Build the response and record the completed request + quota in one
     transaction. Returns (payload, tokens charged, counts for metrics)."""
     if answered is not None:
@@ -539,6 +545,8 @@ async def _complete(db, row_id, user_id, plan, outcome, answered, *, model, requ
         # Tell the caller another model answered, and why. ``model`` above is
         # already the one that did.
         payload.setdefault("metadata", {})["fallback"] = dict(fallback)
+    if dlp_meta:
+        payload.setdefault("metadata", {})["dlp"] = dlp_meta
 
     await crud.update_request_completed(
         db, row_id,
@@ -548,6 +556,8 @@ async def _complete(db, row_id, user_id, plan, outcome, answered, *, model, requ
         backend_id=backend_id,
     )
     await crud.update_quota_usage(db, user_id, token_cost)
+    # The answer, when the audit policy keeps responses (as chat writes one row per completion).
+    await crud.create_response(db, row_id, content=systemone_audit.response_text(payload), finish_reason="stop")
     await db.commit()
     counts = {"prompt": prompt_tokens, "scoring": scoring_tokens, "cached": cached_tokens,
               "backend_id": backend_id, "backend_calls": backend_calls, "incomplete": incomplete}
@@ -555,13 +565,14 @@ async def _complete(db, row_id, user_id, plan, outcome, answered, *, model, requ
 
 
 async def _record_dlp_block(db, user, api_key, request, endpoint, model, block, alert_text, *, parameters,
-                            metric_model: str) -> None:
-    """Audit a request DLP refused before any model saw it, and alert on it.
-    The row records shape only; the text goes to the alert worker in memory."""
+                            metric_model: str, messages=None) -> None:
+    """Audit a request DLP refused before any model saw it (with the request
+    itself when the audit policy keeps requests), and alert on it; the alert
+    worker gets the text in memory."""
     try:
         db_request = await crud.create_request(
             db=db, user_id=user.id, api_key_id=api_key.id, endpoint=endpoint, model=model,
-            modality=Modality.CHAT, parameters=parameters,
+            modality=Modality.CHAT, parameters=parameters, messages=messages,
             client_ip=request.client.host if request.client else None,
             user_agent=request.headers.get("user-agent"),
         )

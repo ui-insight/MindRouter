@@ -29,6 +29,7 @@ from fastapi import HTTPException
 import backend.app.api.decisions_api as decisions_api
 import backend.app.api.extract_api as api
 from backend.app.services import extract as pkg
+from backend.app.services import systemone_audit as saudit
 from backend.app.services import systemone_dlp as sdlp
 from backend.app.services.decisions import upstream as dec_up
 from backend.app.services.decisions.systemone import SystemOneValidationError
@@ -43,6 +44,16 @@ SECRET = "Northwind Supply"
 STATE = "Invoice from Northwind Supply. Issued 2026-09-02. Items: Pens; Paper. Total: $1080.00."
 BODY = {"state": STATE, "fields": {"vendor": {"type": "text", "instructions": "The invoice vendor."},
                                    "total": {"type": "number", "decimals": 2}}}
+
+
+@pytest.fixture(autouse=True)
+def audit_policy(tmp_path, monkeypatch):
+    """The audit policy System One follows, as on prod (prompts and responses
+    kept), with media written under the test's own directory."""
+    policy = SimpleNamespace(audit_log_enabled=True, audit_log_prompts=True, audit_log_responses=True,
+                             artifact_storage_path=str(tmp_path))
+    monkeypatch.setattr(saudit, "_settings", lambda: policy)
+    return policy
 
 
 # --------------------------------------------------------------------------
@@ -494,7 +505,7 @@ def _crud():
     crud = MagicMock()
     crud.create_request = AsyncMock(return_value=MagicMock(id=55))
     for n in ("update_request_started", "update_request_completed", "update_request_failed",
-              "update_quota_usage", "incr_quota_redis"):
+              "update_quota_usage", "incr_quota_redis", "create_response"):
         setattr(crud, n, AsyncMock())
     return crud
 
@@ -573,11 +584,13 @@ class TestRoute:
         m = await _call(BODY, answer=_answer(usage={"input_tokens": 500, "output_tokens": 7}))
         m.crud.update_quota_usage.assert_awaited_once_with(m.db, 1, 507)
 
-    async def test_the_state_and_field_names_are_never_stored(self):
-        m = await _call({**BODY, "options": {"include_quantiles": True}})
+    async def test_the_audit_row_keeps_the_request_and_its_shape(self):
+        body = {**BODY, "options": {"include_quantiles": True}}
+        m = await _call(body)
         kw = m.crud.create_request.call_args.kwargs
         assert kw["endpoint"] == "/v1/systemone/extract" and kw["model"] == "clairic"
-        assert "messages" not in kw and "prompt" not in kw
+        # The request as sent, like a chat request's messages; the parameters stay its shape.
+        assert kw["messages"] == {"systemone": "extract", **body} and "prompt" not in kw
         stored = json.dumps(kw["parameters"])
         assert SECRET not in stored and "vendor" not in stored and "invoice" not in stored.lower()
         assert kw["parameters"]["fields"] == 2 and kw["parameters"]["types"] == ["number", "text"]
@@ -1449,3 +1462,173 @@ class TestLongPdf:
         assert msg.startswith("rejected by extraction model 'clairic': " + message)
         assert "text layer" in msg and "POST /v1/ocr" in msg
         assert "ocr" not in e.value.audit_message.lower()
+
+
+# --------------------------------------------------------------------------
+# 9. The audit log keeps System One requests and answers, as it does chat's
+# --------------------------------------------------------------------------
+
+def _media_dirs(root: Path) -> list[Path]:
+    base = root / "request_images"
+    return sorted(p for p in base.iterdir()) if base.exists() else []
+
+
+class TestSystemOneAudit:
+    async def test_the_answer_is_kept_in_the_responses_row(self):
+        m = await _call(BODY)
+        m.crud.create_response.assert_awaited_once()
+        args, kw = m.crud.create_response.call_args.args, m.crud.create_response.call_args.kwargs
+        assert args == (m.db, 55) and kw["finish_reason"] == "stop"
+        kept = json.loads(kw["content"])
+        assert kept["model"] == "clairic" and kept["upstream_model"] == "clairic"
+        assert kept["answers"] == m.result["answers"]                     # diagnostics stripped, as returned
+        assert kept["truncated"] is False and kept["usage"]["input_tokens"] == 2008
+
+    async def test_diagnostics_are_kept_when_the_server_returns_them(self):
+        m = await _call(BODY, cfg={"diagnostics": True})
+        kept = json.loads(m.crud.create_response.call_args.kwargs["content"])
+        assert kept["answers"]["vendor"]["decoder"] == "parallel-ar-json-scalar-v1"
+
+    async def test_images_and_pdfs_are_written_to_files_like_chat_images(self, tmp_path):
+        raw = base64.b64encode(_png()).decode()
+        body = {**BODY, "images": [_png_url(), {"content_type": "image/png", "base64": raw, "rotation": 90}],
+                "documents": [_pdf_url("Hello")]}
+        m = await _call(body)
+        record = m.crud.create_request.call_args.kwargs["messages"]
+        assert record["state"] == STATE and record["fields"] == BODY["fields"]
+        assert "base64" not in json.dumps(record)                           # files, not inline data
+        first, second = record["images"]
+        assert first["content_type"] == "image/png" and first["bytes"] == len(_png())
+        assert second["rotation"] == 90 and second["file"].endswith("/image1.png")
+        document = record["documents"][0]
+        assert document["content_type"] == "application/pdf" and document["file"].endswith("/document0.pdf")
+        (folder,) = _media_dirs(tmp_path)                                     # one folder per request
+        assert (folder / "image0.png").read_bytes() == _png()
+        assert (folder / "document0.pdf").read_bytes() == _pdf("Hello")
+        assert first["file"] == f"file://{folder / 'image0.png'}"
+
+    async def test_the_original_request_is_kept_though_the_model_saw_it_redacted(self):
+        m = await _call(BODY, screen=sdlp.Screening(redactions=[(SECRET, "organization")]),
+                        answer=_answer(answers={"vendor": {"value": "x"}, "total": {"value": 1.0}}))
+        assert SECRET not in json.dumps(m.backend.extract.call_args.args[1])
+        assert m.crud.create_request.call_args.kwargs["messages"]["state"] == STATE
+
+    async def test_the_original_answer_is_kept_though_the_caller_got_it_masked(self):
+        async def screen(db, text):
+            if SECRET in text and "invoice" not in text.lower():
+                return sdlp.Screening(redactions=[(SECRET, "organization")])
+            return None
+
+        m = await _call({**BODY, "images": [_png_url()]}, screen=screen)
+        assert m.result["answers"]["vendor"]["value"] == "[REDACTED: organization]"
+        kept = json.loads(m.crud.create_response.call_args.kwargs["content"])
+        assert kept["answers"]["vendor"]["value"] == SECRET
+
+    async def test_a_request_dlp_blocked_on_input_is_kept_with_no_answer(self):
+        with pytest.raises(HTTPException) as e:
+            await _call(BODY, screen=sdlp.Screening(block=_block()))
+        mocks = e.value.mocks
+        assert mocks.crud.create_request.call_args.kwargs["messages"]["state"] == STATE
+        mocks.crud.create_response.assert_not_awaited()
+
+    async def test_an_answer_dlp_blocked_on_output_is_kept_and_marked(self):
+        async def screen(db, text):
+            return sdlp.Screening(block=_block()) if SECRET in text and "invoice" not in text.lower() else None
+
+        with pytest.raises(HTTPException) as e:
+            await _call({**BODY, "images": [_png_url()]}, screen=screen)
+        mocks = e.value.mocks
+        kw = mocks.crud.create_response.call_args.kwargs
+        assert kw["finish_reason"] == "dlp_blocked" and json.loads(kw["content"])["answers"]["vendor"]["value"] == SECRET
+        assert mocks.crud.update_request_failed.call_args.args[2].startswith("Response blocked by DLP policy")
+
+    async def test_a_failed_answer_keeps_the_request_and_writes_no_response(self):
+        with pytest.raises(HTTPException) as e:
+            await _call(BODY, extract=ExtractBackendError("extraction model 'clairic' returned HTTP 500", 502))
+        assert e.value.mocks.crud.create_request.call_args.kwargs["messages"]["state"] == STATE
+        e.value.mocks.crud.create_response.assert_not_awaited()
+
+    async def test_a_fallback_shares_one_record_and_one_set_of_files(self, tmp_path):
+        async def extract(upstream, payload, names, concurrency):
+            if upstream.name == "clairic":
+                raise ExtractBackendError("extraction model 'clairic' returned HTTP 500", 502)
+            return _answer()
+
+        flash = up.ExtractUpstream(name="flash", url="https://n:8001", model="clairic-flash", images=True)
+        m = await _call({**BODY, "images": [_png_url()]}, extract=extract,
+                        cfg={"fallbacks": {"clairic": "flash"}, "upstreams": {**_UPSTREAMS, "flash": flash}})
+        assert m.result["model"] == "flash"
+        first, second = (c.kwargs["messages"] for c in m.crud.create_request.call_args_list)
+        assert first == second and first["images"][0]["file"]
+        assert len(_media_dirs(tmp_path)) == 1
+        m.crud.create_response.assert_awaited_once()                       # for the answer, on the second row
+
+    async def test_a_request_refused_before_any_row_leaves_no_files(self, tmp_path):
+        with pytest.raises(HTTPException) as e:
+            await _call({**BODY, "documents": [_pages_url(9)]})               # refused for its length
+        e.value.mocks.crud.create_request.assert_not_awaited()
+        assert _media_dirs(tmp_path) == []
+
+    async def test_with_the_policy_off_nothing_is_kept_and_no_files_are_written(self, audit_policy, tmp_path):
+        audit_policy.audit_log_prompts = audit_policy.audit_log_responses = False
+        m = await _call({**BODY, "images": [_png_url()]})
+        assert m.crud.create_request.call_args.kwargs["messages"] is None
+        assert m.crud.create_response.call_args.kwargs["content"] is None
+        assert _media_dirs(tmp_path) == []
+
+    async def test_responses_alone(self, audit_policy):
+        audit_policy.audit_log_prompts = False
+        m = await _call(BODY)
+        assert m.crud.create_request.call_args.kwargs["messages"] is None
+        assert json.loads(m.crud.create_response.call_args.kwargs["content"])["answers"]
+
+    async def test_a_capture_failure_never_fails_the_request(self):
+        with patch.object(saudit, "_write_media", side_effect=RuntimeError("disk full")):
+            m = await _call({**BODY, "images": [_png_url()]})
+        assert m.result["answers"]["vendor"]["value"] == SECRET
+        assert m.crud.create_request.call_args.kwargs["messages"] is None
+
+    async def test_decisions_keep_the_original_request_and_the_answer(self):
+        m = await _decide(_DEC_BODY, screen=sdlp.Screening(redactions=[("Jane Roe", "person")]))
+        assert "Jane Roe" not in m.upstream.answer.call_args.args[1]       # the model saw it masked
+        record = m.crud.create_request.call_args.kwargs["messages"]
+        assert record == {"systemone": "decisions", **_DEC_BODY}
+        # The response the caller received, its DLP note included.
+        kept = json.loads(m.crud.create_response.call_args.kwargs["content"])
+        assert kept == m.result and kept["metadata"]["dlp"] == {"action": "redacted", "categories": ["person"]}
+
+    async def test_a_decision_dlp_blocked_is_kept(self):
+        with pytest.raises(HTTPException) as e:
+            await _decide(_DEC_BODY, screen=sdlp.Screening(block=_block()))
+        record = e.value.mocks.crud.create_request.call_args.kwargs["messages"]
+        assert record["state"] == _DEC_BODY["state"] and record["questions"] == _DEC_BODY["questions"]
+
+    async def test_decision_images_are_written_to_files(self, tmp_path):
+        m = await _decide({**_DEC_BODY, "images": [_png_url()]}, images=True)
+        record = m.crud.create_request.call_args.kwargs["messages"]
+        (folder,) = _media_dirs(tmp_path)
+        assert record["images"][0]["file"] == f"file://{folder / 'image0.png'}"
+        assert (folder / "image0.png").read_bytes() == _png()
+
+
+class TestAuditHelpers:
+    def test_media_items_are_split_into_type_data_and_the_rest(self):
+        assert saudit._split("data:image/PNG;base64,AAAA") == ("image/png", "AAAA", {})
+        assert saudit._split({"content_type": "image/jpeg", "base64": "AAAA", "rotation": 180}) == (
+            "image/jpeg", "AAAA", {"rotation": 180})
+        assert saudit._split(42) == (None, None, {}) and saudit._split("https://x/y.png") == (None, None, {})
+
+    def test_an_unrecognized_item_is_noted_not_fatal(self, tmp_path):
+        record = saudit._write_media({"state": "s", "images": [42]})
+        assert record["images"] == [{"content_type": None, "file": None, "error": "unrecognized item"}]
+        assert _media_dirs(tmp_path) == []
+
+    def test_a_long_answer_is_truncated_for_the_column(self, monkeypatch):
+        monkeypatch.setattr(saudit, "MAX_RESPONSE_CHARS", 50)
+        text = saudit.response_text({"answers": "x" * 500})
+        assert len(text) < 120 and text.endswith("(truncated for the audit log)")
+
+    async def test_the_record_is_built_once(self, tmp_path):
+        lazy = saudit.LazyRecord("extract", {**BODY, "images": [_png_url()]})
+        first, second = await lazy.get(), await lazy.get()
+        assert first is second and len(_media_dirs(tmp_path)) == 1

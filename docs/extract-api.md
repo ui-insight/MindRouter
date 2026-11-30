@@ -157,11 +157,32 @@ severity rules, ignore list and per-severity Block / Redact / Alert as chat and
 ## Metering and privacy
 
 Every request writes a `requests` row (endpoint, model, backend, token counts,
-timing, status). `parameters` holds only the shape: number of fields, the set of
+timing, status). `parameters` holds the shape: number of fields, the set of
 field types, state length, image and document counts, option flags, the
-requested model name, fallback and DLP outcome. **The state, field names,
-instructions, images and documents are never stored or logged.** The row
-records every token the server processed (`input_tokens`, `output_tokens`).
+requested model name, fallback and DLP outcome.
+
+**The audit log keeps the request and the answer under the same policy as LLM
+requests** (`AUDIT_LOG_ENABLED` with `AUDIT_LOG_PROMPTS` / `AUDIT_LOG_RESPONSES`,
+`services/systemone_audit.py`):
+
+- **Request** (`requests.messages`): the caller's original body as a JSON
+  object (`{"systemone": "extract", "state", "fields", "reference_date",
+  "options", "model"}`), before any DLP redaction. Images and PDFs are written
+  to `<artifact_storage_path>/request_images/<dir>/` and referenced by path
+  (`file`, `content_type`, `bytes`, `rotation`), exactly as chat's inline images
+  are, so `retention.request_images_days` governs them. Kept for completed,
+  failed and DLP-blocked requests; a request refused by validation or quota
+  writes no row and no files.
+- **Answer** (`responses.content`): JSON text with `model`, `upstream_model`,
+  `answers` (diagnostics stripped unless `extract.diagnostics` is on),
+  `truncated` and `usage`: the model's original answer, before any DLP output
+  masking. A completed request has `finish_reason` `stop`; an answer DLP
+  blocked is kept with `finish_reason` `dlp_blocked`.
+- Building the record is best effort: if the media cannot be written or the
+  body cannot be serialized, the failure is logged by type, `messages` is left
+  empty and the request goes on. Logs still never carry request text.
+
+The row records every token the server processed (`input_tokens`, `output_tokens`).
 Quota is charged by MindRouter's usual rule, input plus output with repeated
 input charged once: `state_tokens + image_tokens + schema_tokens +
 output_tokens`. (`input_tokens` counts the state and images again for each
