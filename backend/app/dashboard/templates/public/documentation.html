@@ -3157,6 +3157,7 @@ response.stream_to_file("output.mp3")</code></pre>
                         <tr><td><code>model</code></td><td>string</td><td><em>server default</em></td><td>STT model name (omit to use the admin-configured default)</td></tr>
                         <tr><td><code>language</code></td><td>string</td><td><em>auto-detect</em></td><td>ISO 639-1 language code (e.g., <code>en</code>, <code>es</code>, <code>fr</code>)</td></tr>
                         <tr><td><code>response_format</code></td><td>string</td><td><code>"json"</code></td><td>Output format (see table below)</td></tr>
+                        <tr><td><code>timestamp_granularities[]</code></td><td>string, repeatable</td><td><em>none</em></td><td><code>word</code> and/or <code>segment</code>. Send the field once per value (the brackets are part of its name, as in OpenAI's API). <code>word</code> fills <code>words</code> with a start and end time for each word. Segments are always returned, so <code>segment</code> alone changes nothing. Requires <code>response_format=verbose_json</code>; any other format, or another value, returns <code>400</code>.</td></tr>
                     </tbody>
                 </table>
 
@@ -3167,7 +3168,7 @@ response.stream_to_file("output.mp3")</code></pre>
                     </thead>
                     <tbody>
                         <tr><td><code>json</code></td><td><code>application/json</code></td><td>Simple JSON: <code>{"text": "..."}</code></td></tr>
-                        <tr><td><code>verbose_json</code></td><td><code>application/json</code></td><td>JSON with word-level timestamps, segments, language, and duration</td></tr>
+                        <tr><td><code>verbose_json</code></td><td><code>application/json</code></td><td>JSON with the text, language, duration and timed segments; also word-level timestamps when you send <code>timestamp_granularities[]=word</code> (otherwise <code>words</code> is <code>null</code>)</td></tr>
                         <tr><td><code>text</code></td><td><code>text/plain</code></td><td>Plain text transcription only</td></tr>
                         <tr><td><code>srt</code></td><td><code>text/plain</code></td><td>SubRip subtitle format with timestamps</td></tr>
                         <tr><td><code>vtt</code></td><td><code>text/vtt</code></td><td>WebVTT subtitle format with timestamps</td></tr>
@@ -3198,12 +3199,41 @@ with open("recording.mp3", "rb") as audio_file:
     )
 print(transcript.text)</code></pre>
 
+                <h5>Word-level timestamps</h5>
+                <p>Ask for <code>verbose_json</code> and add <code>timestamp_granularities[]=word</code>. Each word comes back with its start and end, in seconds from the beginning of the uploaded file. This adds little time: about 5% on a one-hour recording in our tests.</p>
+                <pre><code>curl -X POST https://mindrouter.uidaho.edu/v1/audio/transcriptions \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -F "file=@recording.mp3" \
+  -F "language=en" \
+  -F "response_format=verbose_json" \
+  -F "timestamp_granularities[]=word"</code></pre>
+                <pre><code>with open("recording.mp3", "rb") as audio_file:
+    transcript = client.audio.transcriptions.create(
+        model="default",
+        file=audio_file,
+        language="en",
+        response_format="verbose_json",
+        timestamp_granularities=["word"],      # or ["word", "segment"]
+    )
+for w in transcript.words:
+    print(f"{w.start:7.2f} {w.end:7.2f} {w.word}")</code></pre>
+                <p>Each <code>word</code> keeps the leading space and any punctuation Whisper attaches to it (<code>" equation."</code>), so joining them reproduces the text. There is no per-word probability.</p>
+
                 <p><strong>Response examples:</strong></p>
                 <p><code>json</code>:</p>
                 <pre><code>{"text": "Hello from MindRouter!"}</code></pre>
-                <p><code>verbose_json</code>:</p>
-                <pre><code>{"task": "transcribe", "language": "english", "duration": 3.42, "text": "Hello from MindRouter!",
- "segments": [{"id": 0, "start": 0.0, "end": 3.42, "text": "Hello from MindRouter!", ...}]}</code></pre>
+                <p><code>verbose_json</code> with <code>timestamp_granularities[]=word</code> (abridged):</p>
+                <pre><code>{"duration": 9.072, "language": "en",
+ "text": "The derivative of x squared is 2x next. We integrate both sides. ...",
+ "segments": [{"id": 1, "start": 0.0, "end": 8.58, "text": " The derivative of x squared is 2x next. ...",
+               "tokens": [440, 13760, ...], "seek": 0, "temperature": 0.0, "avg_logprob": -0.023,
+               "compression_ratio": 1.2, "no_speech_prob": 0.0}],
+ "words": [{"word": " The", "start": 0.0, "end": 0.16},
+           {"word": " derivative", "start": 0.16, "end": 0.56},
+           ...
+           {"word": " equation.", "start": 8.14, "end": 8.58}],
+ "usage": null}</code></pre>
+                <p>Without <code>timestamp_granularities[]=word</code>, <code>words</code> is <code>null</code>. <code>language</code> is the ISO code. There is no <code>task</code> key. Segments are produced in chunks of up to about 30 seconds of speech, so one segment can hold several sentences, and long silences are left out of the chunks. For finer timing, use the words.</p>
                 <p><code>srt</code>:</p>
                 <pre><code>1
 00:00:00,000 --> 00:00:03,420

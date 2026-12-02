@@ -158,15 +158,22 @@ Form fields:
 | `model` | string | no | `whisper-large-v3-turbo` | STT model name. When omitted, the server default (config key `voice.stt_model`) is used. OpenAI-dialect names (`whisper-1`, `whisper`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `default`, `default-stt`) are treated as **aliases for the server default**, so stock OpenAI SDK code works unchanged. Any other explicit name is forwarded verbatim (for installations with multiple installed models); an unknown name returns `400` naming the configured default. |
 | `language` | string | no | (auto-detect) | Optional ISO language hint (e.g. `en`). Only forwarded to the engine when provided; otherwise the engine auto-detects. |
 | `response_format` | string | no | `json` | One of `json`, `text`, `verbose_json`, `srt`, `vtt`. Case-insensitive. An unsupported value returns `400`. |
+| `timestamp_granularities[]` | string, repeatable | no | — | `word` and/or `segment`, one field per value (the brackets are part of the name, as in OpenAI's API; `timestamp_granularities` without them is ignored). `word` fills `words`. Segments are always returned, so `segment` alone changes nothing. Requires `response_format=verbose_json`. Case-insensitive, duplicates dropped, empty values ignored. Forwarded to the engine under the same name. |
 
 ### Response
 
 The response shape depends on `response_format`:
 
 - `json` (default) and `verbose_json` → `200 OK`, `Content-Type: application/json`.
-  The JSON body is passed through from the STT engine. For `json` this is typically
-  `{"text": "..."}`; `verbose_json` additionally includes timing/segment metadata
-  as produced by the Whisper engine.
+  The JSON body is passed through from the STT engine unchanged. For `json` this is
+  `{"text": "..."}`. `verbose_json` is `{duration, language, text, segments, words, usage}`:
+  `language` is the ISO code (`en`), there is no `task` key, and `usage` is `null`.
+  `words` is `null` unless `timestamp_granularities[]=word` was sent; then it is
+  `[{"word", "start", "end"}]`, times in seconds from the start of the uploaded file,
+  each word with Whisper's leading space and attached punctuation (`" equation."`), no
+  probability. Segments cover chunks of up to ~30 s of detected speech (the engine merges
+  speech-detector output into 30 s chunks and returns one segment per chunk), so a segment
+  can hold several sentences; silences between chunks appear as gaps.
 - `text` → `200 OK`, `Content-Type: text/plain` — the raw transcript text.
 - `srt` → `200 OK`, `Content-Type: text/plain` — SubRip subtitle text.
 - `vtt` → `200 OK`, `Content-Type: text/vtt` — WebVTT subtitle text.
@@ -176,6 +183,7 @@ The response shape depends on `response_format`:
 | Status | When |
 |--------|------|
 | `400` | `response_format` is not one of `json`, `text`, `verbose_json`, `srt`, `vtt`. |
+| `400` | `timestamp_granularities[]` has a value other than `word` or `segment`, or is sent with a `response_format` other than `verbose_json`. |
 | `401` | Missing/invalid/inactive/expired API key. |
 | `404` | STT is not enabled on this MindRouter instance (`"STT is not enabled"`). |
 | `422` | Missing required `file` part. |
@@ -196,6 +204,23 @@ curl -sS -X POST "https://mindrouter.uidaho.edu/v1/audio/transcriptions" \
   -F "model=whisper-large-v3-turbo" \
   -F "language=en" \
   -F "response_format=json"
+```
+
+Word-level timestamps:
+
+```bash
+curl -sS -X POST "https://mindrouter.uidaho.edu/v1/audio/transcriptions" \
+  -H "X-API-Key: $MINDROUTER_API_KEY" \
+  -F "file=@narration_take2.wav" \
+  -F "response_format=verbose_json" \
+  -F "timestamp_granularities[]=word"
+```
+
+```json
+{"duration": 9.072, "language": "en", "text": "The derivative of x squared is 2x next. ...",
+ "segments": [{"id": 1, "start": 0.0, "end": 8.58, "text": " The derivative of x squared is 2x next. ...", "...": "..."}],
+ "words": [{"word": " The", "start": 0.0, "end": 0.16}, {"word": " derivative", "start": 0.16, "end": 0.56}, "..."],
+ "usage": null}
 ```
 
 Get subtitles directly for a storyboard clip:
@@ -234,6 +259,21 @@ resp.raise_for_status()
 print(resp.json()["text"])
 ```
 
+With the OpenAI SDK (`base_url="https://mindrouter.uidaho.edu/v1"`):
+
+```python
+with open("narration_take2.wav", "rb") as audio:
+    t = client.audio.transcriptions.create(
+        model="whisper-1", file=audio,
+        response_format="verbose_json", timestamp_granularities=["word"],
+    )
+for w in t.words:
+    print(w.start, w.end, w.word)
+```
+
+Word timestamps add little: in our tests a one-hour file took 54 s with them and 52 s without,
+with no extra GPU memory.
+
 ---
 
 ## Quick reference
@@ -241,7 +281,7 @@ print(resp.json()["text"])
 | Endpoint | Method | Body | Returns |
 |----------|--------|------|---------|
 | `/v1/audio/speech` | POST | JSON (`input`, `voice`, `model`, `response_format`, `speed`) | Streamed audio bytes (`audio/mpeg` for mp3) |
-| `/v1/audio/transcriptions` | POST | multipart (`file`, `model`, `language`, `response_format`) | JSON or plain text/SRT/VTT transcript |
+| `/v1/audio/transcriptions` | POST | multipart (`file`, `model`, `language`, `response_format`, `timestamp_granularities[]`) | JSON or plain text/SRT/VTT transcript |
 
 Both endpoints must be **enabled** on the target MindRouter instance (server config
 keys `voice.tts_enabled` / `voice.stt_enabled`); if disabled you receive `404`.
