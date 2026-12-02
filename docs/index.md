@@ -817,6 +817,8 @@ curl -X POST http://localhost:8000/v1/audio/transcriptions \
 | `file` | file | (required) | Audio file to transcribe |
 | `model` | string | (from config) | STT model name (defaults to admin-configured model) |
 | `language` | string | (none) | ISO language code hint (e.g., `en`, `fr`) |
+| `response_format` | string | `json` | `json`, `text`, `verbose_json`, `srt` or `vtt` |
+| `timestamp_granularities[]` | string, repeatable | (none) | `word` and/or `segment`; `word` fills `words` with per-word start/end seconds. Requires `verbose_json` (else `400`) |
 
 Response:
 ```json

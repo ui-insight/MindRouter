@@ -16,7 +16,7 @@
 
 import re
 import time
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
@@ -314,6 +314,43 @@ async def tts_speech(
 _STT_RESPONSE_FORMATS = {"json", "text", "verbose_json", "srt", "vtt"}
 _STT_TEXT_FORMATS = {"text", "srt", "vtt"}
 
+# OpenAI's name for the field, brackets included. Speaches reads it under
+# exactly this name and ignores "timestamp_granularities" without them.
+_STT_GRANULARITIES_FIELD = "timestamp_granularities[]"
+_STT_GRANULARITIES = ("word", "segment")
+
+
+def _parse_granularities(values: Optional[List[str]], fmt: str) -> List[str]:
+    """Validate ``timestamp_granularities[]``; raise HTTP 400 when it is unusable.
+
+    Returns the distinct values in the order given, or [] when the caller sent
+    none. Duplicates are dropped because Speaches asserts the list is one of a
+    few exact combinations and answers ["word", "word"] with a 500.
+    """
+    if not isinstance(values, list):   # omitted (None, or the Form default in a direct call)
+        return []
+    granularities: List[str] = []
+    for value in values:
+        name = value.strip().lower()
+        if not name:
+            continue   # an empty form field means "not given", as for the other fields
+        if name not in _STT_GRANULARITIES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid {_STT_GRANULARITIES_FIELD} value '{value[:40]}'. "
+                       f"Supported: {', '.join(_STT_GRANULARITIES)}",
+            )
+        if name not in granularities:
+            granularities.append(name)
+    if granularities and fmt != "verbose_json":
+        raise HTTPException(
+            status_code=400,
+            detail=f"{_STT_GRANULARITIES_FIELD} requires response_format=verbose_json "
+                   f"(got '{fmt}')",
+        )
+    return granularities
+
+
 # OpenAI-dialect STT model names. Clients following OpenAI conventions send
 # these; the backing Whisper server only knows its locally-installed model
 # name, so forwarding them verbatim 404s upstream (surfaced as an opaque 502
@@ -333,6 +370,15 @@ async def stt_transcriptions(
     model: Optional[str] = Form(None),
     language: Optional[str] = Form(None),
     response_format: Optional[str] = Form(None),
+    timestamp_granularities: Optional[List[str]] = Form(
+        None,
+        alias=_STT_GRANULARITIES_FIELD,
+        description=(
+            "Timestamps to return, 'word' and/or 'segment' (repeat the field for both). "
+            "Requires response_format=verbose_json. 'word' fills `words`; segments are "
+            "always returned."
+        ),
+    ),
     db: AsyncSession = Depends(get_async_db),
     auth: Tuple[User, ApiKey] = Depends(authenticate_request),
 ):
@@ -356,6 +402,7 @@ async def stt_transcriptions(
             detail=f"Invalid response_format '{response_format}'. "
                    f"Supported: {', '.join(sorted(_STT_RESPONSE_FORMATS))}",
         )
+    granularities = _parse_granularities(timestamp_granularities, fmt)
 
     # Read STT config from DB (same as chat.py)
     stt_enabled = await crud.get_config_json(db, "voice.stt_enabled", False)
@@ -410,6 +457,9 @@ async def stt_transcriptions(
     data = {"model": stt_model, "response_format": fmt}
     if language:
         data["language"] = language
+    if granularities:
+        # A list value is sent as a repeated multipart field.
+        data[_STT_GRANULARITIES_FIELD] = granularities
 
     try:
         async with httpx.AsyncClient(timeout=600.0) as client:
