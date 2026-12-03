@@ -1,3 +1,0 @@
-# Placeholder. GitHub's dependency graph still lists a requirements.txt here from
-# the original MindRouter (Flask). Adding this file and then deleting it lets the
-# graph record the removal. MindRouter2 pins its dependencies in constraints.txt.
