@@ -9,9 +9,10 @@ must actually be told.
 Why a translation table exists at all: the models do not agree on names.
 gpt-oss takes ``low``/``medium``/``high`` and cannot switch thinking off;
 Qwen3.8 takes ``low``/``medium``/``xhigh`` and defaults to ``xhigh``, the most
-expensive level, when thinking is on and no level is given; GLM-5.3 takes
-``low``/``high``/``max`` and, like gpt-oss, cannot switch off; Kimi K3 takes
-the same three names but does have an off switch; Qwen3.5/3.6,
+expensive level, when thinking is on and no level is given; Qwen4 takes
+``low``/``high``/``xhigh``, defaults to ``high`` and rejects ``medium``;
+GLM-5.3 takes ``low``/``high``/``max`` and, like gpt-oss, cannot switch off;
+Kimi K3 takes the same three names but does have an off switch; Qwen3.5/3.6,
 Gemma 4, Nemotron and MiMo have an on/off switch and no levels.  Forwarding a client's
 level name verbatim therefore produced a vLLM 400 whenever the client and the
 model disagreed (``high`` on Qwen3.8, ``xhigh`` on gpt-oss), and a bare
@@ -50,8 +51,9 @@ _BUDGET_TIERS: Tuple[Tuple[int, str], ...] = (
 # gateway level they mean. The catalog publishes each family's native names
 # and the chat page sends them back verbatim, so every native name must be
 # accepted here. Qwen3.8's and gpt-oss's names all coincide with gateway
-# names; GLM-5.3's and Kimi K3's top level is ``max``.
-LEVEL_ALIASES: dict[str, str] = {"max": "xhigh"}
+# names; GLM-5.3's and Kimi K3's top level is ``max``; Qwen4's documented
+# way to switch thinking off is ``reasoning_effort: "off"``.
+LEVEL_ALIASES: dict[str, str] = {"max": "xhigh", "off": "none"}
 
 
 class InvalidReasoningLevel(ValueError):
@@ -165,6 +167,28 @@ _QWEN38 = ReasoningProfile(
 )
 
 
+# Qwen4 (Qwen4-35B-A3B and later): an on/off switch (``enable_thinking``) and
+# levels ``low``/``high``/``xhigh``, defaulting to ``high`` when thinking is on.
+# vLLM's qwen4 support answers any other name with a 400 ("unsupported
+# reasoning_effort value: 'medium', expected one of ('xhigh', 'high', 'low',
+# 'off')"), so ``medium`` rounds up to ``high`` as on GLM-5.3 and Kimi K3.
+# "Off" goes through the switch. (Measured 2026-12-04 on Qwen4-35B-A3B-FP8,
+# vllm/vllm-openai:qwen4.)
+_QWEN4 = ReasoningProfile(
+    family="qwen4",
+    toggleable=True,
+    levels=("low", "high", "xhigh"),
+    default_level="high",
+    level_map={
+        "minimal": "low",
+        "low": "low",
+        "medium": "high",
+        "high": "high",
+        "xhigh": "xhigh",
+    },
+)
+
+
 # GLM-5.3 (zai-org): its chat template has NO off switch — the generation
 # prompt always opens a think block — and takes ``reasoning_effort`` in
 # ``low``/``high``/``max``, defaulting to ``max`` (the deepest, priciest) when
@@ -220,6 +244,7 @@ _PLAIN = ReasoningProfile(family="plain", toggleable=False)
 _NAME_RULES: Tuple[Tuple[str, ReasoningProfile], ...] = (
     ("gpt-oss", _GPT_OSS),
     ("qwen3.8", _QWEN38),
+    ("qwen4", _QWEN4),
     ("qwen3", _toggle_only("qwen3")),
     ("deepseek-r1", _toggle_only("deepseek-r1")),
     ("gemma-4", _toggle_only("gemma4")),
@@ -361,7 +386,8 @@ def resolve_reasoning(
 # whether it then reaches the backend is a per-model gateway decision
 # (``reasoning.forward_history``, overridable per model).  Each model's chat
 # template decides what it renders: measured 2026-11-05 on the fleet, Kimi K3
-# and Qwen3.8 keep the reasoning of every earlier turn, gpt-oss, Qwen3.5/3.6,
+# and Qwen3.8 keep the reasoning of every earlier turn (Qwen4 too, by its
+# model card's ``preserve_thinking`` default), gpt-oss, Qwen3.5/3.6,
 # Qwen3-32B, Gemma 4 and Nemotron keep only the current tool-calling loop's,
 # and models without reasoning ignore it.
 
