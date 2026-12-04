@@ -173,16 +173,115 @@ class TestProfiles:
             "toggleable": True,
             "levels": ["low", "medium", "xhigh"],
             "default_level": "xhigh",
-            "accepts": list(R.GATEWAY_LEVELS) + ["max"],  # native aliases follow the vocabulary
+            "accepts": list(R.GATEWAY_LEVELS) + ["max", "off"],  # native aliases follow the vocabulary
         }
 
     def test_every_gateway_level_maps_for_families_with_levels(self):
-        for prof in (Q38, GPT, R.profile_for("moonshotai/kimi-k3")):
+        for prof in (Q38, GPT, R.profile_for("moonshotai/kimi-k3"), R.profile_for("qwen/qwen4-35b")):
             for lvl in R.GATEWAY_LEVELS:
                 if lvl == "none" and prof.toggleable:
                     continue  # "none" is the switch, not a level, when a switch exists
                 native = prof.native_level(lvl)
                 assert native in prof.levels, (prof.family, lvl, native)
+
+
+Q4 = R.profile_for("qwen/qwen4-35b")
+
+
+class TestQwen4:
+    """Qwen4 takes low/high/xhigh (default high) and vLLM rejects anything
+    else, "medium" included, with a 400. Before this profile existed the name
+    matched no rule, so the levels a client asked for were dropped."""
+
+    def test_switch_and_three_levels(self):
+        assert Q4.family == "qwen4" and Q4.toggleable
+        assert Q4.levels == ("low", "high", "xhigh") and Q4.default_level == "high"
+        for name in ("Qwen/Qwen4-35B-A3B-FP8", "Qwen/Qwen4-35B-A3B", "qwen4:35b"):
+            assert R.profile_for(name).family == "qwen4", name
+        # The name decides, whatever the discovery flag says.
+        assert R.profile_for("qwen/qwen4-35b", supports_thinking=False).family == "qwen4"
+
+    def test_neighbours_keep_their_families(self):
+        assert R.profile_for("qwen/qwen3.8-27b").family == "qwen3.8"
+        assert R.profile_for("qwen/qwen3.6-35b").family == "qwen3"
+        assert R.profile_for("qwen/qwen3.5-122b").family == "qwen3"
+        # Qwen3.8-Flash-Next runs on the Qwen4 architecture but keeps the Qwen3.8 levels.
+        assert R.profile_for("qwen/qwen3.8-flash-next", family="qwen4_exp").family == "qwen3.8"
+
+    def test_never_forwards_a_level_vllm_would_reject(self):
+        for lvl in R.GATEWAY_LEVELS:
+            if lvl == "none":
+                continue                      # "none" is the switch
+            assert Q4.native_level(lvl) in Q4.levels, lvl
+        assert Q4.native_level("medium") == "high" and Q4.native_level("minimal") == "low"
+        assert Q4.native_level("high") == "high" and Q4.native_level("xhigh") == "xhigh"
+
+    def test_resolution(self):
+        # Nothing said: off (gateway policy), and no level sent.
+        assert R.resolve_reasoning(None, None, Q4) == R.ResolvedReasoning(enabled=False)
+        assert R.resolve_reasoning(False, "xhigh", Q4) == R.ResolvedReasoning(enabled=False)   # off wins
+        assert R.resolve_reasoning(None, "none", Q4) == R.ResolvedReasoning(enabled=False)
+        # On: the switch plus a level Qwen4 knows.
+        assert R.resolve_reasoning(True, None, Q4) == R.ResolvedReasoning(enabled=True, effort="high")   # admin default medium
+        assert R.resolve_reasoning(None, "low", Q4) == R.ResolvedReasoning(enabled=True, effort="low")
+        assert R.resolve_reasoning(None, "medium", Q4) == R.ResolvedReasoning(enabled=True, effort="high")
+        assert R.resolve_reasoning(None, "high", Q4) == R.ResolvedReasoning(enabled=True, effort="high")
+        assert R.resolve_reasoning(None, "xhigh", Q4) == R.ResolvedReasoning(enabled=True, effort="xhigh")
+        assert R.resolve_reasoning(None, "max", Q4) == R.ResolvedReasoning(enabled=True, effort="xhigh")
+        # Admin default cleared: thinking on, the model picks (its own high).
+        assert R.resolve_reasoning(True, None, Q4, default_effort=None) == R.ResolvedReasoning(enabled=True, effort=None)
+
+    def test_native_off_spelling_switches_thinking_off(self):
+        # Qwen4's model card turns thinking off with reasoning_effort "off".
+        assert R.normalize_level("off") == "none" and R.normalize_level(" OFF ") == "none"
+        assert R.resolve_reasoning(None, "off", Q4) == R.ResolvedReasoning(enabled=False)
+        assert _canon(model="qwen/qwen4-35b", reasoning_effort="off").reasoning_effort == "none"
+        # On a family that cannot switch off, it is that family's lowest level, as "none" is.
+        assert R.resolve_reasoning(None, "off", GPT).effort == "low"
+
+    def test_request_as_vllm_reads_it(self):
+        def payload(think, effort):
+            req = CanonicalChatRequest(model="qwen/qwen4-35b",
+                                       messages=[CanonicalMessage(role=MessageRole.USER, content="hi")],
+                                       think=think, reasoning_effort=effort)
+            return VLLMOutTranslator.translate_chat_request(req)
+
+        on = payload(True, "xhigh")
+        assert on["reasoning_effort"] == "xhigh" and on["chat_template_kwargs"] == {"enable_thinking": True}
+        off = payload(False, None)
+        assert "reasoning_effort" not in off and off["chat_template_kwargs"] == {"enable_thinking": False}
+
+    def test_policy_translates_end_to_end(self, policy):
+        req = policy(_canon(model="qwen/qwen4-35b", reasoning_effort="medium"), "qwen/qwen4-35b")
+        assert req.think is True and req.reasoning_effort == "high"
+        req = policy(_canon(model="qwen/qwen4-35b", think=True), "qwen/qwen4-35b")
+        assert req.think is True and req.reasoning_effort == "high"     # admin default medium -> high
+        req = policy(_canon(model="qwen/qwen4-35b"), "qwen/qwen4-35b")
+        assert req.think is False and req.reasoning_effort is None
+
+    def test_discovery_recognizes_qwen4(self):
+        """A new Qwen4 backend needs no manual capability overrides."""
+        import httpx
+
+        from backend.app.core.telemetry.adapters.vllm import VLLMAdapter
+
+        listing = {"object": "list", "data": [
+            {"id": "qwen/qwen4-35b", "object": "model", "max_model_len": 262144},
+            {"id": "qwen/qwen3.6-35b", "object": "model", "max_model_len": 262144},
+            {"id": "some/plain-model", "object": "model", "max_model_len": 8192},
+        ]}
+
+        def handler(request):
+            return httpx.Response(200, json=listing)
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://v") as c:
+                return await VLLMAdapter("http://v")._get_models(c)
+
+        flags = {m.name: (m.supports_multimodal, m.supports_thinking, m.supports_tools) for m in asyncio.run(run())}
+        assert flags["qwen/qwen4-35b"] == (True, True, True)
+        assert flags["qwen/qwen3.6-35b"] == (True, True, True)
+        assert flags["some/plain-model"] == (False, False, False)
 
 
 # ---------------------------------------------------------------------------
@@ -548,6 +647,7 @@ class TestCatalogDescriptor:
             ("qwen/qwen3.6-35b", True, []),
             ("zai-org/glm-5.3-flash", False, ["low", "high", "max"]),
             ("xiaomimimo/mimo-v2.6-flash", True, []),
+            ("qwen/qwen4-35b", True, ["low", "high", "xhigh"]),
         ):
             d = R.profile_for(name).describe()
             assert (d["toggleable"], d["levels"]) == (switch, levels), name
