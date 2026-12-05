@@ -735,6 +735,72 @@ async def clear_backend_inflight(worker_id: str = WORKER_ID) -> None:
 
 
 # ------------------------------------------------------------------
+# Conversation affinity (core/scheduler/affinity.py)
+# ------------------------------------------------------------------
+# Conversation prefix hash -> backend id, kept in a few time-bucketed Redis
+# hashes (mr:aff:{bucket}) rather than one key per conversation: the
+# admission snapshot SCANs the whole keyspace on the routing path, and
+# thousands of short-lived keys would lengthen every scan. An entry is
+# written to the current bucket and read from the newest _AFF_BUCKETS, so
+# it lives 20 to 30 minutes; each bucket key expires on its own.
+# These sit on the routing path like the admission counters, so they share
+# that cooldown breaker: an outage costs one bounded failure per window and
+# routing carries on without affinity (or with the worker's own memory).
+
+_AFF_KEY_PREFIX = "mr:aff:"
+_AFF_BUCKET_SECONDS = 600
+_AFF_BUCKETS = 3
+AFFINITY_RETENTION_SECONDS = _AFF_BUCKET_SECONDS * (_AFF_BUCKETS - 1)  # at least
+
+
+def _aff_bucket_keys(now: Optional[float] = None) -> list[str]:
+    """Bucket keys, newest first."""
+    bucket = int((time.time() if now is None else now) // _AFF_BUCKET_SECONDS)
+    return [f"{_AFF_KEY_PREFIX}{bucket - i}" for i in range(_AFF_BUCKETS)]
+
+
+async def get_affinity(hashes: Iterable[str]) -> Optional[list]:
+    """Remembered backend id (a string, or None) for each hash, in order,
+    the newest bucket winning; None when Redis is unavailable."""
+    if not _adm_ready():
+        return None
+    fields = list(hashes)
+    if not fields:
+        return []
+    try:
+        pipe = _redis.pipeline(transaction=False)
+        for key in _aff_bucket_keys():
+            pipe.hmget(key, fields)
+        rows = await pipe.execute()
+        return [
+            next((row[i] for row in rows if row and row[i] is not None), None)
+            for i in range(len(fields))
+        ]
+    except Exception:
+        logger.exception("redis_affinity_get_failed")
+        _adm_trip()
+        return None
+
+
+async def set_affinity(prefix_hash: str, backend_id: int) -> bool:
+    """Remember the backend for a conversation prefix; False when Redis is
+    unavailable or the write failed (never raises)."""
+    if not _adm_ready():
+        return False
+    try:
+        key = _aff_bucket_keys()[0]
+        pipe = _redis.pipeline(transaction=False)
+        pipe.hset(key, prefix_hash, backend_id)
+        pipe.expire(key, _AFF_BUCKET_SECONDS * (_AFF_BUCKETS + 1))
+        await pipe.execute()
+        return True
+    except Exception:
+        logger.exception("redis_affinity_set_failed")
+        _adm_trip()
+        return False
+
+
+# ------------------------------------------------------------------
 # RPM rate limiting (shared across all workers via Redis)
 # ------------------------------------------------------------------
 

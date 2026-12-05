@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional, Set, Tuple
 
 from backend.app.core import redis_client
+from backend.app.core.scheduler import affinity
 from backend.app.core.scheduler.queue import Job, RequestQueue
 from backend.app.core.scheduler.fairshare import FairShareManager
 from backend.app.core.scheduler.scoring import BackendScorer, BackendScore
@@ -38,11 +39,15 @@ class RoutingDecision:
         score: Optional[BackendScore],
         reason: str,
         all_scores: Optional[List[BackendScore]] = None,
+        affinity: Optional[str] = None,
     ):
         self.backend = backend
         self.score = score
         self.reason = reason
         self.all_scores = all_scores or []
+        # Conversation affinity outcome (scheduler/affinity.py), None when
+        # it did not apply to this request.
+        self.affinity = affinity
 
     @property
     def success(self) -> bool:
@@ -170,6 +175,10 @@ class BackendRouter:
         Returns:
             RoutingDecision with selected backend or failure reason
         """
+        # Backends serving the model before failover exclusions: affinity
+        # only reorders when there is a choice (affinity.py).
+        candidate_count = len(backends)
+
         # Filter out excluded backends (retry failover)
         if exclude_backend_ids:
             backends = [b for b in backends if b.id not in exclude_backend_ids]
@@ -202,6 +211,12 @@ class BackendRouter:
                 score=None,
                 reason="No backends available for model",
             )
+
+        # Conversation affinity: the backend holding this conversation's
+        # prompt cache goes first unless it is much busier (affinity.py).
+        scores, affinity_outcome, affinity_hash = await self._apply_affinity(
+            job, candidate_count, scores, queue_depths
+        )
 
         # Check if best backend has negative score (failed constraints)
         best_score = scores[0]
@@ -242,20 +257,67 @@ class BackendRouter:
         # Redis is down).
         await redis_client.incr_backend_inflight(selected_backend.id)
 
-        logger.info(
-            "job_routed",
+        if affinity_hash is not None:
+            try:
+                await affinity.remember(affinity_hash, selected_backend.id)
+            except Exception:  # never fail a routed request over affinity
+                logger.exception("affinity_remember_failed", request_id=job.request_id)
+
+        log_fields = dict(
             request_id=job.request_id,
             backend_id=selected_backend.id,
             backend_name=selected_backend.name,
             score=best_score.total_score,
         )
+        if affinity_outcome is not None:
+            log_fields["affinity"] = affinity_outcome
+        logger.info("job_routed", **log_fields)
 
         return RoutingDecision(
             backend=selected_backend,
             score=best_score,
             reason="success",
             all_scores=scores,
+            affinity=affinity_outcome,
         )
+
+    async def _apply_affinity(
+        self,
+        job: Job,
+        candidate_count: int,
+        scores: List[BackendScore],
+        queue_depths: Dict[int, int],
+    ) -> Tuple[List[BackendScore], Optional[str], Optional[str]]:
+        """(scores, outcome, hash to remember) for conversation affinity.
+
+        Applies only to chat jobs (they carry a prefix hasher) when the
+        admin setting is on and the prompt is big enough to be worth keeping
+        on one backend. With two or more backends to choose from it may
+        reorder the scores; with one it only remembers where the turn went,
+        so a backend that was down or restarting is not preferred later for
+        a conversation whose newer turns it never saw. Returns the scores
+        unchanged and (None, None) when it does not apply; never raises.
+        """
+        if scores[0].total_score < 0:
+            return scores, None, None  # all full: decided again when capacity frees
+        if getattr(job, "prefix_hasher", None) is None and not getattr(job, "prefix_hashes", None):
+            return scores, None, None
+        try:
+            config = await affinity.get_config()
+            if not config.enabled or job.estimated_prompt_tokens < config.min_prompt_tokens:
+                job.prefix_hasher = None  # not needed: release the messages
+                return scores, None, None
+            hashes = await affinity.hashes_for(job)
+            if not hashes:
+                return scores, None, None
+            if candidate_count < 2:
+                return scores, None, hashes[-1]
+            remembered = await affinity.lookup(hashes)
+            scores, outcome = affinity.prefer(scores, remembered, queue_depths, config.max_skew)
+            return scores, outcome, hashes[-1]
+        except Exception:
+            logger.exception("affinity_failed", request_id=job.request_id)
+            return scores, None, None
 
     async def on_job_started(self, job: Job, backend_id: int) -> None:
         """

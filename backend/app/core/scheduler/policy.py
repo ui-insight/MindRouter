@@ -14,8 +14,10 @@
 
 """Scheduler policy - main entry point for scheduling decisions."""
 
+from functools import partial
 from typing import Dict, List, Optional, Set
 
+from backend.app.core.scheduler.affinity import prefix_hashes
 from backend.app.core.scheduler.routing import BackendRouter, RoutingDecision
 from backend.app.core.scheduler.queue import Job, JobModality
 from backend.app.core.canonical_schemas import (
@@ -120,6 +122,10 @@ class SchedulerPolicy:
             estimated_prompt_tokens=estimated_prompt_tokens,
             estimated_completion_tokens=estimated_completion_tokens,
             image_bytes=image_bytes,
+            # Conversation affinity hashes the messages only if the router
+            # asks (affinity on, prompt big enough, 2+ backends); the list
+            # is copied so a later trim cannot change what gets hashed.
+            prefix_hasher=partial(prefix_hashes, api_key_id, request.model, list(request.messages)),
         )
 
     def create_job_from_completion_request(
