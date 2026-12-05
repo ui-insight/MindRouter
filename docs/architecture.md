@@ -138,6 +138,8 @@ Multi-factor scoring for backend selection.
 - High throughput: +20 (recent tokens/second)
 - Priority: +N×10 (admin-configured backend preference)
 
+**Cache-aware routing (conversation affinity, `core/scheduler/affinity.py`, off by default):** for a chat request of 8,000 or more estimated tokens, the backend that served the same conversation's previous turn, which still holds the prompt in its prefix cache, is put ahead of the soft scores, as long as it passes the hard constraints and has at most 4 (configurable) more requests in flight than the least busy eligible backend. A turn on the same backend prefills only its new tokens; on another backend it prefills the whole conversation. Conversations are recognized by keyed hashes of their messages (per API key and model) kept in Redis for 20 to 30 minutes. Fair-share ordering is unaffected. See [scheduler.md](scheduler.md#cache-aware-routing-conversation-affinity).
+
 ### 6. Quota Management
 
 Token-based quota system with group-based defaults.
