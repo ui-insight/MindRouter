@@ -735,6 +735,47 @@ async def clear_backend_inflight(worker_id: str = WORKER_ID) -> None:
 
 
 # ------------------------------------------------------------------
+# Conversation affinity (core/scheduler/affinity.py)
+# ------------------------------------------------------------------
+# mr:aff:{conversation prefix hash} -> backend id, with a TTL. These sit on
+# the routing path like the admission counters, so they share that
+# cooldown breaker: an outage costs one bounded failure per window and
+# routing carries on without affinity (or with the worker's own memory).
+
+_AFF_KEY_PREFIX = "mr:aff:"
+
+
+async def get_affinity(hashes: Iterable[str]) -> Optional[list]:
+    """Remembered backend id (a string, or None) for each hash, in order;
+    None when Redis is unavailable."""
+    if not _adm_ready():
+        return None
+    keys = [f"{_AFF_KEY_PREFIX}{h}" for h in hashes]
+    if not keys:
+        return []
+    try:
+        return list(await _redis.mget(keys))
+    except Exception:
+        logger.exception("redis_affinity_get_failed")
+        _adm_trip()
+        return None
+
+
+async def set_affinity(prefix_hash: str, backend_id: int, ttl_seconds: int) -> bool:
+    """Remember the backend for a conversation prefix; False when Redis is
+    unavailable or the write failed (never raises)."""
+    if not _adm_ready():
+        return False
+    try:
+        await _redis.set(f"{_AFF_KEY_PREFIX}{prefix_hash}", backend_id, ex=ttl_seconds)
+        return True
+    except Exception:
+        logger.exception("redis_affinity_set_failed")
+        _adm_trip()
+        return False
+
+
+# ------------------------------------------------------------------
 # RPM rate limiting (shared across all workers via Redis)
 # ------------------------------------------------------------------
 

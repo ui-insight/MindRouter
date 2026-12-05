@@ -6242,6 +6242,8 @@ async def admin_settings(
     )
     default_effort = await crud.get_config_json(db, "reasoning.default_effort", FALLBACK_DEFAULT_EFFORT)
     forward_history = bool(await crud.get_config_json(db, FORWARD_HISTORY_KEY, FORWARD_HISTORY_DEFAULT))
+    from backend.app.core.scheduler import affinity as _affinity
+    affinity_cfg = _affinity.parse_config(await crud.get_config_json(db, _affinity.CONFIG_KEY, None))
     from backend.app.core.sampling_policy import CONFIG_KEY as _SAMPLING_KEY
     _sampling_raw = await crud.get_config_json(db, _SAMPLING_KEY, {}) or {}
     sampling_policies_json = json.dumps(_sampling_raw, indent=2) if _sampling_raw else ""
@@ -6292,6 +6294,12 @@ async def admin_settings(
             "enforce_num_ctx": enforce_num_ctx,
             "default_effort": default_effort,
             "forward_history": forward_history,
+            "affinity": affinity_cfg,
+            "affinity_bounds": {
+                "min_tokens_floor": _affinity.MIN_PROMPT_TOKENS_FLOOR,
+                "min_tokens_ceiling": _affinity.MIN_PROMPT_TOKENS_CEILING,
+                "max_skew_ceiling": _affinity.MAX_SKEW_CEILING,
+            },
             "reasoning_levels": [lvl for lvl in GATEWAY_LEVELS if lvl != "none"],
             "sampling_policies_json": sampling_policies_json,
             "decisions_enabled": decisions_cfg["enabled"],
@@ -6436,6 +6444,40 @@ async def admin_settings_post(
         await db.commit()
         _reset_reasoning_history_caches()
         return RedirectResponse(url="/admin/settings?success=forward_history_updated", status_code=302)
+
+    elif action == "set_conversation_affinity":
+        from backend.app.core.scheduler import affinity as _affinity
+        try:
+            min_tokens = int(str(form.get("affinity_min_prompt_tokens", "")).strip() or _affinity.DEFAULT_MIN_PROMPT_TOKENS)
+            max_skew = int(str(form.get("affinity_max_skew", "")).strip() or _affinity.DEFAULT_MAX_SKEW)
+        except ValueError:
+            return RedirectResponse(url="/admin/settings?error=" + quote_plus("Conversation affinity: whole numbers only"), status_code=302)
+        if not _affinity.MIN_PROMPT_TOKENS_FLOOR <= min_tokens <= _affinity.MIN_PROMPT_TOKENS_CEILING:
+            return RedirectResponse(
+                url="/admin/settings?error=" + quote_plus(
+                    f"Conversation affinity: minimum prompt size must be {_affinity.MIN_PROMPT_TOKENS_FLOOR:,} to {_affinity.MIN_PROMPT_TOKENS_CEILING:,} tokens"),
+                status_code=302,
+            )
+        if not 0 <= max_skew <= _affinity.MAX_SKEW_CEILING:
+            return RedirectResponse(
+                url="/admin/settings?error=" + quote_plus(
+                    f"Conversation affinity: extra requests allowed must be 0 to {_affinity.MAX_SKEW_CEILING}"),
+                status_code=302,
+            )
+        val = _affinity.AffinityConfig(
+            enabled=form.get("affinity_enabled") == "on", min_prompt_tokens=min_tokens, max_skew=max_skew,
+        ).as_dict()
+        await crud.set_config(
+            db, _affinity.CONFIG_KEY, val,
+            description="Send a conversation's next turn to the backend that served its previous turn (prefix cache), unless it is much busier",
+        )
+        await crud.log_admin_action(
+            db, user_id=user_id, action="settings.set_conversation_affinity", entity_type="config",
+            detail=f"enabled={val['enabled']} min_prompt_tokens={min_tokens} max_skew={max_skew}", ip_address=_ip,
+        )
+        await db.commit()
+        _affinity.reset_config_cache()
+        return RedirectResponse(url="/admin/settings?success=affinity_updated", status_code=302)
 
     elif action == "set_sampling_policies":
         from backend.app.core.sampling_policy import CONFIG_KEY as _SAMPLING_KEY

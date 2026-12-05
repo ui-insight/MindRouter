@@ -18,7 +18,7 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from collections import defaultdict
 import heapq
 
@@ -63,6 +63,12 @@ class Job:
     # Scheduling state
     priority: float = 0.0  # Computed by fair-share algorithm
     assigned_backend_id: Optional[int] = None
+
+    # Conversation affinity (scheduler/affinity.py): computes the prompt's
+    # message-boundary hashes when the router needs them; the result is
+    # cached in prefix_hashes and the hasher (which holds the messages) dropped.
+    prefix_hasher: Optional[Callable[[], List[str]]] = field(default=None, repr=False, compare=False)
+    prefix_hashes: Optional[List[str]] = field(default=None, repr=False, compare=False)
 
     def __lt__(self, other: "Job") -> bool:
         """Compare jobs for priority queue ordering (higher priority first)."""

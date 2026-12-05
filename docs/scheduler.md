@@ -112,6 +112,21 @@ The backend with the highest total score is selected:
 selected_backend = argmax(backends, key=lambda b: b.total_score)
 ```
 
+### Conversation Affinity
+
+Off by default; the admin turns it on under Admin -> Settings -> Conversation Affinity (`app_config` key `scheduler.affinity`: `{"enabled": bool, "min_prompt_tokens": int, "max_skew": int}`, default 8000 tokens and 4 requests).
+
+Each backend keeps the prompts it just processed in its prefix cache, so a conversation's next turn only needs its new messages processed on the backend that served the previous turn. Load-only scoring alternates an agent's turns between a model's backends, and every switch reprocesses the whole conversation: on gemma-4-31b (two backends, 130k-230k-token agent sessions) switched turns took a median 131 s against 19.5 s for turns that stayed, and each switch held up every other request on that backend.
+
+With affinity on, for a chat request estimated at `min_prompt_tokens` or more, for a model with two or more backends:
+
+1. **Fingerprint.** A keyed hash after each message, chained (hash *i* covers messages 1..*i*), seeded with the API key id and the model. Identical prompts from two API keys never share routing; nothing reversible is stored.
+2. **Look up.** The next turn's messages start with the previous request's, so one Redis `MGET` of its hashes, longest first, finds the backend that served the longest earlier part of the conversation.
+3. **Prefer.** If that backend passed the hard constraints and has at most `max_skew` more requests in flight than the least busy eligible backend, it goes first. Otherwise the scores above decide.
+4. **Remember.** `mr:aff:<hash of the whole request>` -> the selected backend, for 20 minutes, in Redis (shared by every worker). When Redis is unavailable each worker uses its own memory.
+
+Fair-share ordering between users is unchanged; affinity only chooses among backends. Retries exclude a failed backend as before, and the backend a failed-over turn lands on is remembered. Each routing decision logs `affinity` on `job_routed`: `hit` (remembered backend chosen), `busy` (it had too many extra requests in flight), `unavailable` (excluded, down or full) or `miss` (nothing remembered).
+
 ## Example Scenarios
 
 ### Scenario 1: Single User, Idle Cluster

@@ -1486,6 +1486,8 @@ When multiple backends can serve a request, the scheduler scores them on:
 
 Hard constraints (vision capability, embedding support, model availability) are checked before soft scoring.
 
+> **Conversation affinity (off by default):** with Admin -> Settings -> Conversation Affinity on, a long conversation's next turn (8000 estimated tokens or more by default) goes back to the backend that served its previous turn, whose prefix cache still holds the prompt, unless that backend is down, full, or has more than 4 (configurable) extra requests in flight compared with the least busy one. Without it, an agent's turns alternate between a model's backends and each switch reprocesses the whole conversation. Conversations are recognized by keyed hashes kept in Redis for 20 minutes. See [scheduler.md](scheduler.md#conversation-affinity).
+
 > **Priority gating:** When multiple requests are waiting for backend capacity on the same model, the highest-priority waiter (based on fair-share deficit) proceeds first. Lower-priority waiters yield briefly (100ms) and retry, ensuring fair ordering even under contention.
 
 > **Scheduling audit trail:** Each routing decision is recorded in a `SchedulerDecision` log entry containing the selected backend, all candidate backends with their scores, hard constraints passed/failed, and the user's deficit and weight at decision time. This data is available in the admin audit view for debugging fairness and routing issues.
@@ -2334,6 +2336,7 @@ In addition to the environment variables above, MindRouter stores runtime config
 |-----|------|---------|-------------|
 | `chat.core_models` | JSON array | `[]` | Models pinned to chat dropdown |
 | `sampling.policies` | JSON object | `{}` | Per-model `min_temperature` floor and `max_tokens` cap applied at the gateway (`"*"` = every model); see "Sampling guard rails" |
+| `scheduler.affinity` | JSON object | `{"enabled": false, "min_prompt_tokens": 8000, "max_skew": 4}` | Conversation affinity: keep a long conversation on the backend holding its prompt cache unless it has more than `max_skew` extra requests in flight; see "Conversation affinity" |
 | `decisions.enabled` | boolean | `false` | **Experimental** System One API (`/v1/systemone`) master switch |
 | `decisions.default_model` | string | `qwen/qwen3.8-27b` | What `jev-latest` / a missing `model` resolves to: a vLLM model or an upstream name |
 | `decisions.allowed_models` | JSON array | `["qwen/qwen3.8-27b"]` | vLLM chat models that may be letter-scored (catalog names) |
