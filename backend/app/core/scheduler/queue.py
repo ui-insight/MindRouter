@@ -203,8 +203,19 @@ class RequestQueue:
             # Remove from lookup map
             del self._job_map[request_id]
 
-            # Note: We don't remove from global_queue heap immediately
-            # It will be skipped during dequeue
+            # Remove from the global heap too. Nothing in the serving path
+            # ever dequeues (jobs leave through here on completion, failure,
+            # cancellation and GC eviction), so a job left in the heap was
+            # never released: every request's Job, and everything it
+            # references, stayed in memory until the worker restarted.
+            # The heap holds only live jobs, so this O(n) is small.
+            for index, queued in enumerate(self._global_queue):
+                if queued is job:
+                    last = self._global_queue.pop()
+                    if index < len(self._global_queue):
+                        self._global_queue[index] = last
+                        heapq.heapify(self._global_queue)
+                    break
 
             return True
 

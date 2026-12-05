@@ -176,7 +176,7 @@ class BackendRouter:
             RoutingDecision with selected backend or failure reason
         """
         # Backends serving the model before failover exclusions: affinity
-        # still remembers where a failed-over turn landed.
+        # only reorders when there is a choice (affinity.py).
         candidate_count = len(backends)
 
         # Filter out excluded backends (retry failover)
@@ -290,22 +290,28 @@ class BackendRouter:
     ) -> Tuple[List[BackendScore], Optional[str], Optional[str]]:
         """(scores, outcome, hash to remember) for conversation affinity.
 
-        Applies only to chat jobs (they carry a prefix hasher) for a model
-        with two or more backends, when the admin setting is on and the
-        prompt is big enough to be worth keeping on one backend. Returns the
-        scores unchanged and (None, None) otherwise; never raises.
+        Applies only to chat jobs (they carry a prefix hasher) when the
+        admin setting is on and the prompt is big enough to be worth keeping
+        on one backend. With two or more backends to choose from it may
+        reorder the scores; with one it only remembers where the turn went,
+        so a backend that was down or restarting is not preferred later for
+        a conversation whose newer turns it never saw. Returns the scores
+        unchanged and (None, None) when it does not apply; never raises.
         """
-        if candidate_count < 2 or scores[0].total_score < 0:
-            return scores, None, None
+        if scores[0].total_score < 0:
+            return scores, None, None  # all full: decided again when capacity frees
         if getattr(job, "prefix_hasher", None) is None and not getattr(job, "prefix_hashes", None):
             return scores, None, None
         try:
             config = await affinity.get_config()
             if not config.enabled or job.estimated_prompt_tokens < config.min_prompt_tokens:
+                job.prefix_hasher = None  # not needed: release the messages
                 return scores, None, None
             hashes = await affinity.hashes_for(job)
             if not hashes:
                 return scores, None, None
+            if candidate_count < 2:
+                return scores, None, hashes[-1]
             remembered = await affinity.lookup(hashes)
             scores, outcome = affinity.prefer(scores, remembered, queue_depths, config.max_skew)
             return scores, outcome, hashes[-1]

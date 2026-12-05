@@ -27,11 +27,16 @@ How it works:
 
 - Fingerprint: a keyed hash after each message, each one chained on the one
   before (hash i covers messages 1..i), seeded with the API key id and the
-  model. Identical prompts from two API keys never share routing, and nothing
-  reversible is stored.
-- Remember: after routing, ``mr:aff:<hash of the whole request>`` -> backend id
-  in Redis (shared by every worker) for TTL_SECONDS; this worker's own memory
-  when Redis is unavailable.
+  model. Messages are taken in the order the backend sees them: the vLLM and
+  Ollama translators move system messages to the front, so a system message
+  appended at the end (the Responses API web-search nudge) does not break
+  the match between turns. Identical prompts from two API keys never share
+  routing, and nothing reversible is stored.
+- Remember: after routing, hash of the whole request -> backend id in Redis
+  (shared by every worker, time-bucketed hashes, 20 to 30 minutes); this
+  worker's own memory when Redis is unavailable. Also when only one backend
+  could take the request (the other down or restarting), so a conversation
+  does not later return to a backend that missed its newer turns.
 - Look up: an agent's next request is the previous one plus the reply and the
   tool results, so one MGET of its hashes, longest first, finds the previous
   turn's backend. An edited or branched conversation finds its longest shared
@@ -114,25 +119,38 @@ def parse_config(raw: Any) -> AffinityConfig:
 
 
 _config_cache: Optional[Tuple[AffinityConfig, float]] = None
+# One refresh at a time: when the cache expires under load, every routing
+# call would otherwise open its own database session for the same read.
+_config_lock = asyncio.Lock()
+
+
+def _fresh_config() -> Optional[AffinityConfig]:
+    cached = _config_cache
+    if cached is not None and time.monotonic() - cached[1] < _CONFIG_TTL_S:
+        return cached[0]
+    return None
 
 
 async def get_config() -> AffinityConfig:
     """``scheduler.affinity`` with a 30 s cache; unreadable means off."""
     global _config_cache
-    cached = _config_cache
-    now = time.monotonic()
-    if cached is not None and now - cached[1] < _CONFIG_TTL_S:
-        return cached[0]
-    config = AffinityConfig()
-    try:
-        from backend.app.db import crud
-        from backend.app.db.session import get_async_db_context
-        async with get_async_db_context() as db:
-            config = parse_config(await crud.get_config_json(db, CONFIG_KEY, None))
-    except Exception as exc:  # config unreadable: routing as before
-        logger.warning("affinity_config_unreadable", error=str(exc))
-    _config_cache = (config, now)
-    return config
+    config = _fresh_config()
+    if config is not None:
+        return config
+    async with _config_lock:
+        config = _fresh_config()  # another caller refreshed it while we waited
+        if config is not None:
+            return config
+        config = AffinityConfig()
+        try:
+            from backend.app.db import crud
+            from backend.app.db.session import get_async_db_context
+            async with get_async_db_context() as db:
+                config = parse_config(await crud.get_config_json(db, CONFIG_KEY, None))
+        except Exception as exc:  # config unreadable: routing as before
+            logger.warning("affinity_config_unreadable", error=str(exc))
+        _config_cache = (config, time.monotonic())
+        return config
 
 
 def reset_config_cache() -> None:
@@ -157,8 +175,20 @@ def _message_bytes(message: Any) -> bytes:
     return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str).encode()
 
 
+def _is_system(message: Any) -> bool:
+    role = message.get("role") if isinstance(message, dict) else getattr(message, "role", None)
+    return getattr(role, "value", role) == "system"
+
+
+def backend_order(messages: Sequence[Any]) -> List[Any]:
+    """System messages first, the rest in order: what the vLLM and Ollama
+    translators send, so the hashes follow the backend's actual prompt."""
+    return [m for m in messages if _is_system(m)] + [m for m in messages if not _is_system(m)]
+
+
 def prefix_hashes(api_key_id: int, model: str, messages: Sequence[Any], key: Optional[bytes] = None) -> List[str]:
-    """Keyed hash after each message; element i covers messages[0..i].
+    """Keyed hash after each message (in backend order); element i covers
+    the first i+1 messages.
 
     Covers everything the message carries (text, images, tool calls and
     results, resent reasoning), so two requests share a hash only when their
@@ -168,7 +198,7 @@ def prefix_hashes(api_key_id: int, model: str, messages: Sequence[Any], key: Opt
     key = key or _hash_key()
     chain = hashlib.blake2b(f"{api_key_id}\x00{model}".encode(), key=key, digest_size=16).digest()
     out: List[str] = []
-    for message in messages:
+    for message in backend_order(messages):
         digest = hashlib.blake2b(_message_bytes(message), digest_size=32).digest()
         chain = hashlib.blake2b(chain + digest, key=key, digest_size=16).digest()
         out.append(chain.hex())
@@ -248,7 +278,7 @@ async def lookup(hashes: Sequence[str]) -> Optional[int]:
 
 async def remember(full_hash: str, backend_id: int) -> None:
     _local.set(full_hash, backend_id, TTL_SECONDS)
-    await redis_client.set_affinity(full_hash, backend_id, TTL_SECONDS)
+    await redis_client.set_affinity(full_hash, backend_id)
 
 
 # ---------------------------------------------------------------------------

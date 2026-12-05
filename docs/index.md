@@ -1486,7 +1486,7 @@ When multiple backends can serve a request, the scheduler scores them on:
 
 Hard constraints (vision capability, embedding support, model availability) are checked before soft scoring.
 
-> **Conversation affinity (off by default):** with Admin -> Settings -> Conversation Affinity on, a long conversation's next turn (8000 estimated tokens or more by default) goes back to the backend that served its previous turn, whose prefix cache still holds the prompt, unless that backend is down, full, or has more than 4 (configurable) extra requests in flight compared with the least busy one. Without it, an agent's turns alternate between a model's backends and each switch reprocesses the whole conversation. Conversations are recognized by keyed hashes kept in Redis for 20 minutes. See [scheduler.md](scheduler.md#conversation-affinity).
+> **Conversation affinity (off by default):** with Admin -> Settings -> Conversation Affinity on, a long conversation's next turn (8000 estimated tokens or more by default) goes back to the backend that served its previous turn, whose prefix cache still holds the prompt, unless that backend is down, full, or has more than 4 (configurable) extra requests in flight compared with the least busy one. Without it, an agent's turns alternate between a model's backends and each switch reprocesses the whole conversation. Conversations are recognized by keyed hashes kept in Redis for 20 to 30 minutes. See [scheduler.md](scheduler.md#conversation-affinity).
 
 > **Priority gating:** When multiple requests are waiting for backend capacity on the same model, the highest-priority waiter (based on fair-share deficit) proceeds first. Lower-priority waiters yield briefly (100ms) and retry, ensuring fair ordering even under contention.
 

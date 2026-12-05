@@ -173,8 +173,29 @@ class TestPrefixHashes:
         msgs = [_user(f"m{i}") for i in range(aff.MAX_BOUNDARIES + 40)]
         out = aff.prefix_hashes(1, "m", msgs, key=KEY)
         assert len(out) == aff.MAX_BOUNDARIES
-        assert out[-1] == aff.prefix_hashes(1, "m", msgs, key=KEY)[-1]
+        # the oldest kept boundary covers the first 41 messages
         assert out[0] == aff.prefix_hashes(1, "m", msgs[:41], key=KEY)[-1]
+        assert out[-2] == aff.prefix_hashes(1, "m", msgs[:-1], key=KEY)[-1]
+        # the last one is the whole request: the next turn finds it
+        nxt = aff.prefix_hashes(1, "m", msgs + [CanonicalMessage(role=MessageRole.ASSISTANT, content="ok")], key=KEY)
+        assert nxt[-2] == out[-1]
+
+    def test_trailing_system_message_hashed_where_the_backend_sees_it(self):
+        # Responses API web search appends its system nudge at the end; the
+        # translators move system messages to the front, so turn N+1 must
+        # still contain turn N's whole-request hash.
+        nudge = _sys("Use web_search for current information.")
+        turn1 = [_sys(), _user("What happened today?"), nudge]
+        turn2 = [_sys(), _user("What happened today?"),
+                 CanonicalMessage(role=MessageRole.ASSISTANT, content="Here is the news."),
+                 _user("And yesterday?"), nudge]
+        h1 = aff.prefix_hashes(1, "m", turn1, key=KEY)
+        assert h1[-1] in aff.prefix_hashes(1, "m", turn2, key=KEY)
+
+    def test_backend_order_matches_translators(self):
+        msgs = [_user("a"), _sys("s1"), {"role": "assistant", "content": "b"}, {"role": "system", "content": "s2"}]
+        ordered = aff.backend_order(msgs)
+        assert [getattr(m, "content", None) or m["content"] for m in ordered] == ["s1", "s2", "a", "b"]
 
     def test_hashes_for_computes_once_and_drops_the_hasher(self):
         calls = []
@@ -235,6 +256,32 @@ class TestConfig:
         aff.reset_config_cache()
         assert aff._config_cache is None
 
+    def test_expired_cache_refreshed_once_under_concurrency(self, monkeypatch):
+        monkeypatch.setattr(aff, "_config_cache", None)
+        reads = []
+
+        class _Ctx:
+            async def __aenter__(self):
+                reads.append(1)
+                await asyncio.sleep(0.01)  # a slow read: other callers arrive meanwhile
+                return object()
+
+            async def __aexit__(self, *exc):
+                return False
+
+        crud = SimpleNamespace(get_config_json=AsyncMock(return_value={"enabled": True}))
+        monkeypatch.setitem(sys.modules, "backend.app.db.session", SimpleNamespace(get_async_db_context=lambda: _Ctx()))
+        monkeypatch.setitem(sys.modules, "backend.app.db", SimpleNamespace(crud=crud))
+        monkeypatch.setattr(aff, "_config_lock", asyncio.Lock())
+
+        async def many():
+            return await asyncio.gather(*(aff.get_config() for _ in range(20)))
+
+        results = asyncio.run(many())
+        assert len(reads) == 1
+        assert all(r.enabled for r in results)
+        aff.reset_config_cache()
+
 
 # ===================================================================
 # Preference
@@ -283,24 +330,53 @@ class TestPrefer:
 # ===================================================================
 
 
+class FakePipeline:
+    def __init__(self, redis):
+        self.redis, self.ops = redis, []
+
+    def hmget(self, key, fields):
+        self.ops.append(("hmget", key, list(fields)))
+
+    def hset(self, key, field, value):
+        self.ops.append(("hset", key, field, value))
+
+    def expire(self, key, ttl):
+        self.ops.append(("expire", key, ttl))
+
+    async def execute(self):
+        out = []
+        for op in self.ops:
+            if op[0] == "hmget":
+                h = self.redis.hashes.get(op[1], {})
+                out.append([h.get(f) for f in op[2]])
+            elif op[0] == "hset":
+                self.redis.hashes.setdefault(op[1], {})[op[2]] = str(op[3])
+                out.append(1)
+            else:
+                self.redis.ttls[op[1]] = op[2]
+                out.append(1)
+        return out
+
+
 class FakeRedis:
+    """Hashes only, like the affinity helpers use; no per-conversation keys."""
+
     def __init__(self):
-        self.store, self.ttls = {}, {}
+        self.hashes, self.ttls = {}, {}
 
-    async def mget(self, keys):
-        return [self.store.get(k) for k in keys]
+    def pipeline(self, transaction=False):
+        return FakePipeline(self)
 
-    async def set(self, key, val, ex=None, nx=False):
-        self.store[key] = str(val)
-        self.ttls[key] = ex
-        return True
+    def field(self, h):
+        """The stored value for a conversation hash, newest bucket first."""
+        for key in rc._aff_bucket_keys():
+            if h in self.hashes.get(key, {}):
+                return self.hashes[key][h]
+        return None
 
 
 class RaisingRedis:
-    async def mget(self, keys):
-        raise RuntimeError("boom")
-
-    async def set(self, *a, **k):
+    def pipeline(self, transaction=False):
         raise RuntimeError("boom")
 
 
@@ -330,16 +406,16 @@ class TestMemory:
     def test_remember_then_lookup_longest_first(self, fake_rc):
         asyncio.run(aff.remember("h2", 7))
         asyncio.run(aff.remember("h4", 9))
-        assert fake_rc.store["mr:aff:h4"] == "9"
-        assert fake_rc.ttls["mr:aff:h4"] == aff.TTL_SECONDS
+        assert fake_rc.field("h4") == "9"
+        aff._local.clear()  # answers below come from Redis
         assert asyncio.run(aff.lookup(["h1", "h2", "h3", "h4", "h5"])) == 9   # longest earlier prefix
         assert asyncio.run(aff.lookup(["h1", "h2", "h3"])) == 7
         assert asyncio.run(aff.lookup(["x"])) is None
         assert asyncio.run(aff.lookup([])) is None
 
     def test_malformed_value_skipped(self, fake_rc):
-        fake_rc.store["mr:aff:h2"] = "not-a-number"
-        fake_rc.store["mr:aff:h1"] = "3"
+        current = rc._aff_bucket_keys()[0]
+        fake_rc.hashes[current] = {"h2": "not-a-number", "h1": "3"}
         aff._local.clear()
         assert asyncio.run(aff.lookup(["h1", "h2"])) == 3
 
@@ -364,15 +440,32 @@ class TestMemory:
 
 
 class TestRedisHelpers:
-    def test_key_shape_and_ttl(self, fake_rc):
-        assert asyncio.run(rc.set_affinity("abc", 12, 1200)) is True
-        assert fake_rc.store == {"mr:aff:abc": "12"} and fake_rc.ttls == {"mr:aff:abc": 1200}
+    def test_bucketed_hashes_and_expiry(self, fake_rc):
+        assert asyncio.run(rc.set_affinity("abc", 12)) is True
+        current = rc._aff_bucket_keys()[0]
+        assert fake_rc.hashes == {current: {"abc": "12"}}
+        assert current.startswith("mr:aff:")
+        # the bucket outlives the read window, so an entry lives 20 to 30 minutes
+        assert fake_rc.ttls[current] > rc._AFF_BUCKET_SECONDS * rc._AFF_BUCKETS
         assert asyncio.run(rc.get_affinity(["zzz", "abc"])) == [None, "12"]
         assert asyncio.run(rc.get_affinity([])) == []
 
+    def test_reads_older_buckets_newest_wins(self, fake_rc):
+        newest, middle, oldest = rc._aff_bucket_keys()
+        fake_rc.hashes[oldest] = {"a": "1", "b": "1"}
+        fake_rc.hashes[middle] = {"b": "2"}
+        fake_rc.hashes[newest] = {"c": "3"}
+        assert asyncio.run(rc.get_affinity(["a", "b", "c", "d"])) == ["1", "2", "3", None]
+
+    def test_bucket_keys_roll_over(self):
+        t = 1_000_000 * rc._AFF_BUCKET_SECONDS
+        assert rc._aff_bucket_keys(t)[1] == rc._aff_bucket_keys(t - rc._AFF_BUCKET_SECONDS)[0]
+        assert len(set(rc._aff_bucket_keys(t))) == rc._AFF_BUCKETS
+        assert rc.AFFINITY_RETENTION_SECONDS >= aff.TTL_SECONDS  # local memory never outlives Redis
+
     def test_unavailable_fails_open(self, no_redis):
         assert asyncio.run(rc.get_affinity(["a"])) is None
-        assert asyncio.run(rc.set_affinity("a", 1, 10)) is False
+        assert asyncio.run(rc.set_affinity("a", 1)) is False
 
     def test_errors_fail_open_and_trip_the_shared_breaker(self, monkeypatch):
         monkeypatch.setattr(rc, "_redis", RaisingRedis())
@@ -381,11 +474,16 @@ class TestRedisHelpers:
         assert asyncio.run(rc.get_affinity(["a"])) is None
         assert rc._adm_down_until > time.monotonic()   # admission helpers skip Redis too
         monkeypatch.setattr(rc, "_adm_down_until", 0.0)
-        assert asyncio.run(rc.set_affinity("a", 1, 10)) is False
+        assert asyncio.run(rc.set_affinity("a", 1)) is False
         assert rc._adm_down_until > time.monotonic()
 
-    def test_affinity_keys_invisible_to_admission_snapshot(self):
-        assert not "mr:aff:x".startswith(rc._ADM_KEY_PREFIX)
+    def test_constant_keyspace_for_the_admission_scan(self, fake_rc):
+        # thousands of conversations add no keys beyond the bucket hashes,
+        # which the admission snapshot's SCAN would otherwise have to walk
+        for i in range(2000):
+            asyncio.run(rc.set_affinity(f"h{i}", i % 3))
+        assert len(fake_rc.hashes) <= 2  # one bucket, two if the test straddles a boundary
+        assert not any(k.startswith(rc._ADM_KEY_PREFIX) for k in fake_rc.hashes)
 
 
 # ===================================================================
@@ -517,31 +615,53 @@ class TestRouteJob:
         t1, _ = _turns()
         job = _chat_job(t1)
         d = _route(env, job)
-        env.stub.set_affinity.assert_awaited_once_with(job.prefix_hashes[-1], d.backend.id, env.a.TTL_SECONDS)
+        env.stub.set_affinity.assert_awaited_once_with(job.prefix_hashes[-1], d.backend.id)
 
-    @pytest.mark.parametrize("case", ["off", "small", "single_backend", "no_hasher", "all_full"])
+    @pytest.mark.parametrize("case", ["off", "small", "no_hasher", "all_full"])
     def test_untouched_and_never_hashes(self, env, case):
         t1, _ = _turns()
         job = _chat_job(t1)
-        backends = env.backends
+        hasher = job.prefix_hasher
         if case == "off":
             env.config["value"] = env.a.AffinityConfig(enabled=False)
         elif case == "small":
             job.estimated_prompt_tokens = 7999
-        elif case == "single_backend":
-            backends = backends[:1]
         elif case == "no_hasher":
-            job.prefix_hasher = None
+            job.prefix_hasher = hasher = None
         elif case == "all_full":
             env.router.scorer = FixedScorer([_bscore(1, -1), _bscore(2, -1)])
-        d = asyncio.run(env.router.route_job(job, backends, {}))
+        d = asyncio.run(env.router.route_job(job, env.backends, {}))
         assert d.affinity is None
-        if case != "no_hasher":
-            job.prefix_hasher.assert_not_called()
+        if hasher is not None:
+            hasher.assert_not_called()
         env.stub.get_affinity.assert_not_awaited()
         env.stub.set_affinity.assert_not_awaited()
         if case != "all_full":
             assert d.backend.id == 1
+        if case in ("off", "small"):
+            assert job.prefix_hasher is None  # the messages are released at once
+        if case == "all_full":
+            assert job.prefix_hasher is hasher  # kept: affinity decides when capacity frees
+
+    def test_single_backend_remembers_without_lookup(self, env):
+        t1, _ = _turns()
+        job = _chat_job(t1)
+        d = asyncio.run(env.router.route_job(job, env.backends[:1], {}))
+        assert d.backend.id == 1 and d.affinity is None
+        env.stub.get_affinity.assert_not_awaited()
+        env.stub.set_affinity.assert_awaited_once_with(job.prefix_hashes[-1], 1)
+
+    def test_turns_served_while_a_backend_was_down_are_followed_after_it_returns(self, env):
+        t1, t2 = _turns()
+        t3 = t2 + [_tool_call_turn("c2"), _tool_result("c2")]
+        # turn 1 on backend 1
+        assert _route(env, _chat_job(t1)).backend.id == 1
+        # backend 1 restarts: turn 2 can only go to backend 2
+        d2 = asyncio.run(env.router.route_job(_chat_job(t2), env.backends[1:], {}))
+        assert d2.backend.id == 2
+        # backend 1 is back and scores higher; turn 3 follows turn 2 to backend 2
+        d3 = _route(env, _chat_job(t3))
+        assert d3.backend.id == 2 and d3.affinity == env.a.HIT
 
     def test_affinity_error_never_fails_routing(self, env, monkeypatch):
         t1, _ = _turns()
@@ -592,6 +712,85 @@ class TestJobCreation:
         by_name = {f.name: f for f in fields(queue.Job)}
         for name in ("prefix_hasher", "prefix_hashes"):
             assert by_name[name].repr is False and by_name[name].compare is False
+
+
+# ===================================================================
+# Queue release: finished jobs (and the messages a hasher holds) are freed
+# ===================================================================
+
+
+class TestQueueRelease:
+    @pytest.fixture
+    def q(self):
+        queue = _spec_load("mr2_queue_release", _CORE_DIR / "scheduler" / "queue.py")
+        return queue
+
+    def _job(self, q, rid, priority=0.0, payload=None):
+        job = q.Job(request_id=rid, user_id=1, api_key_id=1, model="m", modality=q.JobModality.CHAT, priority=priority)
+        if payload is not None:
+            job.prefix_hasher = lambda payload=payload: payload  # stands in for the messages
+        return job
+
+    def test_cancel_removes_the_job_from_the_heap(self, q):
+        rq = q.RequestQueue()
+
+        async def run():
+            for i in range(50):
+                await rq.enqueue(self._job(q, f"r{i}", payload=[i]))
+            for i in range(50):
+                assert await rq.cancel_job(f"r{i}")
+            return rq
+
+        asyncio.run(run())
+        assert rq._global_queue == [] and rq._job_map == {}
+
+    def test_finished_jobs_are_garbage_collected(self, q):
+        import gc
+        import weakref
+        rq = q.RequestQueue()
+
+        class Payload:
+            pass
+
+        refs = []
+
+        async def run():
+            for i in range(5):
+                p = Payload()
+                refs.append(weakref.ref(p))
+                await rq.enqueue(self._job(q, f"r{i}", payload=p))
+                del p
+            for i in range(5):
+                await rq.cancel_job(f"r{i}")
+
+        asyncio.run(run())
+        gc.collect()
+        assert all(r() is None for r in refs)
+
+    def test_order_kept_after_removing_from_the_middle(self, q):
+        rq = q.RequestQueue()
+
+        async def run():
+            for i, prio in enumerate([5, 1, 9, 3, 7, 2]):
+                await rq.enqueue(self._job(q, f"r{i}", priority=prio))
+            await rq.cancel_job("r2")   # priority 9
+            await rq.cancel_job("r5")   # priority 2
+            out = []
+            while (job := await rq.dequeue()) is not None:
+                out.append(job.priority)
+            return out
+
+        assert asyncio.run(run()) == [7, 5, 3, 1]
+
+    def test_cancel_unknown_or_twice(self, q):
+        rq = q.RequestQueue()
+
+        async def run():
+            await rq.enqueue(self._job(q, "a"))
+            return await rq.cancel_job("zzz"), await rq.cancel_job("a"), await rq.cancel_job("a")
+
+        assert asyncio.run(run()) == (False, True, False)
+        assert rq._global_queue == []
 
 
 # ===================================================================
