@@ -219,7 +219,8 @@ class VLLMOutTranslator:
 
         # Only K3 needs it (the same family rule as its reasoning controls);
         # every other template keeps the messages exactly as before.
-        if profile_for(canonical.model).family == "kimi-k3":
+        is_kimi_k3 = profile_for(canonical.model).family.startswith("kimi-k3")
+        if is_kimi_k3:
             name_tool_results(messages)
 
         payload: Dict[str, Any] = {
@@ -270,6 +271,11 @@ class VLLMOutTranslator:
             else:
                 # Qwen-style boolean → vLLM chat_template_kwargs
                 template_kwargs["enable_thinking"] = canonical.think
+                if is_kimi_k3:
+                    # K3's template reads its own `thinking` key BEFORE
+                    # enable_thinking, so a client-sent one would overrule
+                    # the gateway's decision (e.g. K3.1 Pro's never-off).
+                    template_kwargs.pop("thinking", None)
         if template_kwargs:
             payload["chat_template_kwargs"] = template_kwargs
         if canonical.n != 1:

@@ -140,6 +140,65 @@ class TestProfiles:
         off = payload(False, None)
         assert "reasoning_effort" not in off and off["chat_template_kwargs"] == {"enable_thinking": False}
 
+    # --- Kimi K3.1 Pro: thinking never off (it reasons inside the answer) ---
+
+    def test_kimi_k31_profile(self):
+        k31 = R.profile_for("moonshotai/kimi-k3.1-pro")
+        assert k31.family == "kimi-k3.1" and not k31.toggleable and k31.off_level == "low"
+        assert k31.levels == ("low", "high", "max") and k31.default_level == "max"
+        for name in ("moonshotai/Kimi-K3.1-Pro", "Kimi_K3.1-Pro-NVFP4", "kimi-k3.1-pro:latest"):
+            assert R.profile_for(name).family == "kimi-k3.1", name
+        # K3 itself keeps its working off switch.
+        assert R.profile_for("moonshotai/kimi-k3").family == "kimi-k3"
+        # The catalog tells clients there is no switch.
+        assert k31.describe()["toggleable"] is False
+        for lvl in R.GATEWAY_LEVELS:
+            assert k31.native_level(lvl) in k31.levels, lvl
+
+    def test_kimi_k31_resolution(self):
+        k31 = R.profile_for("moonshotai/kimi-k3.1-pro")
+        low = R.ResolvedReasoning(enabled=True, effort="low")
+        # Nothing said, off asked for in any spelling: thinking on at low.
+        assert R.resolve_reasoning(None, None, k31) == low
+        assert R.resolve_reasoning(False, None, k31) == low
+        assert R.resolve_reasoning(False, "high", k31) == low
+        assert R.resolve_reasoning(None, "none", k31) == low
+        assert R.resolve_reasoning("false", None, k31) == low
+        # Levels behave as on K3, with the switch set on explicitly.
+        assert R.resolve_reasoning(True, None, k31) == R.ResolvedReasoning(enabled=True, effort="high")
+        assert R.resolve_reasoning(None, "low", k31) == low
+        assert R.resolve_reasoning(None, "max", k31) == R.ResolvedReasoning(enabled=True, effort="max")
+        assert R.resolve_reasoning(True, None, k31, default_effort=None) == R.ResolvedReasoning(enabled=True)
+        # Fleet policy "on by default": the model's own default, nothing sent.
+        assert R.resolve_reasoning(None, None, k31, off_by_default=False) == R.ResolvedReasoning(enabled=None)
+
+    def test_kimi_k31_request_as_vllm_reads_it(self):
+        from backend.app.core.translators.vllm_out import VLLMOutTranslator
+
+        def payload(ctk=None):
+            k31 = R.profile_for("moonshotai/kimi-k3.1-pro")
+            resolved = R.resolve_reasoning(None, None, k31)
+            req = CanonicalChatRequest(model="moonshotai/kimi-k3.1-pro",
+                                       messages=[CanonicalMessage(role=MessageRole.USER, content="hi")],
+                                       think=resolved.enabled, reasoning_effort=resolved.effort,
+                                       chat_template_kwargs=ctk)
+            return VLLMOutTranslator.translate_chat_request(req)
+
+        p = payload()
+        assert p["reasoning_effort"] == "low" and p["chat_template_kwargs"] == {"enable_thinking": True}
+        # K3's template reads `thinking` before enable_thinking: a client's
+        # `thinking: false` must not switch it back off. Other keys stay.
+        p = payload({"thinking": False, "other": 1})
+        assert p["chat_template_kwargs"] == {"other": 1, "enable_thinking": True}
+
+    def test_thinking_key_passes_through_on_other_families(self):
+        from backend.app.core.translators.vllm_out import VLLMOutTranslator
+        req = CanonicalChatRequest(model="qwen/qwen3.8-27b",
+                                   messages=[CanonicalMessage(role=MessageRole.USER, content="hi")],
+                                   think=False, chat_template_kwargs={"thinking": True})
+        assert VLLMOutTranslator.translate_chat_request(req)["chat_template_kwargs"] == {
+            "thinking": True, "enable_thinking": False}
+
     def test_native_max_is_accepted_everywhere(self):
         # The chat page sends GLM's native "max" back; it must validate and
         # mean the top gateway level on every family (2.9.82 hotfix).
