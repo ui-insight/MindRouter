@@ -1909,9 +1909,12 @@ document.addEventListener('mr-theme-changed', function(e) {
                     effortSelect.appendChild(opt);
                 }
                 // Keep the user's pick when the new model has it; otherwise
-                // the model's own default, else the middle of its range.
+                // what the gateway uses for "off" on a model that cannot
+                // switch off (Kimi K3.1 Pro: low), else the model's own
+                // default, else the middle of its range.
                 const wanted = levels.includes(previous) ? previous
-                    : (levels.includes(rp.default_level) ? rp.default_level : levels[Math.floor(levels.length / 2)]);
+                    : (levels.includes(rp.off_level) ? rp.off_level
+                    : (levels.includes(rp.default_level) ? rp.default_level : levels[Math.floor(levels.length / 2)]));
                 effortSelect.value = wanted;
             }
             // A level only matters while thinking is on.

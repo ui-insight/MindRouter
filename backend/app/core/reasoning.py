@@ -12,7 +12,9 @@ Qwen3.8 takes ``low``/``medium``/``xhigh`` and defaults to ``xhigh``, the most
 expensive level, when thinking is on and no level is given; Qwen4 takes
 ``low``/``high``/``xhigh``, defaults to ``high`` and rejects ``medium``;
 GLM-5.3 takes ``low``/``high``/``max`` and, like gpt-oss, cannot switch off;
-Kimi K3 takes the same three names but does have an off switch; Qwen3.5/3.6,
+Kimi K3 takes the same three names but does have an off switch (Kimi K3.1
+Pro's template has it too, but the model reasons anyway, so it is never sent
+off); Qwen3.5/3.6,
 Gemma 4, Nemotron and MiMo have an on/off switch and no levels.  Forwarding a client's
 level name verbatim therefore produced a vLLM 400 whenever the client and the
 model disagreed (``high`` on Qwen3.8, ``xhigh`` on gpt-oss), and a bare
@@ -106,6 +108,12 @@ class ReasoningProfile:
     translates every gateway level to a native one (empty when there are no
     levels).  ``default_level`` is what the MODEL does when thinking is on and
     no level is sent, which is what the gateway default setting overrides.
+
+    ``off_level`` is for a model whose template has an off switch the model
+    does not honour: asked not to think, it reasons anyway, inside the answer.
+    For such a model "off" (asked for, or the fleet default) is never sent;
+    thinking stays on at this native level instead, so the reasoning arrives
+    in its own field.
     """
 
     family: str
@@ -113,6 +121,7 @@ class ReasoningProfile:
     levels: Tuple[str, ...] = ()
     default_level: Optional[str] = None
     level_map: Dict[str, str] = field(default_factory=dict)
+    off_level: Optional[str] = None
 
     @property
     def has_levels(self) -> bool:
@@ -126,13 +135,18 @@ class ReasoningProfile:
 
     def describe(self) -> Dict[str, object]:
         """The catalog descriptor exposed on /v1/models."""
-        return {
+        d: Dict[str, object] = {
             "family": self.family,
             "toggleable": self.toggleable,
             "levels": list(self.levels),
             "default_level": self.default_level,
             "accepts": list(GATEWAY_LEVELS) + sorted(LEVEL_ALIASES),
         }
+        if self.off_level:
+            # What "off" (and saying nothing) gets: the chat page starts here
+            # rather than at default_level, which is the model's priciest.
+            d["off_level"] = self.off_level
+        return d
 
 
 # --- family table ----------------------------------------------------------
@@ -233,6 +247,23 @@ _KIMI_K3 = ReasoningProfile(
 )
 
 
+# Kimi K3.1 Pro: K3's template and levels, but the off switch does not hold.
+# With thinking off the prompt opens the answer channel, and K3.1 Pro often
+# reasons there anyway, then writes the think-close marker and an answer;
+# clients see the reasoning as part of the answer (OpenCode, 2026-12-08;
+# measured by SGLang against the official API too). Moonshot documents that
+# K3.1 Pro "always thinks" and its API refuses disabled thinking. So "off"
+# becomes the cheapest level, ``low``, and the catalog reports no switch.
+_KIMI_K31 = ReasoningProfile(
+    family="kimi-k3.1",
+    toggleable=False,
+    levels=_KIMI_K3.levels,
+    default_level=_KIMI_K3.default_level,
+    level_map={**_KIMI_K3.level_map, "none": "low"},
+    off_level="low",
+)
+
+
 def _toggle_only(family: str) -> ReasoningProfile:
     return ReasoningProfile(family=family, toggleable=True)
 
@@ -255,7 +286,9 @@ _NAME_RULES: Tuple[Tuple[str, ReasoningProfile], ...] = (
     ("glm5", _GLM5),
     # MiMo-V2.6 (Xiaomi): ChatML-style ``enable_thinking`` switch, no levels.
     ("mimo", _toggle_only("mimo")),
-    # Only K3: earlier Kimi models have different templates.
+    # Only K3: earlier Kimi models have different templates. K3.1 first.
+    ("kimi-k3.1", _KIMI_K31),
+    ("kimi_k3.1", _KIMI_K31),
     ("kimi-k3", _KIMI_K3),
     ("kimi_k3", _KIMI_K3),
 )
@@ -353,6 +386,9 @@ def resolve_reasoning(
 
     wants_off = think is False or level == "none"
     if wants_off:
+        if profile.off_level:
+            # Off does not hold on this model: cheapest thinking, switch on.
+            return ResolvedReasoning(enabled=True, effort=profile.off_level)
         if profile.toggleable:
             return ResolvedReasoning(enabled=False)
         # Cannot switch off: ask for the cheapest thinking instead.
@@ -360,11 +396,15 @@ def resolve_reasoning(
 
     wants_on = think is True or level is not None
     if not wants_on:
+        if off_by_default and profile.off_level:
+            return ResolvedReasoning(enabled=True, effort=profile.off_level)
         if off_by_default and profile.toggleable:
             return ResolvedReasoning(enabled=False)
         return ResolvedReasoning(enabled=None)
 
-    enabled: Optional[bool] = True if profile.toggleable else None
+    # A model with an off_level still has the template switch; set it on
+    # explicitly so nothing upstream can leave it off.
+    enabled: Optional[bool] = True if (profile.toggleable or profile.off_level) else None
     if not profile.has_levels:
         return ResolvedReasoning(enabled=enabled, ignored_effort=level)
 
