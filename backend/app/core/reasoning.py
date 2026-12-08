@@ -135,13 +135,18 @@ class ReasoningProfile:
 
     def describe(self) -> Dict[str, object]:
         """The catalog descriptor exposed on /v1/models."""
-        return {
+        d: Dict[str, object] = {
             "family": self.family,
             "toggleable": self.toggleable,
             "levels": list(self.levels),
             "default_level": self.default_level,
             "accepts": list(GATEWAY_LEVELS) + sorted(LEVEL_ALIASES),
         }
+        if self.off_level:
+            # What "off" (and saying nothing) gets: the chat page starts here
+            # rather than at default_level, which is the model's priciest.
+            d["off_level"] = self.off_level
+        return d
 
 
 # --- family table ----------------------------------------------------------

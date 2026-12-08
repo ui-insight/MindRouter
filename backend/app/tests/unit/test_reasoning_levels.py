@@ -150,8 +150,12 @@ class TestProfiles:
             assert R.profile_for(name).family == "kimi-k3.1", name
         # K3 itself keeps its working off switch.
         assert R.profile_for("moonshotai/kimi-k3").family == "kimi-k3"
-        # The catalog tells clients there is no switch.
-        assert k31.describe()["toggleable"] is False
+        # The catalog tells clients there is no switch, and where "off" lands
+        # (the chat page starts there instead of at max).
+        d = k31.describe()
+        assert d["toggleable"] is False and d["off_level"] == "low" and d["default_level"] == "max"
+        # Only such models carry the key; every other descriptor is unchanged.
+        assert "off_level" not in R.profile_for("moonshotai/kimi-k3").describe()
         for lvl in R.GATEWAY_LEVELS:
             assert k31.native_level(lvl) in k31.levels, lvl
 
