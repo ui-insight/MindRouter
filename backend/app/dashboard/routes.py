@@ -6489,13 +6489,10 @@ async def admin_settings_post(
                 url="/admin/settings?error=" + quote_plus("Sampling policy: " + "; ".join(errors)[:300]),
                 status_code=302,
             )
-        value = {
-            name: {k: v for k, v in (("min_temperature", pol.min_temperature), ("max_tokens", pol.max_tokens)) if v is not None}
-            for name, pol in policies.items()
-        }
+        value = {name: pol.to_config() for name, pol in policies.items()}
         await crud.set_config(
             db, _SAMPLING_KEY, value,
-            description="Per-model sampling floor (min_temperature) and max_tokens cap applied at the gateway",
+            description="Per-model sampling defaults (temperature, top_p), floor (min_temperature) and max_tokens cap applied at the gateway",
         )
         await crud.log_admin_action(
             db, user_id=user_id, action="settings.set_sampling_policies",

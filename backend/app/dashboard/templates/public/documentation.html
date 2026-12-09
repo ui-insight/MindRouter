@@ -615,6 +615,7 @@ max_tokens    = min(requested_max_tokens, remaining, 65536)</code></pre>
                     <li><code>family</code> &mdash; model family (e.g. "llama", "qwen2")</li>
                     <li><code>capabilities.thinking</code> &mdash; whether the model supports thinking/reasoning mode</li>
                     <li><code>capabilities.tools</code> &mdash; whether the model supports tool/function calling</li>
+                    <li><code>sampling</code>: what MindRouter applies to this model's sampling. <code>default_temperature</code> and <code>default_top_p</code> are sent when a request leaves them out; <code>min_temperature</code> raises a lower requested temperature; <code>max_tokens</code> caps the output length. <code>null</code> means MindRouter does not set it and the model server's own default applies. A request's own <code>temperature</code> / <code>top_p</code> always win over the defaults. For reproducible work, send both explicitly and record what you sent.</li>
                 </ul>
                 <p>Configured <a href="#api-reference">aliases</a> are appended to the same <code>data</code> list. An alias entry inherits its target's metadata and adds <code>"is_alias": true</code> and <code>"alias_target"</code>.</p>
 
@@ -1119,6 +1120,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                     <li>Vision input via <code>input_image</code> parts (data URIs and https URLs)</li>
                     <li><code>truncation: "auto"</code> &mdash; on context overflow, the oldest conversation turns are dropped server-side (tool-call pairs kept intact; system messages and the newest turn always preserved) instead of failing with a context-length error</li>
                     <li>Parameters: <code>max_output_tokens</code>, <code>max_tool_calls</code>, <code>temperature</code>, <code>top_p</code>, <code>stream</code></li>
+                    <li>The Response object's <code>temperature</code> and <code>top_p</code> are the values the model runs at: yours if you sent them, otherwise the model's MindRouter default (see <code>sampling</code> on <code>/v1/models</code>), or <code>null</code> when the model server's own default applies. They are not OpenAI's 1.0 defaults.</li>
                 </ul>
 
                 <h5>Hosted Web Search</h5>
