@@ -576,6 +576,11 @@ class CanonicalModelInfo(BaseModel):
     # ReasoningProfile.describe): toggleable, native levels, default level.
     reasoning: Optional[Dict[str, Any]] = None
 
+    # Gateway sampling for this model (core/sampling_policy.py
+    # SamplingPolicy.describe): default_temperature, default_top_p,
+    # min_temperature, max_tokens; None = the model server decides.
+    sampling: Optional[Dict[str, Any]] = None
+
     # Alias info
     is_alias: Optional[bool] = None
     alias_target: Optional[str] = None

@@ -437,18 +437,31 @@ async def _get_sampling_policies() -> dict:
     return policies
 
 
+async def get_sampling_policy(model_name: Optional[str]):
+    """The admin sampling policy that applies to a (resolved) model, or None."""
+    from backend.app.core.sampling_policy import policy_for
+    policies = await _get_sampling_policies()
+    return policy_for(policies, model_name) if policies else None
+
+
 async def apply_sampling_policy(request, model_name: str) -> None:
-    """Clamp temperature / max_tokens to the model's admin policy, if any.
+    """Apply the model's admin sampling policy, if any: fill the temperature /
+    top_p defaults the client left out, then clamp temperature / max_tokens.
 
     Runs right after apply_reasoning_policy on every attempt, so it covers
-    chat, completions, Responses and Anthropic requests alike. Logged, never
-    rejected: the client gets its answer at the clamped values.
+    chat, completions, Responses and Anthropic requests alike, and a fallback
+    to another model gets that model's defaults. Logged, never rejected: the
+    client gets its answer at the clamped values.
     """
-    from backend.app.core.sampling_policy import apply_policy, policy_for
-    policies = await _get_sampling_policies()
-    if not policies:
+    from backend.app.core.sampling_policy import apply_policy, fill_defaults
+    policy = await get_sampling_policy(model_name)
+    if policy is None:
         return
-    changes = apply_policy(request, policy_for(policies, model_name))
+    filled = fill_defaults(request, policy)
+    if filled:
+        # Routine (every request that omits them): debug, not info.
+        logger.debug("sampling_defaults_applied", model=model_name, **filled)
+    changes = apply_policy(request, policy)
     if changes:
         logger.info(
             "sampling_policy_applied", model=model_name,

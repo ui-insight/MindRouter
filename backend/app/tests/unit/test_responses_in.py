@@ -730,8 +730,10 @@ class TestResponsesFormatResponse:
         assert snap["parallel_tool_calls"] is True
         assert snap["store"] is True
         assert snap["truncation"] == "disabled"
-        assert snap["temperature"] == 1.0
-        assert snap["top_p"] == 1.0
+        # Not OpenAI's 1.0 / 1.0: unknown until the route resolves the
+        # model's sampling policy (test_sampling_policy.TestResponsesEcho).
+        assert snap["temperature"] is None
+        assert snap["top_p"] is None
         assert snap["text"] == {"format": {"type": "text"}}
         assert snap["tool_choice"] == "auto"
         assert snap["tools"] == []
