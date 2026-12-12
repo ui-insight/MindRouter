@@ -29,6 +29,7 @@ Interactive API docs are also available at `/docs` (Swagger UI) and `/redoc` (Re
 - **Unified API Gateway**: OpenAI-compatible `/v1/*` (including the Responses API `/v1/responses`), Ollama `/api/*`, and Anthropic `/anthropic/v1/*` endpoints
 - **API Dialect Translation**: Automatic translation between Ollama and vLLM formats
 - **Fair-Share Scheduling**: Weighted Deficit Round Robin with burst credits
+- **Cache-Aware Backend Selection**: long conversations and agent sessions stay on the backend that already holds their prompt in its prefix cache, so each turn prefills only its new tokens; load balancing takes over when that backend is down, full or much busier (Admin → Settings → Conversation Affinity, off by default)
 - **Multi-Modal Support**: Text, embeddings, and vision-language models
 - **Image Generation**: Text-to-image and image-to-image / reference edit via `/v1/images/generations` and `/v1/images/edits` (diffusion backends; per-account enablement)
 - **Video Generation**: Asynchronous text-to-video with keyframe conditioning via `/v1/videos` (per-account enablement, per-user storage quota)
@@ -495,6 +496,7 @@ MindRouter implements **Weighted Deficit Round Robin (WDRR)** for fair resource 
 2. **Deficit Counters**: Track service debt per user
 3. **Burst Credits**: Allow full cluster use when idle
 4. **Backend Scoring**: Model residency, GPU utilization, queue depth
+5. **Cache-Aware Routing**: a long conversation's next turn goes back to the backend holding its prompt in its prefix cache, unless that backend has too many extra requests in flight (off by default)
 
 See [docs/scheduler.md](docs/scheduler.md) for detailed algorithm specification.
 
