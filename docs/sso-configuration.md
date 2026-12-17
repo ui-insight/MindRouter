@@ -90,6 +90,20 @@ maps to the user's role (`students`→STUDENT, `faculty`→FACULTY, `staff`→ST
 `admin`→ADMIN). Graph `department` and `officeLocation` populate the user's
 department/college fields.
 
+**Group mapping via application roles** (Azure-only, optional): set
+`AZURE_AD_APP_ROLE_GROUP_MAP` to `"role1=group1;role2=group2"` (pairs separated
+by `;`, role and group by `=`; both sides trimmed and lowercased). When
+MindRouter's own app registration defines **App Roles** and the user is
+assigned one, Entra emits a `roles` claim on the id_token; MindRouter matches
+it against the configured keys — **exactly**, case-insensitively, first match
+wins — and the mapped group beats `jobTitle`. When the variable is unset, or no
+role matches, classification falls back to the `jobTitle` rules above and then
+the default group, so this is strictly additive. Role names are arbitrary
+strings the operator defines in Entra, unlike `jobTitle` text, so exact
+matching (not substring guessing) is the safe default. The same precedence
+applies when reclassifying an unclassified account (e.g. one provisioned by a
+registered app) on the user's first direct sign-in.
+
 ---
 
 ## Google
@@ -544,7 +558,16 @@ Behavior enforced by the shared framework (see `sso/base.py`, `sso/oidc.py`,
   trusted. The claim is normalized, so string forms (`"false"`, `"0"`) do not
   pass.
 - **CSRF state** is a signed, timed token (10 min) round-tripped through an
-  HttpOnly cookie, checked on every OIDC callback.
+  HttpOnly cookie, checked on every OIDC callback. The state cookie is always
+  `SameSite=None; Secure` (regardless of `SESSION_COOKIE_SAMESITE`), because
+  the IdP's return hop to the callback is cross-site: a `Lax` state cookie is
+  withheld when the IdP returns via a non-GET (form_post / SAML HTTP-POST
+  binding) or sits behind an SSO intermediary (ADFS, CAS), which fails state
+  validation and bounces the user back to `/login`. Consequence: SSO requires
+  HTTPS (a `Secure` cookie is never stored over plain http). Keep
+  `SESSION_COOKIE_SAMESITE=Lax` on the session cookie too — `Strict` breaks
+  SSO because the IdP's 302 redirect to the dashboard is a cross-site hop that
+  browsers do not send `Strict` cookies on.
 - **SAML is SP-initiated only.** The ACS requires a signed `saml_request_id`
   cookie from `/login/saml` and requires the response's `InResponseTo` to echo
   that AuthnRequest ID, so unsolicited IdP-initiated POSTs to the ACS are

@@ -339,6 +339,7 @@ class BackendRegistry:
         gpu_type: Optional[str] = None,
         node_id: Optional[int] = None,
         gpu_indices: Optional[list] = None,
+        api_key: Optional[str] = None,
         db: Optional[AsyncSession] = None,
     ) -> Backend:
         """
@@ -371,6 +372,7 @@ class BackendRegistry:
                     gpu_type=gpu_type,
                     node_id=node_id,
                     gpu_indices=gpu_indices,
+                    api_key=api_key,
                 )
             else:
                 async with get_async_db_context() as db_session:
@@ -384,6 +386,7 @@ class BackendRegistry:
                         gpu_type=gpu_type,
                         node_id=node_id,
                         gpu_indices=gpu_indices,
+                        api_key=api_key,
                     )
 
             # Create adapter
@@ -833,6 +836,7 @@ class BackendRegistry:
                 stub = _Stub()
                 stub.url = new_url
                 stub.engine = new_engine
+                stub.api_key = backend.api_key
                 self._adapters[backend_id] = self._create_adapter(stub)
 
             # Reconcile node-backend mapping if node_id changed
@@ -1067,23 +1071,26 @@ class BackendRegistry:
     def _create_adapter(self, backend: Backend) -> OllamaAdapter | VLLMAdapter | DlpAdapter | DecisionAdapter:
         """Create the appropriate adapter for a backend."""
         timeout = self._settings.backend_health_timeout
+        # Outbound credential for external OpenAI-compatible providers
+        # (backend.api_key, migration 099). Empty = no Authorization header.
+        api_key = getattr(backend, "api_key", "") or ""
 
         if backend.engine == BackendEngine.OLLAMA:
-            return OllamaAdapter(backend.url, timeout=timeout)
+            return OllamaAdapter(backend.url, timeout=timeout, api_key=api_key)
         elif backend.engine == BackendEngine.DLP:
             # The DLP (GLiNER) scan service probes /healthz (not /health) and
             # deliberately discovers ZERO models, so it stays out of routing
             # and the model catalog while remaining a fleet member for status.
-            return DlpAdapter(backend.url, timeout=timeout)
+            return DlpAdapter(backend.url, timeout=timeout, api_key=api_key)
         elif backend.engine in (BackendEngine.DECISION, BackendEngine.MATTING, BackendEngine.EXTRACT):
             # A System One decision server (Clef, Laya), the matting server or
             # an extraction server (Clairic): the same contract, GET /health
             # with a status word, zero models.
-            return DecisionAdapter(backend.url, timeout=timeout)
+            return DecisionAdapter(backend.url, timeout=timeout, api_key=api_key)
         else:
             # Both vLLM and diffusion backends expose OpenAI-compatible
             # /v1/models and /health endpoints, so VLLMAdapter works for both.
-            return VLLMAdapter(backend.url, timeout=timeout)
+            return VLLMAdapter(backend.url, timeout=timeout, api_key=api_key)
 
     async def _load_backends_from_db(self) -> None:
         """Load existing backends and nodes from database on startup."""

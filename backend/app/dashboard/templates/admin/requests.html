@@ -151,6 +151,14 @@
                                 <label for="review_notes_{{ req.id }}" class="form-label">Review Notes (optional)</label>
                                 <textarea class="form-control" id="review_notes_{{ req.id }}" form="approve_form_{{ req.id }}" name="review_notes" rows="2" placeholder="Optional notes..."></textarea>
                             </div>
+                            <div class="form-check mb-3">
+                                <input class="form-check-input" type="checkbox" id="allow_ghost_{{ req.id }}"
+                                       name="allow_ghost_creation" form="approve_form_{{ req.id }}">
+                                <label class="form-check-label" for="allow_ghost_{{ req.id }}">
+                                    Enable forwarded-user attribution
+                                    <span class="text-muted small">— on: the app's email header attributes each request to that user (existing account, or a new account created for an unseen address). Off: the header is ignored and requests land on the key's owner.</span>
+                                </label>
+                            </div>
                             <div class="d-flex gap-2 justify-content-end">
                                 <form id="approve_form_{{ req.id }}" method="POST" action="/admin/service-key-requests/{{ req.id }}/approve">
                                     <button type="submit" class="btn btn-success">
@@ -173,6 +181,68 @@
             {% else %}
             <div class="alert alert-info">
                 <i class="bi bi-info-circle"></i> No pending service key requests.
+            </div>
+            {% endif %}
+
+            <hr class="my-4">
+
+            <!-- Paid Key Requests -->
+            <h2 class="h4 mb-3"><i class="bi bi-credit-card me-1"></i> Paid Key Requests</h2>
+            {% if paid_key_requests %}
+            {% for req in paid_key_requests %}
+            <div class="card mb-3 border-warning">
+                <div class="card-header d-flex justify-content-between align-items-center bg-warning bg-opacity-10">
+                    <span>
+                        <strong>{{ req.user.full_name or req.user.username if req.user else 'User #' ~ req.user_id }}</strong>
+                        {% if req.user %}{% set badge_user = req.user %}{% include "admin/_user_badge.html" %}{% endif %}
+                        <span class="badge bg-warning text-dark ms-2">Paid Key</span>
+                    </span>
+                    <span class="text-muted">{{ req.created_at|localtime }}</span>
+                </div>
+                <div class="card-body">
+                    <div class="row">
+                        <div class="col-md-8">
+                            {% if req.user %}
+                            <p><strong>User:</strong> {{ req.user.username }} ({{ req.user.email }})</p>
+                            {% endif %}
+                            <p><strong>Key:</strong> <code>{{ req.api_key.key_prefix }}...</code> ({{ req.api_key.name }})</p>
+                            <p><strong>Billing Account Code:</strong> <code>{{ req.billing_account_code }}</code></p>
+                            {% if req.notes %}
+                            <p><strong>Notes:</strong></p>
+                            <blockquote class="blockquote bg-body-secondary p-3 rounded">
+                                {{ req.notes }}
+                            </blockquote>
+                            {% endif %}
+                            <p class="text-muted small">Verify the billing account code exists in your records before approving. Approving makes this key usable on paid models.</p>
+                        </div>
+                        {% if not is_read_only %}
+                        <div class="col-md-4">
+                            <div class="mb-3">
+                                <label for="paid_review_notes_{{ req.id }}" class="form-label">Review Notes (optional)</label>
+                                <textarea class="form-control" id="paid_review_notes_{{ req.id }}" form="paid_approve_form_{{ req.id }}" name="review_notes" rows="2" placeholder="Optional notes..."></textarea>
+                            </div>
+                            <div class="d-flex gap-2 justify-content-end">
+                                <form id="paid_approve_form_{{ req.id }}" method="POST" action="/admin/paid-key-requests/{{ req.id }}/approve">
+                                    <button type="submit" class="btn btn-success">
+                                        <i class="bi bi-check-lg"></i> Approve
+                                    </button>
+                                </form>
+                                <form method="POST" action="/admin/paid-key-requests/{{ req.id }}/deny">
+                                    <input type="hidden" name="review_notes" value="">
+                                    <button type="submit" class="btn btn-danger" onclick="this.form.review_notes.value = document.getElementById('paid_review_notes_{{ req.id }}').value">
+                                        <i class="bi bi-x-lg"></i> Deny
+                                    </button>
+                                </form>
+                            </div>
+                        </div>
+                        {% endif %}
+                    </div>
+                </div>
+            </div>
+            {% endfor %}
+            {% else %}
+            <div class="alert alert-info">
+                <i class="bi bi-info-circle"></i> No pending paid key requests.
             </div>
             {% endif %}
         </div>

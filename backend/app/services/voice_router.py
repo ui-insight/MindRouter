@@ -76,11 +76,12 @@ async def resolve_voice_backend(db, kind: str) -> Optional[VoiceTarget]:
 
     target = await _from_registry(kind)
     if target is not None:
-        # The Backend model has no credential column, so an operator-set
-        # voice.<kind>_api_key still applies to registered backends. Without
-        # this, registering a backend would silently stop sending a key that
-        # was previously being sent — an auth failure with no obvious cause.
-        target.api_key = await _config_api_key(db, kind)
+        # The backend's own api_key (migration 099) wins when set; otherwise
+        # the operator-set voice.<kind>_api_key still applies. Without the
+        # fallback, registering a backend would silently stop sending a key
+        # that was previously being sent — an auth failure with no cause.
+        if not target.api_key:
+            target.api_key = await _config_api_key(db, kind)
         return target
 
     return await _from_config(db, kind)
@@ -126,7 +127,7 @@ async def _from_registry(kind: str) -> Optional[VoiceTarget]:
     backend = random.choice(available)
     return VoiceTarget(
         url=str(backend.url).rstrip("/"),
-        api_key=None,          # filled in by the caller from app_config
+        api_key=getattr(backend, "api_key", None),  # backend row's own key (099)
         backend_id=backend.id,
         backend_name=backend.name,
     )

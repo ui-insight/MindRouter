@@ -14,6 +14,7 @@
 
 """Database CRUD operations for MindRouter."""
 
+import decimal
 import json as _json
 import re
 from datetime import datetime, timedelta, timezone
@@ -28,6 +29,7 @@ from sqlalchemy.orm import selectinload
 from backend.app.db.models import (
     MODELLESS_ENGINES,
     AdminAuditLog,
+    AllowedDeviceApp,
     ApiKey,
     App,
     ApiKeyStatus,
@@ -38,6 +40,8 @@ from backend.app.db.models import (
     BackendStatus,
     BackendTelemetry,
     BlogPost,
+    DeviceLinkRequest,
+    DeviceLinkRequestStatus,
     DlpAlert,
     DlpSeverity,
     EmailLog,
@@ -66,6 +70,9 @@ from backend.app.db.models import (
     SchedulerDecision,
     ServiceKeyRequest,
     ServiceKeyRequestStatus,
+    PaidKeyRequest,
+    PaidKeyRequestStatus,
+    PaidUsage,
     StoredResponse,
     StoredResponseStatus,
     User,
@@ -683,9 +690,35 @@ async def delete_user(db: AsyncSession, user_id: int) -> bool:
         )
         await db.execute(delete(Conversation).where(Conversation.id.in_(capi_pks)))
 
-    # --- Service-key promotion requests ---
+    # --- Key promotion requests and device links ---
     await db.execute(
         delete(ServiceKeyRequest).where(ServiceKeyRequest.user_id == user_id)
+    )
+    await db.execute(
+        delete(PaidKeyRequest).where(PaidKeyRequest.user_id == user_id)
+    )
+    await db.execute(
+        delete(DeviceLinkRequest).where(DeviceLinkRequest.user_id == user_id)
+    )
+
+    # --- Billing ledger: the charges outlive the account ---
+    # Record who they belong to before the reference goes, so a month that is
+    # billed after the deletion still names the person.
+    owner = (
+        await db.execute(select(User.username, User.email).where(User.id == user_id))
+    ).first()
+    if owner is not None:
+        await db.execute(
+            update(PaidUsage)
+            .where(PaidUsage.user_id == user_id)
+            .values(user_id=None, billed_to=f"{owner.username} <{owner.email}>")
+        )
+    await db.execute(
+        update(PaidUsage)
+        .where(
+            PaidUsage.api_key_id.in_(select(ApiKey.id).where(ApiKey.user_id == user_id))
+        )
+        .values(api_key_id=None)
     )
 
     # --- Detach references that must survive the user ---
@@ -733,6 +766,16 @@ async def delete_user(db: AsyncSession, user_id: int) -> bool:
         update(ServiceKeyRequest)
         .where(ServiceKeyRequest.reviewed_by == user_id)
         .values(reviewed_by=None)
+    )
+    await db.execute(
+        update(PaidKeyRequest)
+        .where(PaidKeyRequest.reviewed_by == user_id)
+        .values(reviewed_by=None)
+    )
+    await db.execute(
+        update(AllowedDeviceApp)
+        .where(AllowedDeviceApp.created_by == user_id)
+        .values(created_by=None)
     )
     # Deleting the admin who registered an app must not delete the app —
     # it is shared infrastructure, and its users' keys depend on it.
@@ -1278,6 +1321,7 @@ async def count_api_key_references(db: AsyncSession, api_key_id: int) -> Dict[st
         ("conversations", Conversation, Conversation.api_key_id),
         ("video_jobs", VideoJob, VideoJob.api_key_id),
         ("mesh_jobs", MeshJob, MeshJob.api_key_id),
+        ("paid_usage", PaidUsage, PaidUsage.api_key_id),
     ):
         result = await db.execute(
             select(func.count()).select_from(model).where(column == api_key_id)
@@ -1297,6 +1341,12 @@ async def delete_api_key(db: AsyncSession, api_key_id: int) -> bool:
     """
     await db.execute(
         delete(ServiceKeyRequest).where(ServiceKeyRequest.api_key_id == api_key_id)
+    )
+    await db.execute(
+        delete(PaidKeyRequest).where(PaidKeyRequest.api_key_id == api_key_id)
+    )
+    await db.execute(
+        delete(DeviceLinkRequest).where(DeviceLinkRequest.api_key_id == api_key_id)
     )
     result = await db.execute(delete(ApiKey).where(ApiKey.id == api_key_id))
     await db.flush()
@@ -1689,6 +1739,7 @@ async def create_backend(
     gpu_type: Optional[str] = None,
     node_id: Optional[int] = None,
     gpu_indices: Optional[list] = None,
+    api_key: Optional[str] = None,
 ) -> Backend:
     """Register a new backend."""
     backend = Backend(
@@ -1700,6 +1751,7 @@ async def create_backend(
         gpu_type=gpu_type,
         node_id=node_id,
         gpu_indices=gpu_indices,
+        api_key=api_key or None,
         status=BackendStatus.UNKNOWN,
     )
     db.add(backend)
@@ -1742,6 +1794,7 @@ async def update_backend(
     priority: Optional[int] = None,
     node_id: Optional[int] = None,
     gpu_indices: Optional[list] = None,
+    api_key: Optional[str] = None,
     _clear_fields: Optional[list] = None,
 ) -> Optional[Backend]:
     """Update editable fields on a backend.
@@ -1792,6 +1845,10 @@ async def update_backend(
         backend.gpu_indices = gpu_indices
     elif "gpu_indices" in clear:
         backend.gpu_indices = None
+    if api_key is not None:
+        backend.api_key = api_key
+    elif "api_key" in clear:
+        backend.api_key = None
 
     await db.flush()
     return backend
@@ -1967,7 +2024,12 @@ async def get_backends_with_model(
         )
     )
     if modality:
-        query = query.where(Model.modality == modality)
+        # An admin-set modality_override wins over the discovery heuristic
+        # (migration 100): e.g. an Ollama-served FLUX/Klein model tagged
+        # image_generation routes to /v1/images/generations.
+        query = query.where(
+            or_(Model.modality_override == modality, Model.modality == modality)
+        )
     result = await db.execute(query.options(selectinload(Backend.models)))
     return list(result.scalars().all())
 
@@ -1989,7 +2051,10 @@ async def get_model_backend_statuses(
         Backend.engine.notin_(MODELLESS_ENGINES),
     ]
     if modality:
-        conditions.append(Model.modality == modality)
+        # Same override-wins rule as get_backends_with_model (migration 100).
+        conditions.append(
+            or_(Model.modality_override == modality, Model.modality == modality)
+        )
     result = await db.execute(
         select(Backend.status)
         .join(Model, Model.backend_id == Backend.id)
@@ -2164,6 +2229,8 @@ async def upsert_model(
         # IMAGE_GENERATION that discovery heuristics don't detect.
         if modality != Modality.CHAT or model.modality == Modality.CHAT:
             model.modality = modality
+        # modality_override is admin-set only (migration 100); discovery never
+        # touches it, and routing reads it ahead of `modality`.
         model.context_length = model.context_length_override if model.context_length_override is not None else (context_length if context_length is not None else model.context_length)
         model.model_max_context = model_max_context if model_max_context is not None else model.model_max_context
         model.supports_multimodal = effective_multimodal
@@ -2298,6 +2365,32 @@ async def set_multimodal_override_by_name(
     return len(models)
 
 
+async def set_pricing_by_name(
+    db: AsyncSession,
+    model_name: str,
+    is_paid: bool,
+    price_per_million_prompt: Optional[decimal.Decimal],
+    price_per_million_completion: Optional[decimal.Decimal],
+) -> int:
+    """Set pricing for ALL model rows with the given name.
+
+    Pricing is a property of the model NAME, not of a backend row (the same
+    convention as the capability overrides): every replica of a model carries
+    the same price, so the gate and the ledger never disagree about what a
+    model costs. ``is_paid`` plus both prices decide billability
+    (Model.is_billable); a model flagged paid with a missing price is not
+    billable and behaves as free.
+    """
+    result = await db.execute(select(Model).where(Model.name == model_name))
+    models = list(result.scalars().all())
+    for m in models:
+        m.is_paid = is_paid
+        m.price_per_million_prompt = price_per_million_prompt
+        m.price_per_million_completion = price_per_million_completion
+    await db.flush()
+    return len(models)
+
+
 async def set_thinking_override_by_name(
     db: AsyncSession, model_name: str, value: Optional[bool]
 ) -> int:
@@ -2363,6 +2456,7 @@ async def update_model_overrides_by_name(
         "quantization_override": "quantization",
         "model_format_override": "model_format",
         "parent_model_override": "parent_model",
+        "modality_override": "modality",
     }
 
     # Direct fields (admin-only, no auto-detect source)
@@ -3348,10 +3442,14 @@ async def review_service_key_request(
     reviewer_id: int,
     approved: bool,
     review_notes: Optional[str] = None,
+    allow_ghost_creation: bool = False,
 ) -> Optional[ServiceKeyRequest]:
     """Approve or deny a service key request.
 
-    If approved, promotes the associated API key to service status.
+    If approved, promotes the associated API key to service status and sets the
+    ghost-creation toggle — the whole forwarded-user attribution switch for the
+    key (on: the email header is read and the request attributed to that user;
+    off: the header is ignored and the request lands on the key's owner).
     """
     result = await db.execute(
         select(ServiceKeyRequest)
@@ -3377,6 +3475,8 @@ async def review_service_key_request(
         key.promoted_at = datetime.now(timezone.utc)
         key.promoted_by = reviewer_id
         key.expires_at = None  # Service keys never expire
+        # Ghost-creation toggle: the attribution switch for this service key.
+        key.allow_ghost_creation = bool(allow_ghost_creation)
 
     await db.flush()
     return req
@@ -3419,6 +3519,210 @@ async def count_pending_service_key_requests(db: AsyncSession) -> int:
         )
     )
     return result.scalar() or 0
+
+
+# --- Paid-key requests (migration 096) ------------------------------------
+
+
+async def create_paid_key_request(
+    db: AsyncSession,
+    api_key_id: int,
+    user_id: int,
+    billing_account_code: str,
+    notes: Optional[str] = None,
+) -> PaidKeyRequest:
+    """Create a paid-key request for a designated key."""
+    req = PaidKeyRequest(
+        api_key_id=api_key_id,
+        user_id=user_id,
+        billing_account_code=billing_account_code,
+        notes=notes,
+        status=PaidKeyRequestStatus.PENDING,
+    )
+    db.add(req)
+    await db.flush()
+    return req
+
+
+async def get_pending_paid_key_requests(db: AsyncSession) -> List[PaidKeyRequest]:
+    """Get all pending paid-key requests with eager-loaded relations."""
+    result = await db.execute(
+        select(PaidKeyRequest)
+        .where(PaidKeyRequest.status == PaidKeyRequestStatus.PENDING)
+        .options(
+            selectinload(PaidKeyRequest.api_key),
+            selectinload(PaidKeyRequest.user).selectinload(User.group),
+        )
+        .order_by(PaidKeyRequest.created_at.asc())
+    )
+    return list(result.scalars().all())
+
+
+async def get_user_paid_key_requests(db: AsyncSession, user_id: int) -> List[PaidKeyRequest]:
+    """Get all paid-key requests for a user."""
+    result = await db.execute(
+        select(PaidKeyRequest)
+        .where(PaidKeyRequest.user_id == user_id)
+        .options(selectinload(PaidKeyRequest.api_key))
+        .order_by(PaidKeyRequest.created_at.desc())
+    )
+    return list(result.scalars().all())
+
+
+async def review_paid_key_request(
+    db: AsyncSession,
+    request_id: int,
+    reviewer_id: int,
+    approved: bool,
+    review_notes: Optional[str] = None,
+) -> Optional[PaidKeyRequest]:
+    """Approve or deny a paid-key request.
+
+    If approved, marks the designated API key as paid and records the billing
+    account code, in the same transaction — the inference gate reads the
+    entitlement from the key alone, with no join to this table.
+    """
+    result = await db.execute(
+        select(PaidKeyRequest)
+        .where(PaidKeyRequest.id == request_id)
+        .options(selectinload(PaidKeyRequest.api_key))
+    )
+    req = result.scalar_one_or_none()
+    if not req:
+        return None
+
+    req.status = PaidKeyRequestStatus.APPROVED if approved else PaidKeyRequestStatus.DENIED
+    req.reviewed_by = reviewer_id
+    req.reviewed_at = datetime.now(timezone.utc)
+    req.review_notes = review_notes
+
+    if approved and req.api_key:
+        req.api_key.is_paid = True
+        req.api_key.billing_account_code = req.billing_account_code
+
+    await db.flush()
+    return req
+
+
+async def count_pending_paid_key_requests(db: AsyncSession) -> int:
+    """Count pending paid-key requests (for sidebar badge)."""
+    result = await db.execute(
+        select(func.count(PaidKeyRequest.id)).where(
+            PaidKeyRequest.status == PaidKeyRequestStatus.PENDING
+        )
+    )
+    return result.scalar() or 0
+
+
+# --- Paid-usage ledger (migration 097) ------------------------------------
+
+
+def compute_paid_cost(
+    prompt_tokens: int,
+    completion_tokens: int,
+    price_per_million_prompt,
+    price_per_million_completion,
+) -> decimal.Decimal:
+    """USD cost of one paid completion from the price snapshot.
+
+    cost = prompt/1e6 * prompt_price + completion/1e6 * completion_price.
+    Quantized to 6 decimal places (the column's scale) with ROUND_HALF_UP so
+    the stored cost matches what a finance reader would compute by hand.
+    """
+    prompt_cost = decimal.Decimal(prompt_tokens) / decimal.Decimal(1_000_000) * decimal.Decimal(price_per_million_prompt)
+    completion_cost = decimal.Decimal(completion_tokens) / decimal.Decimal(1_000_000) * decimal.Decimal(price_per_million_completion)
+    return (prompt_cost + completion_cost).quantize(
+        decimal.Decimal("0.000001"), rounding=decimal.ROUND_HALF_UP
+    )
+
+
+async def record_paid_usage(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    api_key_id: int,
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    price_per_million_prompt,
+    price_per_million_completion,
+    request_uuid: str,
+) -> PaidUsage:
+    """Write one paid-usage ledger row. Idempotent on request_uuid.
+
+    The completion path retries (deadlock retries, worker restarts); a retry
+    must not bill twice. An existing row for the same request_uuid is returned
+    unchanged rather than inserted again.
+    """
+    existing = await db.execute(
+        select(PaidUsage).where(PaidUsage.request_uuid == request_uuid)
+    )
+    existing_row = existing.scalar_one_or_none()
+    if existing_row is not None:
+        return existing_row
+
+    cost = compute_paid_cost(
+        prompt_tokens, completion_tokens,
+        price_per_million_prompt, price_per_million_completion,
+    )
+    row = PaidUsage(
+        user_id=user_id,
+        api_key_id=api_key_id,
+        model=model,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+        price_per_million_prompt=price_per_million_prompt,
+        price_per_million_completion=price_per_million_completion,
+        cost_usd=cost,
+        request_uuid=request_uuid,
+    )
+    db.add(row)
+    await db.flush()
+    return row
+
+
+async def get_paid_usage_for_period(
+    db: AsyncSession,
+    period_start: datetime,
+    period_end: datetime,
+) -> List[dict]:
+    """Aggregate paid usage for the billing report, grouped by user and model.
+
+    Returns one dict per (user, model) with token sums, request count, and the
+    summed cost — the ledger already stores cost per row, so the report sums
+    what was billed rather than recomputing from current prices. ``user_id``
+    is None for a deleted account, whose ``billed_to`` names the person.
+    """
+    result = await db.execute(
+        select(
+            PaidUsage.user_id,
+            PaidUsage.billed_to,
+            PaidUsage.model,
+            func.sum(PaidUsage.prompt_tokens).label("prompt_tokens"),
+            func.sum(PaidUsage.completion_tokens).label("completion_tokens"),
+            func.sum(PaidUsage.total_tokens).label("total_tokens"),
+            func.sum(PaidUsage.cost_usd).label("cost_usd"),
+            func.count(PaidUsage.id).label("request_count"),
+        )
+        .where(PaidUsage.created_at >= period_start)
+        .where(PaidUsage.created_at < period_end)
+        .group_by(PaidUsage.user_id, PaidUsage.billed_to, PaidUsage.model)
+        .order_by(PaidUsage.user_id, PaidUsage.billed_to, PaidUsage.model)
+    )
+    rows = []
+    for r in result.all():
+        rows.append({
+            "user_id": r.user_id,
+            "billed_to": r.billed_to,
+            "model": r.model,
+            "prompt_tokens": int(r.prompt_tokens or 0),
+            "completion_tokens": int(r.completion_tokens or 0),
+            "total_tokens": int(r.total_tokens or 0),
+            "cost_usd": r.cost_usd,
+            "request_count": int(r.request_count or 0),
+        })
+    return rows
 
 
 async def count_pending_quota_requests(db: AsyncSession) -> int:
@@ -4585,12 +4889,21 @@ def _row_to_dict(row) -> dict:
 # source and must keep these; a redacted export is for read-only oversight.
 _SECRET_TABLE_COLUMNS = {
     "users": {"password_hash"},
-    "api_keys": {"key_hash", "key_sha256"},
+    # assertion_secret_hash is the retired SHA-256 of the per-key assertion
+    # secret (migration 098); the signed-identity path was removed, but the
+    # column still exists on keys promoted before its removal and may hold a
+    # credential-shaped digest. Keep it out of an export.
+    "api_keys": {"key_hash", "key_sha256", "assertion_secret_hash"},
     # sidecar_key is a PLAINTEXT shared secret, not a hash: it authenticates
     # every GPU node's sidecar (X-Sidecar-Key) and gates /ollama/pull and
     # /ollama/delete.  Every other surface returns only `sidecar_key_set: bool`;
     # this export was the one place emitting the raw value.
     "nodes": {"sidecar_key"},
+    # backend api_key is a PLAINTEXT outbound credential sent as
+    # ``Authorization: Bearer`` on every inference call to the backend
+    # (migration 099). Redacted from a read-only export like the others; a
+    # full (admin) export keeps it so the dump stays a valid restore source.
+    "backends": {"api_key"},
 }
 
 # app_config values that are secrets.  Deliberately NOT matching bare "token":
@@ -5979,11 +6292,16 @@ async def readopt_video_job(
 
 
 async def get_backend_snapshot(db: AsyncSession, backend_id: int) -> Optional[dict]:
-    """URL/health of a backend by id (reconcile polls the worker directly)."""
+    """URL/health/api_key of a backend by id (reconcile polls the worker directly)."""
     b = await db.get(Backend, backend_id)
     if not b:
         return None
-    return {"id": b.id, "url": b.url, "healthy": b.status == BackendStatus.HEALTHY}
+    return {
+        "id": b.id,
+        "url": b.url,
+        "healthy": b.status == BackendStatus.HEALTHY,
+        "api_key": b.api_key,
+    }
 
 
 async def get_recent_render_ratio(
@@ -6653,3 +6971,234 @@ async def list_expired_mesh_jobs(db: AsyncSession, cutoff: datetime, limit: int)
         .limit(limit)
     )
     return list(result.scalars().all())
+
+
+# ---------------------------------------------------------------------------
+# Device Linking CRUD
+# ---------------------------------------------------------------------------
+
+
+async def create_device_link_request(
+    db: AsyncSession,
+    device_name: str,
+    platform: str,
+    approval_token: str,
+    expires_at: datetime,
+    client_version: Optional[str] = None,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
+) -> DeviceLinkRequest:
+    """Create a new device link request."""
+    req = DeviceLinkRequest(
+        device_name=device_name,
+        platform=platform,
+        client_version=client_version,
+        ip_address=ip_address,
+        user_agent=user_agent,
+        approval_token=approval_token,
+        expires_at=expires_at,
+        status=DeviceLinkRequestStatus.PENDING,
+    )
+    db.add(req)
+    await db.flush()
+    return req
+
+
+async def get_device_link_request_by_token(
+    db: AsyncSession,
+    approval_token: str,
+    for_update: bool = False,
+) -> Optional[DeviceLinkRequest]:
+    """Get a device link request by its approval token. ``for_update`` locks
+    the row, so two reviews or two claims cannot both succeed."""
+    query = (
+        select(DeviceLinkRequest)
+        .where(DeviceLinkRequest.approval_token == approval_token)
+        .execution_options(populate_existing=True)
+    )
+    if for_update:
+        query = query.with_for_update()
+    result = await db.execute(query)
+    return result.scalar_one_or_none()
+
+
+async def approve_device_link_request(
+    db: AsyncSession,
+    request_id: int,
+    user_id: int,
+    claim_expires_at: datetime,
+) -> Optional[DeviceLinkRequest]:
+    """Approve a device link request. The client has until
+    ``claim_expires_at`` to collect its key."""
+    result = await db.execute(
+        select(DeviceLinkRequest).where(DeviceLinkRequest.id == request_id)
+    )
+    req = result.scalar_one_or_none()
+    if req:
+        req.status = DeviceLinkRequestStatus.APPROVED
+        req.user_id = user_id
+        req.reviewed_at = datetime.now(timezone.utc)
+        req.expires_at = claim_expires_at
+        await db.flush()
+    return req
+
+
+async def deny_device_link_request(
+    db: AsyncSession,
+    request_id: int,
+    user_id: int,
+) -> Optional[DeviceLinkRequest]:
+    """Deny a device link request."""
+    result = await db.execute(
+        select(DeviceLinkRequest).where(DeviceLinkRequest.id == request_id)
+    )
+    req = result.scalar_one_or_none()
+    if req:
+        req.status = DeviceLinkRequestStatus.DENIED
+        req.user_id = user_id
+        req.reviewed_at = datetime.now(timezone.utc)
+        await db.flush()
+    return req
+
+
+async def expire_device_link_request(
+    db: AsyncSession,
+    request_id: int,
+) -> Optional[DeviceLinkRequest]:
+    """Mark a device link request as expired."""
+    result = await db.execute(
+        select(DeviceLinkRequest).where(DeviceLinkRequest.id == request_id)
+    )
+    req = result.scalar_one_or_none()
+    if req and req.status == DeviceLinkRequestStatus.PENDING:
+        req.status = DeviceLinkRequestStatus.EXPIRED
+        await db.flush()
+    return req
+
+
+async def get_user_device_link_requests(
+    db: AsyncSession,
+    user_id: int,
+    status: Optional[DeviceLinkRequestStatus] = None,
+) -> List[DeviceLinkRequest]:
+    """Get device link requests for a user."""
+    query = select(DeviceLinkRequest).where(DeviceLinkRequest.user_id == user_id)
+    if status:
+        query = query.where(DeviceLinkRequest.status == status)
+    query = query.order_by(DeviceLinkRequest.created_at.desc())
+    result = await db.execute(query)
+    return list(result.scalars().all())
+
+
+async def get_pending_device_link_requests(
+    db: AsyncSession,
+    user_id: Optional[int] = None,
+) -> List[DeviceLinkRequest]:
+    """Get pending device link requests (optionally for a specific user)."""
+    query = select(DeviceLinkRequest).where(
+        DeviceLinkRequest.status == DeviceLinkRequestStatus.PENDING
+    )
+    if user_id:
+        query = query.where(DeviceLinkRequest.user_id == user_id)
+    query = query.order_by(DeviceLinkRequest.created_at.asc())
+    result = await db.execute(query)
+    return list(result.scalars().all())
+
+
+# ---------------------------------------------------------------------------
+# Allowed Device Apps CRUD
+# ---------------------------------------------------------------------------
+
+
+async def create_allowed_device_app(
+    db: AsyncSession,
+    app_slug: str,
+    app_name: str,
+    created_by: Optional[int] = None,
+    description: Optional[str] = None,
+) -> AllowedDeviceApp:
+    """Create a new allowed device app."""
+    app = AllowedDeviceApp(
+        app_slug=app_slug,
+        app_name=app_name,
+        description=description,
+        created_by=created_by,
+        is_active=True,
+    )
+    db.add(app)
+    await db.flush()
+    return app
+
+
+async def get_allowed_device_app_by_slug(
+    db: AsyncSession,
+    app_slug: str,
+) -> Optional[AllowedDeviceApp]:
+    """Get an allowed device app by its slug."""
+    result = await db.execute(
+        select(AllowedDeviceApp).where(AllowedDeviceApp.app_slug == app_slug)
+    )
+    return result.scalar_one_or_none()
+
+
+async def device_app_allowed(db: AsyncSession, app_slug: Optional[str]) -> bool:
+    """Whether a client may request a device link. An empty allowlist is open
+    to any client; otherwise the request must name an active app. The slug is
+    self-reported, so this is a policy gate and not authentication."""
+    if app_slug:
+        app = await get_allowed_device_app_by_slug(db, app_slug)
+        return bool(app and app.is_active)
+    result = await db.execute(select(AllowedDeviceApp.id).limit(1))
+    return result.first() is None
+
+
+async def get_allowed_device_apps(
+    db: AsyncSession,
+    active_only: bool = False,
+) -> List[AllowedDeviceApp]:
+    """Get all allowed device apps."""
+    query = select(AllowedDeviceApp)
+    if active_only:
+        query = query.where(AllowedDeviceApp.is_active == True)
+    query = query.order_by(AllowedDeviceApp.app_name.asc())
+    result = await db.execute(query)
+    return list(result.scalars().all())
+
+
+async def update_allowed_device_app(
+    db: AsyncSession,
+    app_id: int,
+    is_active: Optional[bool] = None,
+    app_name: Optional[str] = None,
+    description: Optional[str] = None,
+) -> Optional[AllowedDeviceApp]:
+    """Update an allowed device app."""
+    result = await db.execute(
+        select(AllowedDeviceApp).where(AllowedDeviceApp.id == app_id)
+    )
+    app = result.scalar_one_or_none()
+    if app:
+        if is_active is not None:
+            app.is_active = is_active
+        if app_name is not None:
+            app.app_name = app_name
+        if description is not None:
+            app.description = description
+        await db.flush()
+    return app
+
+
+async def delete_allowed_device_app(
+    db: AsyncSession,
+    app_id: int,
+) -> bool:
+    """Delete an allowed device app."""
+    result = await db.execute(
+        select(AllowedDeviceApp).where(AllowedDeviceApp.id == app_id)
+    )
+    app = result.scalar_one_or_none()
+    if app:
+        await db.delete(app)
+        await db.flush()
+        return True
+    return False

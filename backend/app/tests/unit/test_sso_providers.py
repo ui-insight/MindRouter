@@ -666,6 +666,42 @@ def test_saml_acs_accepts_matching_sp_initiated_response(sso):
             setattr(mod, name, val)
 
 
+def test_finish_login_deletes_state_cookie_with_secure_flags(sso, monkeypatch):
+    """The state cookie is SameSite=None + Secure; the Set-Cookie that removes
+    it must carry the same attributes, or browsers treat the deletion as a
+    different cookie and leave the stale state cookie behind (the next login's
+    state check then fails). finish_login must route the deletion through the
+    caller-supplied delete_state_cookie helper, not a bare delete_cookie."""
+    base = sso["base"]
+    stub = types.ModuleType("backend.app.dashboard.routes")
+    stub.set_session_cookie = lambda resp, uid: resp.set_cookie(key="mindrouter_session", value="s")
+    stub._needs_agreement = AsyncMock(return_value=False)
+    monkeypatch.setitem(sys.modules, "backend.app.dashboard.routes", stub)
+
+    user = MagicMock(is_active=True)
+    db = MagicMock(commit=AsyncMock())
+    resp = _run(base.finish_login(db, user, clear_cookie="x_oauth_state", delete_cookie=base.delete_state_cookie))
+    headers = [h.lower() for h in resp.headers.getlist("set-cookie")]
+    assert any("x_oauth_state=" in h and "samesite=none" in h and "secure" in h for h in headers)
+    # Session cookie still issued on the same response.
+    assert any("mindrouter_session=" in h for h in headers)
+
+
+def test_finish_login_without_delete_helper_still_clears(sso, monkeypatch):
+    """Back-compat: callers that pass no delete_cookie (plain delete path)
+    still get the cookie cleared."""
+    base = sso["base"]
+    stub = types.ModuleType("backend.app.dashboard.routes")
+    stub.set_session_cookie = lambda resp, uid: resp.set_cookie(key="mindrouter_session", value="s")
+    stub._needs_agreement = AsyncMock(return_value=False)
+    monkeypatch.setitem(sys.modules, "backend.app.dashboard.routes", stub)
+
+    user = MagicMock(is_active=True)
+    db = MagicMock(commit=AsyncMock())
+    resp = _run(base.finish_login(db, user, clear_cookie="x_oauth_state"))
+    assert any("x_oauth_state=" in h for h in resp.headers.getlist("set-cookie"))
+
+
 def test_saml_metadata_url_must_be_https(sso):
     """Regression: the metadata document carries the IdP signing cert (the only
     trust anchor), so plain http must be refused."""
@@ -744,10 +780,24 @@ def test_saml_request_id_cookie_survives_cross_site_post(sso):
     a "lax" cookie here would make handle_acs reject every login from an IdP on
     a different registrable domain. Must be SameSite=None + Secure."""
     src = (_SSO_DIR / "saml.py").read_text()
-    setcookie = src.split("key=REQUEST_ID_COOKIE")[1].split("max_age=")[0]
-    assert 'samesite="none"' in setcookie
-    assert "secure=True" in setcookie
-    assert 'samesite="lax"' not in setcookie
+    # The cookie is set via the shared set_state_cookie helper, which hardcodes
+    # samesite="none" + secure=True; saml.py must not set it any other way.
+    assert "set_state_cookie(response, REQUEST_ID_COOKIE" in src
+    assert 'samesite="lax"' not in src
+    assert 'samesite="none"' in (_SSO_DIR / "base.py").read_text()
+
+
+def test_state_cookie_always_samesite_none(sso):
+    """The OIDC/Google/Azure CSRF state cookies survive only a SameSite=None
+    cookie: the IdP's return hop to the callback is cross-site and browsers
+    withhold Lax state cookies on non-GET returns or behind an SSO
+    intermediary (ADFS/CAS), which fails state validation and bounces the user
+    back to /login. No SSO driver may set a state cookie with samesite="lax"."""
+    for path in (_SSO_DIR / "oidc.py", _APP_DIR / "dashboard" / "azure_auth.py"):
+        src = path.read_text()
+        assert 'samesite="lax"' not in src, f"{path.name} still sets a Lax state cookie"
+        if path.name == "oidc.py":
+            assert "set_state_cookie(" in src
 
 
 # ── Migration + model + deploy-file contracts ─────────────────────

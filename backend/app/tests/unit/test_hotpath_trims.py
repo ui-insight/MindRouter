@@ -167,7 +167,7 @@ class _FakeTokenizeClient:
         self.count = count
         self.calls = 0
 
-    async def post(self, url, json=None):
+    async def post(self, url, json=None, headers=None):
         self.calls += 1
         return _FakeTokenizeResponse(self.count)
 
@@ -305,7 +305,7 @@ class TestTokenizeGate:
         svc, client = _make_service()
         counts = iter([9000, 200])  # before / after the earlier reasoning is gone
 
-        async def post(url, json=None):
+        async def post(url, json=None, headers=None):
             client.calls += 1
             return _FakeTokenizeResponse(next(counts))
 
@@ -335,7 +335,7 @@ class TestTokenizeGate:
         svc, client = _make_service()
         counts = iter([9000, 300])
 
-        async def post(url, json=None):
+        async def post(url, json=None, headers=None):
             client.calls += 1
             return _FakeTokenizeResponse(next(counts))
 
@@ -366,7 +366,7 @@ class TestTokenizeGate:
         svc, client = _make_service()
         counts = iter([8600, 6000])  # exact: messages + ~5k of tools; then after the strip
 
-        async def post(url, json=None):
+        async def post(url, json=None, headers=None):
             client.calls += 1
             return _FakeTokenizeResponse(next(counts))
 
@@ -398,7 +398,7 @@ class TestTokenizeGate:
         svc, client = _make_service()
         counts = iter([12000, 6000])
 
-        async def post(url, json=None):
+        async def post(url, json=None, headers=None):
             client.calls += 1
             return _FakeTokenizeResponse(next(counts))
 
@@ -552,6 +552,7 @@ def _make_stream_service(monkeypatch, chunks, error, ollama=False):
         raise error
 
     svc._proxy_stream_with_retry = _proxy
+    monkeypatch.setattr(inf, "check_paid_model_access", AsyncMock(return_value=None))  # a free model
     monkeypatch.setattr(inf, "incr_inflight_tokens", AsyncMock())
     monkeypatch.setattr(inf, "decr_inflight_tokens", AsyncMock())
     return svc, calls

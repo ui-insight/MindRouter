@@ -119,14 +119,29 @@
                                 {% for sr in service_key_requests if sr.api_key_id == key.id and sr.status.value == 'pending' %}
                                     {% set pending_svc_req.found = true %}
                                 {% endfor %}
+                                {% set pending_paid_req = namespace(found=false) %}
+                                {% for pr in paid_key_requests if pr.api_key_id == key.id and pr.status.value == 'pending' %}
+                                    {% set pending_paid_req.found = true %}
+                                {% endfor %}
                                 <tr class="user-key-row{% if is_expired %} table-warning{% endif %}" data-key-status="{{ key.status.value }}"{% if key.status.value == 'revoked' %} style="display:none;"{% endif %}>
                                     <td>
                                         {{ key.name }}
                                         {% if key.is_service %}
                                         <span class="badge bg-info"><i class="bi bi-gear-fill me-1"></i>Service</span>
+                                        {% if key.allow_ghost_creation %}
+                                        <span class="badge bg-success ms-1" title="This service key may create accounts for unseen forwarded emails">ghosts: on</span>
+                                        {% else %}
+                                        <span class="badge bg-secondary ms-1" title="This service key only attributes to existing accounts">ghosts: off</span>
+                                        {% endif %}
+                                        {% endif %}
+                                        {% if key.is_paid %}
+                                        <span class="badge bg-warning text-dark"><i class="bi bi-credit-card me-1"></i>Paid</span>
                                         {% endif %}
                                         {% if pending_svc_req.found %}
                                         <span class="badge bg-warning text-dark"><i class="bi bi-hourglass-split me-1"></i>Service Pending</span>
+                                        {% endif %}
+                                        {% if pending_paid_req.found %}
+                                        <span class="badge bg-warning text-dark"><i class="bi bi-hourglass-split me-1"></i>Paid Pending</span>
                                         {% endif %}
                                     </td>
                                     <td><code>{{ key.key_prefix }}...</code></td>
@@ -182,6 +197,11 @@
                                                 {% if not pending_svc_req.found %}
                                                 <button type="button" class="btn btn-sm btn-outline-info ms-1" data-bs-toggle="modal" data-bs-target="#serviceKeyModal{{ key.id }}">
                                                     <i class="bi bi-gear"></i> Request Service Key
+                                                </button>
+                                                {% endif %}
+                                                {% if not key.is_paid and not pending_paid_req.found %}
+                                                <button type="button" class="btn btn-sm btn-outline-warning ms-1" data-bs-toggle="modal" data-bs-target="#paidKeyModal{{ key.id }}">
+                                                    <i class="bi bi-credit-card"></i> Request Paid Key
                                                 </button>
                                                 {% endif %}
                                             {% endif %}
@@ -441,6 +461,47 @@
                 <div class="modal-footer">
                     <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
                     <button type="submit" class="btn btn-info"><i class="bi bi-send me-1"></i>Submit Request</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+{% endfor %}
+
+<!-- Paid Key Request Modals (one per active non-service, non-paid key) -->
+{% for key in api_keys if key.status.value == 'active' and not key.is_service and not key.is_paid %}
+<div class="modal fade" id="paidKeyModal{{ key.id }}" tabindex="-1" aria-labelledby="paidKeyModalLabel{{ key.id }}">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="paidKeyModalLabel{{ key.id }}">
+                    <i class="bi bi-credit-card me-1"></i> Request Paid Key
+                </h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <form method="POST" action="/dashboard/request-paid-key">
+                <input type="hidden" name="api_key_id" value="{{ key.id }}">
+                <div class="modal-body">
+                    <div class="alert alert-warning">
+                        <i class="bi bi-info-circle me-1"></i>
+                        Paid keys unlock premium models that are billed per token to your
+                        institutional billing account. An administrator must verify your
+                        billing account code before the key is activated.
+                    </div>
+                    <p class="text-muted">Key: <code>{{ key.key_prefix }}...</code> ({{ key.name }})</p>
+                    <div class="mb-3">
+                        <label for="billing_account_code_{{ key.id }}" class="form-label">Billing Account Code <span class="text-danger">*</span></label>
+                        <input type="text" class="form-control" id="billing_account_code_{{ key.id }}" name="billing_account_code" required placeholder="Your institutional billing / account code">
+                        <div class="form-text">The account code your institution uses to bill this usage.</div>
+                    </div>
+                    <div class="mb-3">
+                        <label for="paid_notes_{{ key.id }}" class="form-label">Notes (optional)</label>
+                        <textarea class="form-control" id="paid_notes_{{ key.id }}" name="notes" rows="2" placeholder="Department, project, or anything the reviewer should know..."></textarea>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-warning"><i class="bi bi-send me-1"></i>Submit Request</button>
                 </div>
             </form>
         </div>

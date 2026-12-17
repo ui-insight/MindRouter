@@ -542,10 +542,31 @@ class _RequestIds(NamedTuple):
     id: int
     user_id: int
     api_key_id: int
+    # Empty string when constructed without a request (the detached write
+    # only needs it on the paid path, which always has one).
+    request_uuid: str = ""
+    # Paid-model snapshot for the detached ledger write: (model_name,
+    # price_per_million_prompt, price_per_million_completion), or None for a
+    # free model. Captured synchronously at request-record time so the
+    # detached write never touches an expired ORM instance.
+    paid_snapshot: Optional[tuple] = None
 
     @classmethod
-    def of(cls, db_request) -> "_RequestIds":
-        return cls(db_request.id, db_request.user_id, db_request.api_key_id)
+    def of(cls, db_request, paid_model=None) -> "_RequestIds":
+        paid_snapshot = None
+        if paid_model is not None:
+            paid_snapshot = (
+                str(paid_model.name),
+                paid_model.price_per_million_prompt,
+                paid_model.price_per_million_completion,
+            )
+        return cls(
+            db_request.id,
+            db_request.user_id,
+            db_request.api_key_id,
+            db_request.request_uuid,
+            paid_snapshot,
+        )
 
 
 def _record_key_use(api_key_id) -> None:
@@ -572,6 +593,101 @@ def _isolated_db_session():
     from backend.app.db.session import isolated_async_session
 
     return isolated_async_session()
+
+
+# --- Paid-model gating (migrations 095-097) --------------------------------
+#
+# A model is billable when models.is_paid AND both per-1M-token prices are
+# set (Model.is_billable). Only a key flagged is_paid (set by an admin-approved
+# paid-key request, migration 096) may call a billable model; everything else
+# is refused before queueing. Paid-model usage is exempt from the token quota
+# (no budget gate, no quota deduction) but still subject to RPM and fair
+# share, because the GPU is still consumed. Each paid completion writes one
+# row to the paid_usage ledger (migration 097) in the same transaction as the
+# request's completion accounting, with the price snapshotted at that moment.
+
+
+async def _paid_model_rows(db, model_name: str) -> list:
+    """Every Model row whose name matches ``model_name`` (case-insensitively).
+
+    The ``models`` table is keyed ``UniqueConstraint("backend_id", "name")`` —
+    one row per backend — so a model served by N backends has N rows. Callers
+    must therefore aggregate across rows; ``scalar_one_or_none()`` would raise
+    ``MultipleResultsFound`` and 500 every request that touches a multi-backend
+    model. Matching is case-insensitive to agree with the DB's
+    ``utf8mb4_unicode_ci`` collation and the router's name resolution.
+    """
+    from sqlalchemy import func, select
+
+    from backend.app.db.models import Model
+
+    result = await db.execute(
+        select(Model).where(func.lower(Model.name) == model_name.lower())
+    )
+    return list(result.scalars().all())
+
+
+async def resolve_paid_model(db, model_name: str):
+    """Return the billable Model row for ``model_name`` (alias resolved), or
+    None when the model is free/unknown.
+
+    Resolves the alias first so an alias of a paid model is not a bypass (and
+    vice versa): the registry maps the requested name to the real model, then
+    the pricing is read off that row. Falls back to the raw name when alias
+    resolution fails, so a misconfigured alias cannot silently make a paid
+    model free.
+
+    A model is billable when ANY row carrying the name is billable
+    (``Model.is_billable``: paid flag AND both prices set). Because pricing is
+    a property of the model NAME applied to every backend row
+    (``crud.set_pricing_by_name``), all rows of a name carry the same pricing;
+    the "any row" rule only matters if the replicas were ever set inconsistently,
+    and in that case it fails CLOSED (treats the model as paid) rather than
+    letting a stale free row on one backend bypass the gate.
+    """
+    name = str(model_name or "")
+    if not name:
+        return None
+    try:
+        resolved, _ = get_registry().resolve_alias(name)
+    except Exception:
+        resolved = name
+
+    rows = await _paid_model_rows(db, resolved)
+    if not rows and resolved != name:
+        rows = await _paid_model_rows(db, name)
+
+    billable = [m for m in rows if m.is_billable]
+    if billable:
+        return billable[0]
+    return None
+
+
+async def check_paid_model_access(db, model_name: str, api_key):
+    """Gate a request against paid-model entitlement.
+
+    Returns the billable Model row when the request may proceed on a paid
+    model, None when the model is free, and raises HTTPException(403) when the
+    model is billable but the key is not paid. Failing closed (403, not a
+    silent fallback to free) is the point: a paid model must never be served
+    to a key without entitlement.
+    """
+    model = await resolve_paid_model(db, model_name)
+    if model is None:
+        return None
+    if getattr(api_key, "is_paid", False):
+        return model
+    logger.warning(
+        "paid_model_denied", model=model.name, key_id=getattr(api_key, "id", None)
+    )
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=(
+            f"Model '{model.name}' is a paid model. This API key is not "
+            "approved for paid models — request a paid key with your billing "
+            "account code."
+        ),
+    )
 
 
 async def limit_stream_silence(
@@ -650,7 +766,19 @@ class InferenceService:
             )
         return self._http_client
 
-    def _make_inference_client(self, read_timeout: Optional[float] = None) -> httpx.AsyncClient:
+    @staticmethod
+    def _backend_auth_headers(backend: Backend) -> Dict[str, str]:
+        """Outbound credential for external OpenAI-compatible providers
+        (backend.api_key, migration 099). Empty/None = no header, so internal
+        backends are unaffected."""
+        api_key = getattr(backend, "api_key", None)
+        return {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
+    def _make_inference_client(
+        self,
+        read_timeout: Optional[float] = None,
+        backend: Optional[Backend] = None,
+    ) -> httpx.AsyncClient:
         """Create a dedicated HTTP client for a single inference request.
 
         Unlike the shared pool client, this client is meant to be closed
@@ -661,7 +789,8 @@ class InferenceService:
 
         ``read_timeout`` overrides the per-attempt read timeout; streaming
         passes a longer one and enforces its own silence limits
-        (see ``_backend_stream``).
+        (see ``_backend_stream``). ``backend`` carries the outbound
+        Authorization header when the backend has an api_key set.
         """
         if read_timeout is None:
             read_timeout = float(self._settings.backend_request_timeout_per_attempt)
@@ -676,6 +805,7 @@ class InferenceService:
                 max_connections=1,
                 max_keepalive_connections=0,
             ),
+            headers=self._backend_auth_headers(backend) if backend else None,
         )
 
     async def _close_inference_client(
@@ -727,7 +857,11 @@ class InferenceService:
                 payload.pop("max_tokens", None)
                 client = await self._get_http_client()
                 resp = await asyncio.wait_for(
-                    client.post(f"{backend.url}/tokenize", json=payload),
+                    client.post(
+                        f"{backend.url}/tokenize",
+                        json=payload,
+                        headers=self._backend_auth_headers(backend),
+                    ),
                     timeout=10.0,
                 )
                 resp.raise_for_status()
@@ -1104,9 +1238,20 @@ class InferenceService:
         Returns:
             OpenAI-compatible chat completion response
         """
-        # Check quota
+        # Paid-model gate: a billable model requires a paid key, refused here
+        # before any queueing. Returns the billable Model row (or None for a
+        # free model) so the completion path can write the usage ledger.
+        paid_model = await check_paid_model_access(self.db, request.model, api_key)
+
+        # Check quota. Paid models are exempt from the token budget (the user
+        # pays per token instead); RPM still applies because the GPU is
+        # consumed either way.
         if not skip_quota_check:
-            await self._check_quota(user, api_key, check_rpm=not skip_rpm_check)
+            await self._check_quota(
+                user, api_key,
+                check_rpm=not skip_rpm_check,
+                skip_budget=paid_model is not None,
+            )
 
         # Create audit record
         db_request = await self._create_request_record(
@@ -1137,7 +1282,8 @@ class InferenceService:
             # (and double-release the scheduler slot).
             completion_started = True
             await self._complete_request(
-                db_request, backend.id, response, job
+                db_request, backend.id, response, job,
+                paid_model=paid_model,
             )
 
             return response
@@ -1169,8 +1315,13 @@ class InferenceService:
         before HTTP 200 headers are committed — this generator only
         runs on first iteration, after the status line is already sent.
         """
+        # Paid-model gate (same rationale as chat_completion): refuse a
+        # billable model to a key without entitlement before queueing, and
+        # carry the price snapshot into the detached ledger write.
+        paid_model = await check_paid_model_access(self.db, request.model, api_key)
+
         if not skip_quota_check:
-            await self._check_quota(user, api_key)
+            await self._check_quota(user, api_key, skip_budget=paid_model is not None)
 
         db_request = await self._create_request_record(
             request, user, api_key, http_request, endpoint,
@@ -1180,7 +1331,7 @@ class InferenceService:
         # synchronously while the row is freshly committed. Past this line the
         # detached path never touches the ORM instance or self.db — see
         # _RequestIds (the race, and the lock invariant it relies on).
-        request_ids = _RequestIds.of(db_request)
+        request_ids = _RequestIds.of(db_request, paid_model=paid_model)
 
         # Propagate request UUID so translators can use it as chunk ID
         request.request_id = db_request.request_uuid
@@ -1347,7 +1498,8 @@ class InferenceService:
         http_request: Request,
     ) -> Dict[str, Any]:
         """Handle embedding request."""
-        await self._check_quota(user, api_key)
+        paid_model = await check_paid_model_access(self.db, request.model, api_key)
+        await self._check_quota(user, api_key, skip_budget=paid_model is not None)
 
         db_request = await self._create_request_record(
             request, user, api_key, http_request, "/v1/embeddings",
@@ -1372,7 +1524,8 @@ class InferenceService:
             completion_started = True
             await self._complete_request(
                 db_request, backend.id, response, job,
-                modality=Modality.EMBEDDING
+                modality=Modality.EMBEDDING,
+                paid_model=paid_model,
             )
 
             return response
@@ -1393,7 +1546,8 @@ class InferenceService:
         http_request: Request,
     ) -> Dict[str, Any]:
         """Handle rerank request."""
-        await self._check_quota(user, api_key)
+        paid_model = await check_paid_model_access(self.db, request.model, api_key)
+        await self._check_quota(user, api_key, skip_budget=paid_model is not None)
 
         db_request = await self._create_request_record(
             request, user, api_key, http_request, "/v1/rerank",
@@ -1418,7 +1572,8 @@ class InferenceService:
             completion_started = True
             await self._complete_request(
                 db_request, backend.id, response, job,
-                modality=Modality.RERANKING
+                modality=Modality.RERANKING,
+                paid_model=paid_model,
             )
 
             return response
@@ -1439,7 +1594,8 @@ class InferenceService:
         http_request: Request,
     ) -> Dict[str, Any]:
         """Handle score request."""
-        await self._check_quota(user, api_key)
+        paid_model = await check_paid_model_access(self.db, request.model, api_key)
+        await self._check_quota(user, api_key, skip_budget=paid_model is not None)
 
         db_request = await self._create_request_record(
             request, user, api_key, http_request, "/v1/score",
@@ -1464,7 +1620,8 @@ class InferenceService:
             completion_started = True
             await self._complete_request(
                 db_request, backend.id, response, job,
-                modality=Modality.RERANKING
+                modality=Modality.RERANKING,
+                paid_model=paid_model,
             )
 
             return response
@@ -1486,7 +1643,8 @@ class InferenceService:
     ) -> Dict[str, Any]:
         """Handle image generation request."""
         started = time.monotonic()
-        await self._check_quota(user, api_key)
+        paid_model = await check_paid_model_access(self.db, request.model, api_key)
+        await self._check_quota(user, api_key, skip_budget=paid_model is not None)
 
         db_request = await self._create_request_record(
             request, user, api_key, http_request, "/v1/images/generations",
@@ -1511,7 +1669,8 @@ class InferenceService:
             completion_started = True
             await self._complete_request(
                 db_request, backend.id, response, job,
-                modality=Modality.IMAGE_GENERATION
+                modality=Modality.IMAGE_GENERATION,
+                paid_model=paid_model,
             )
 
             # `background: "transparent"`: cut the finished picture(s) out.
@@ -1537,7 +1696,8 @@ class InferenceService:
         http_request: Request,
     ) -> Dict[str, Any]:
         """Handle Ollama chat request (non-streaming)."""
-        await self._check_quota(user, api_key)
+        paid_model = await check_paid_model_access(self.db, request.model, api_key)
+        await self._check_quota(user, api_key, skip_budget=paid_model is not None)
 
         db_request = await self._create_request_record(
             request, user, api_key, http_request, "/api/chat"
@@ -1558,7 +1718,8 @@ class InferenceService:
             # (same session-race rationale as chat_completion).
             completion_started = True
             await self._complete_request(
-                db_request, backend.id, response, job
+                db_request, backend.id, response, job,
+                paid_model=paid_model,
             )
 
             return response
@@ -1579,13 +1740,14 @@ class InferenceService:
         http_request: Request,
     ) -> AsyncIterator[bytes]:
         """Handle streaming Ollama chat request."""
-        await self._check_quota(user, api_key)
+        paid_model = await check_paid_model_access(self.db, request.model, api_key)
+        await self._check_quota(user, api_key, skip_budget=paid_model is not None)
 
         db_request = await self._create_request_record(
             request, user, api_key, http_request, "/api/chat"
         )
         # Scalar ids for the detached writes — see stream_chat_completion.
-        request_ids = _RequestIds.of(db_request)
+        request_ids = _RequestIds.of(db_request, paid_model=paid_model)
 
         job = self._scheduler.create_job_from_chat_request(
             request, user.id, api_key.id
@@ -1770,19 +1932,30 @@ class InferenceService:
             return self.DEFAULT_IMAGE_TOKEN_COST
         return max(0, cost)
 
-    async def _check_quota(self, user: User, api_key: ApiKey, check_rpm: bool = True) -> None:
+    async def _check_quota(
+        self, user: User, api_key: ApiKey, check_rpm: bool = True,
+        skip_budget: bool = False,
+    ) -> None:
         """Check if user has sufficient quota (and, unless check_rpm is
-        False, is under their requests-per-minute limit)."""
+        False, is under their requests-per-minute limit).
+
+        ``skip_budget`` exempts the token-budget gate for paid-model requests:
+        a paid user pays per token instead of drawing down a budget, so an
+        exhausted budget must not block paid use. RPM is still enforced — the
+        GPU is consumed either way. The quota row is still reset and loaded
+        (the RPM limit reads it), only the budget comparison is skipped.
+        """
         # Reset quota if period expired
         await crud.reset_quota_if_needed(self.db, user.id)
 
         quota = await crud.get_user_quota(self.db, user.id)
-        budget = effective_token_budget(user, quota)
-        if quota and budget > 0 and quota.tokens_used >= budget:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Token quota exceeded",
-            )
+        if not skip_budget:
+            budget = effective_token_budget(user, quota)
+            if quota and budget > 0 and quota.tokens_used >= budget:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Token quota exceeded",
+                )
 
         if not check_rpm:
             return
@@ -3050,7 +3223,7 @@ class InferenceService:
 
         payload["stream"] = False
 
-        async with self._make_inference_client() as client:
+        async with self._make_inference_client(backend=backend) as client:
             response = await client.post(url, json=payload)
             response.raise_for_status()
             data = response.json()
@@ -3112,7 +3285,7 @@ class InferenceService:
         return result
 
     @asynccontextmanager
-    async def _backend_stream(self, url: str, payload: Dict[str, Any]):
+    async def _backend_stream(self, url: str, payload: Dict[str, Any], backend: Optional[Backend] = None):
         """POST to a backend and stream the reply under two silence limits.
 
         * Before the first byte: ``backend_request_timeout_per_attempt``. A
@@ -3132,7 +3305,7 @@ class InferenceService:
         idle = max(float(self._settings.backend_stream_idle_timeout), first)
         # httpx's own read timeout sits just above ours, so ours fires first
         # (with a clear message) and httpx's remains a backstop.
-        async with self._make_inference_client(read_timeout=idle + 30.0) as client:
+        async with self._make_inference_client(read_timeout=idle + 30.0, backend=backend) as client:
             http_request = client.build_request("POST", url, json=payload)
             try:
                 async with asyncio.timeout(first):
@@ -3180,7 +3353,7 @@ class InferenceService:
 
         payload["stream"] = True
 
-        async with self._backend_stream(url, payload) as body:
+        async with self._backend_stream(url, payload, backend=backend) as body:
             if backend.engine == BackendEngine.OLLAMA:
                 async for chunk in OllamaOutTranslator.translate_chat_stream(
                     body, request.request_id, request.model
@@ -3207,7 +3380,7 @@ class InferenceService:
             payload = VLLMOutTranslator.translate_embedding_request(request)
             url = f"{backend.url}/v1/embeddings"
 
-        async with self._make_inference_client() as client:
+        async with self._make_inference_client(backend=backend) as client:
             response = await client.post(url, json=payload)
             response.raise_for_status()
             data = response.json()
@@ -3233,7 +3406,7 @@ class InferenceService:
                 detail="Reranking is not supported on Ollama backends",
             )
 
-        async with self._make_inference_client() as client:
+        async with self._make_inference_client(backend=backend) as client:
             payload = VLLMOutTranslator.translate_rerank_request(request)
             url = f"{backend.url}/v1/rerank"
 
@@ -3263,7 +3436,7 @@ class InferenceService:
                 detail="Scoring is not supported on Ollama backends",
             )
 
-        async with self._make_inference_client() as client:
+        async with self._make_inference_client(backend=backend) as client:
             payload = VLLMOutTranslator.translate_score_request(request)
             url = f"{backend.url}/v1/score"
 
@@ -3346,7 +3519,7 @@ class InferenceService:
         # from the outside, so neither timer silently shadows the other).
         timeout = float(self._settings.backend_image_request_timeout)
 
-        async with self._make_inference_client() as client:
+        async with self._make_inference_client(backend=backend) as client:
             response = await client.post(url, json=payload, timeout=timeout)
             response.raise_for_status()
             data = response.json()
@@ -3411,7 +3584,7 @@ class InferenceService:
             payload["stream"] = False
             url = f"{backend.url}/v1/chat/completions"
 
-        async with self._make_inference_client() as client:
+        async with self._make_inference_client(backend=backend) as client:
             response = await client.post(url, json=payload)
             response.raise_for_status()
             data = response.json()
@@ -3530,7 +3703,7 @@ class InferenceService:
             payload["stream"] = True
             url = f"{backend.url}/v1/chat/completions"
 
-        async with self._backend_stream(url, payload) as body:
+        async with self._backend_stream(url, payload, backend=backend) as body:
             buffer = ""
             decoder = Utf8StreamDecoder()   # a character split across chunks must not fail the stream
             async for chunk_bytes in body:
@@ -3630,8 +3803,15 @@ class InferenceService:
         response: Dict,
         job: Job,
         modality: Modality = Modality.CHAT,
+        paid_model=None,
     ) -> None:
-        """Complete a request with response data."""
+        """Complete a request with response data.
+
+        ``paid_model`` is the billable Model row when this request is for a
+        paid model (set by the entry point's gate); it drives the quota-exempt
+        completion accounting and the paid_usage ledger write. None for free
+        models — the path is byte-for-byte what it was before pricing.
+        """
         # Inline DLP response gate — NON-STREAMING only: a streamed response is
         # already on the wire and cannot be recalled, so it is left to the async
         # alert path. No-op unless an inline response action is active. Block:
@@ -3727,6 +3907,7 @@ class InferenceService:
         await asyncio.shield(self._do_complete_db(
             db_request, backend_id, response, prompt_tokens,
             completion_tokens, tokens_estimated, total_tokens,
+            paid_model=paid_model,
         ))
 
         # DLP response redaction: original is now persisted (and will be scanned
@@ -3894,6 +4075,7 @@ class InferenceService:
     async def _do_complete_db(
         self, db_request, backend_id, response, prompt_tokens,
         completion_tokens, tokens_estimated, total_tokens,
+        paid_model=None,
     ) -> None:
         """DB writes for request completion (run inside asyncio.shield)."""
         # Scalars only past this point: a retry's rollback expires the ORM
@@ -3901,6 +4083,18 @@ class InferenceService:
         request_id = db_request.id
         user_id = db_request.user_id
         api_key_id = db_request.api_key_id
+        request_uuid = db_request.request_uuid
+
+        # Snapshot the price NOW, while the ORM row is still usable, so the
+        # ledger write (which runs in a retried transaction) never touches an
+        # expired instance. None for free models.
+        paid_snapshot = None
+        if paid_model is not None:
+            paid_snapshot = (
+                str(paid_model.name),
+                paid_model.price_per_million_prompt,
+                paid_model.price_per_million_completion,
+            )
 
         _record_key_use(api_key_id)
 
@@ -3929,11 +4123,29 @@ class InferenceService:
                 finish_reason=response.get("choices", [{}])[0].get("finish_reason"),
             )
 
-            await crud.update_quota_usage(self.db, user_id, total_tokens)
+            if paid_snapshot is not None:
+                # Paid model: bill it in the ledger, do NOT draw down the
+                # token quota — the user pays per token instead. The ledger
+                # row is idempotent on request_uuid, so a retry bills once.
+                model_name, p_prompt, p_completion = paid_snapshot
+                await crud.record_paid_usage(
+                    self.db,
+                    user_id=user_id,
+                    api_key_id=api_key_id,
+                    model=model_name,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    price_per_million_prompt=p_prompt,
+                    price_per_million_completion=p_completion,
+                    request_uuid=request_uuid,
+                )
+            else:
+                await crud.update_quota_usage(self.db, user_id, total_tokens)
 
             await self.db.commit()
             # Increment Redis quota only after DB commit succeeds to prevent drift
-            await crud.incr_quota_redis(user_id, total_tokens)
+            if paid_snapshot is None:
+                await crud.incr_quota_redis(user_id, total_tokens)
             # Enqueue for DLP scanning (best-effort, never affects inference)
             try:
                 from backend.app.services.dlp_worker import enqueue_for_dlp
@@ -4011,7 +4223,11 @@ class InferenceService:
         session using only the pre-captured scalars — never self.db (FastAPI
         may be tearing it down concurrently) and never the ORM db_request.
         """
-        request_id, user_id, api_key_id = request_ids
+        request_id, user_id, api_key_id, request_uuid = (
+            request_ids.id, request_ids.user_id, request_ids.api_key_id,
+            request_ids.request_uuid,
+        )
+        paid_snapshot = request_ids.paid_snapshot
 
         _record_key_use(api_key_id)
 
@@ -4038,11 +4254,28 @@ class InferenceService:
                     finish_reason=finish_reason,
                 )
 
-                await crud.update_quota_usage(wdb, user_id, total_tokens)
+                if paid_snapshot is not None:
+                    # Paid model: bill it in the ledger, do NOT draw down the
+                    # token quota. Idempotent on request_uuid across retries.
+                    model_name, p_prompt, p_completion = paid_snapshot
+                    await crud.record_paid_usage(
+                        wdb,
+                        user_id=user_id,
+                        api_key_id=api_key_id,
+                        model=model_name,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        price_per_million_prompt=p_prompt,
+                        price_per_million_completion=p_completion,
+                        request_uuid=request_uuid,
+                    )
+                else:
+                    await crud.update_quota_usage(wdb, user_id, total_tokens)
 
                 await wdb.commit()
             # Increment Redis quota only after DB commit succeeds to prevent drift
-            await crud.incr_quota_redis(user_id, total_tokens)
+            if paid_snapshot is None:
+                await crud.incr_quota_redis(user_id, total_tokens)
             # Enqueue for DLP scanning (best-effort, never affects inference)
             try:
                 from backend.app.services.dlp_worker import enqueue_for_dlp

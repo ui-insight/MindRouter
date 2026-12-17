@@ -66,11 +66,21 @@
             </a>
         </li>
         <li class="nav-item">
+            <a class="nav-link {% if active == 'device_link_apps' %}active{% endif %}" href="/admin/device-link-apps" {% if active == 'device_link_apps' %}aria-current="page"{% endif %}>
+                <i class="bi bi-device-hdd"></i> Device Link Apps
+            </a>
+        </li>
+        <li class="nav-item">
             <a class="nav-link {% if active == 'requests' %}active{% endif %}{% if pending_requests_total %} text-danger fw-bold{% endif %}" href="/admin/requests" {% if active == 'requests' %}aria-current="page"{% endif %}>
                 <i class="bi bi-inbox{% if pending_requests_total %}-fill{% endif %}"></i> Requests
                 {% if pending_requests_total %}
                 <span class="badge bg-danger ms-1 sidebar-pulse">{{ pending_requests_total }}</span>
                 {% endif %}
+            </a>
+        </li>
+        <li class="nav-item">
+            <a class="nav-link {% if active == 'billing' %}active{% endif %}" href="/admin/billing" {% if active == 'billing' %}aria-current="page"{% endif %}>
+                <i class="bi bi-credit-card"></i> Billing
             </a>
         </li>
         <li class="nav-item">

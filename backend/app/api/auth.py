@@ -136,7 +136,9 @@ async def authenticate_credential(
 
 
 async def authenticate_request(
+    request: Request,
     auth: Tuple[User, ApiKey] = Depends(authenticate_credential),
+    db: AsyncSession = Depends(get_async_db),
 ) -> Tuple[User, ApiKey]:
     """Authenticate a request that is going to USE the service.
 
@@ -152,12 +154,86 @@ async def authenticate_request(
     for user keys, and it is owned by the administrator who issued it, so
     without this check a leaked provisioning credential would be able to spend
     that administrator's token budget.
+
+    FORWARDED-USER ATTRIBUTION: when the request comes from a PROMOTED service
+    key (``api_keys.is_service``, set only by an admin-approved promotion —
+    migration 045) AND the key's ghost toggle is ON, the request is attributed
+    to the end user named in the ``X-OpenWebUI-User-Email`` header instead of
+    the key's owner. This is what lets one trusted app (openwebui) serve many
+    MindRouter users with per-user quota, telemetry, and fair share.
+
+    The ghost toggle (``api_keys.allow_ghost_creation``, default off) is the
+    whole attribution switch for a service key:
+
+      * toggle ON  — the email header is read and the request is attributed to
+        that user: an existing account, or a ghost minted for an unseen email.
+      * toggle OFF — the email header is IGNORED entirely: the request is
+        attributed to the key's owner, as if no forwarded identity were present.
+
+    The email header is NOT authenticated — it rides in a plain header the key
+    holder can set to any address. That is the accepted trade for the
+    trusted-app path: the service-key promotion IS the trust decision (the
+    operator audited and approved this app to act for its users), and the
+    toggle controls the blast radius — with it off, a key can only attribute to
+    emails that already have accounts, never mint new ones. (A signed-identity
+    header with a per-key assertion secret existed for a stricter model but was
+    removed; see security/forwarded_user.py for why.)
+
+    A plain (non-service) key is never attributed: its owner is a person, and
+    letting a person name arbitrary accounts is the takeover the SSO linking
+    rules prevent. No identity header, the toggle off, or a non-service key,
+    behaves exactly as before — the key's owner is used.
     """
     from backend.app.security.scopes import SCOPE_INFERENCE
 
     user, api_key = auth
     _deny_unscoped(api_key, SCOPE_INFERENCE)
-    return user, api_key
+
+    # Only a promoted service key may name an end user. A plain key's owner is
+    # a person; attributing its traffic to arbitrary emails is the takeover
+    # this gate exists to prevent.
+    if not getattr(api_key, "is_service", False):
+        return user, api_key
+
+    from backend.app.security.forwarded_user import (
+        get_forwarded_email,
+        resolve_forwarded_user,
+    )
+
+    # The ghost toggle is the attribution switch: OFF means the email header is
+    # ignored and the request lands on the key's owner, as before.
+    if not bool(getattr(api_key, "allow_ghost_creation", False)):
+        return user, api_key
+
+    email = get_forwarded_email(request.headers)
+    if not email:
+        # A service key with the toggle on but no forwarded identity: attribute
+        # to the key's owner, as before.
+        return user, api_key
+
+    # Ghost creation is part of the same toggle: with attribution ON, an unseen
+    # email mints a ghost; an existing account is used as-is.
+    forwarded_user, created = await resolve_forwarded_user(db, email, allow_ghost=True)
+    if forwarded_user is None:
+        logger.warning(
+            "forwarded_user_resolve_failed", path=request.url.path
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="The forwarded user could not be resolved",
+        )
+    if not forwarded_user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Account is inactive"
+        )
+
+    logger.info(
+        "forwarded_user_attributed",
+        path=request.url.path,
+        user_id=forwarded_user.id,
+        created=created,
+    )
+    return forwarded_user, api_key
 
 
 async def require_role(

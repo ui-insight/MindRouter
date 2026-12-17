@@ -31,7 +31,7 @@ take it out of service over a wording difference. TLS verification follows
 """
 
 import time
-from typing import Optional
+from typing import Dict, Optional
 
 import httpx
 
@@ -54,9 +54,10 @@ class DecisionAdapter:
     """Health and telemetry for a System One decision server. Same interface
     as VLLMAdapter / DlpAdapter so the registry treats it uniformly."""
 
-    def __init__(self, base_url: str, timeout: float = 10.0):
+    def __init__(self, base_url: str, timeout: float = 10.0, api_key: str = ""):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self._api_key = api_key or ""
         self._client: Optional[httpx.AsyncClient] = None
 
     async def _get_client(self) -> httpx.AsyncClient:
@@ -64,8 +65,17 @@ class DecisionAdapter:
             from backend.app.settings import get_settings
 
             verify = bool(getattr(get_settings(), "internal_tls_verify", True))
-            self._client = httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout, verify=verify)
+            self._client = httpx.AsyncClient(
+                base_url=self.base_url,
+                timeout=self.timeout,
+                verify=verify,
+                headers=self._auth_headers(),
+            )
         return self._client
+
+    def _auth_headers(self) -> Dict[str, str]:
+        """Outbound credential for external providers (backend.api_key)."""
+        return {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
 
     async def close(self) -> None:
         if self._client and not self._client.is_closed:

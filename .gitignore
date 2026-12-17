@@ -1,3 +1,10 @@
+# Node (the dashboard's Tailwind build toolchain — backend/app/dashboard/static).
+# node_modules and the lockfile are build artifacts, not source: the compiled
+# css/tailwind.min.css IS committed (base.html loads it), but the toolchain that
+# produces it is installed on demand with `npm install`.
+node_modules/
+backend/app/dashboard/static/package-lock.json
+
 # Python
 __pycache__/
 *.py[cod]
@@ -122,6 +129,7 @@ manuscripts/
 
 # Security review (keep local)
 SECURITY_REVIEW.md
+SECURITY_FINDINGS.md
 MindRouter2_Security_Review.docx
 MindRouter-Security-Audit-*.pdf
 
