@@ -211,6 +211,12 @@ class BackendRegisterRequest(BaseModel):
     gpu_type: Optional[str] = None
     node_id: Optional[int] = None
     gpu_indices: Optional[List[int]] = None
+    api_key: Optional[str] = Field(
+        None,
+        description="Outbound credential for external OpenAI-compatible providers "
+        "(sent as Authorization: Bearer on every call to this backend). "
+        "Never returned in responses; see api_key_set.",
+    )
     upsert: bool = Field(
         default=False,
         description="If true, update an existing backend with the same name or URL "
@@ -234,6 +240,11 @@ class BackendResponse(BaseModel):
     gpu_indices: Optional[List[int]]
     version: Optional[str]
     last_health_check: Optional[datetime]
+    api_key_set: bool = Field(
+        default=False,
+        description="Whether this backend has an outbound api_key configured. "
+        "The key itself is never returned (write-only, like node.sidecar_key).",
+    )
 
     class Config:
         from_attributes = True
@@ -250,6 +261,11 @@ class BackendUpdateRequest(BaseModel):
     priority: Optional[int] = None
     node_id: Optional[int] = None
     gpu_indices: Optional[List[int]] = None
+    api_key: Optional[str] = Field(
+        None,
+        description="Outbound credential (write-only). Omit to keep the stored "
+        "key; send \"\" to clear it. Never returned in responses.",
+    )
 
 
 class NodeUpdateRequest(BaseModel):
@@ -321,17 +337,21 @@ async def register_backend(
     # of a 409. Without upsert, duplicates conflict as before.
     upsert_target = (existing or existing_url) if request.upsert else None
     if upsert_target is not None:
-        backend = await registry.update_backend(
-            upsert_target.id,
-            name=request.name,
-            url=request.url,
-            engine=request.engine,
-            max_concurrent=request.max_concurrent,
-            gpu_memory_gb=request.gpu_memory_gb,
-            gpu_type=request.gpu_type,
-            node_id=request.node_id,
-            gpu_indices=request.gpu_indices,
-        )
+        # An omitted api_key keeps the stored one; only an explicit value
+        # (including "") changes it.
+        update_kwargs: dict = {
+            "name": request.name,
+            "url": request.url,
+            "engine": request.engine,
+            "max_concurrent": request.max_concurrent,
+            "gpu_memory_gb": request.gpu_memory_gb,
+            "gpu_type": request.gpu_type,
+            "node_id": request.node_id,
+            "gpu_indices": request.gpu_indices,
+        }
+        if request.api_key is not None:
+            update_kwargs["api_key"] = request.api_key
+        backend = await registry.update_backend(upsert_target.id, **update_kwargs)
         audit_action = "backend.upsert"
     else:
         if existing:
@@ -353,6 +373,7 @@ async def register_backend(
             gpu_type=request.gpu_type,
             node_id=request.node_id,
             gpu_indices=request.gpu_indices,
+            api_key=request.api_key,
             db=db,
         )
         audit_action = "backend.register"
@@ -378,7 +399,7 @@ async def register_backend(
             action=audit_action,
             entity_type="backend",
             entity_id=str(backend.id),
-            after_value={"name": backend.name, "url": backend.url, "engine": backend.engine.value, "max_concurrent": backend.max_concurrent, "node_id": backend.node_id},
+            after_value={"name": backend.name, "url": backend.url, "engine": backend.engine.value, "max_concurrent": backend.max_concurrent, "node_id": backend.node_id, "api_key_set": bool(backend.api_key)},
             ip_address=_get_client_ip(http_request),
         )
         await audit_db.commit()
@@ -398,6 +419,7 @@ async def register_backend(
         gpu_indices=backend.gpu_indices,
         version=backend.version,
         last_health_check=backend.last_health_check,
+        api_key_set=bool(backend.api_key),
     )
 
 
@@ -678,6 +700,7 @@ async def list_backends(
             gpu_indices=b.gpu_indices,
             version=b.version,
             last_health_check=b.last_health_check,
+            api_key_set=bool(b.api_key),
         )
         for b in backends
     ]
@@ -735,6 +758,12 @@ async def update_backend(
         fields=list(raw.keys()),
     )
 
+    # The audit trail must not carry the plaintext outbound key; record only
+    # whether it was set/cleared.
+    audit_raw = {k: v for k, v in raw.items() if k != "api_key"}
+    if "api_key" in raw:
+        audit_raw["api_key_set"] = bool(raw["api_key"])
+
     async with get_async_db_context() as audit_db:
         await crud.log_admin_action(
             audit_db,
@@ -742,7 +771,7 @@ async def update_backend(
             action="backend.update",
             entity_type="backend",
             entity_id=str(backend_id),
-            after_value=raw,
+            after_value=audit_raw,
             ip_address=_get_client_ip(http_request),
         )
         await audit_db.commit()
@@ -762,6 +791,7 @@ async def update_backend(
         gpu_indices=updated.gpu_indices,
         version=updated.version,
         last_health_check=updated.last_health_check,
+        api_key_set=bool(updated.api_key),
     )
 
 

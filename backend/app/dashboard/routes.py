@@ -44,7 +44,7 @@ from backend.app.core.quota_budget import (
     parse_budget_override,
 )
 from backend.app.db import crud, chat_crud
-from backend.app.db.models import ApiKeyStatus, BackendEngine, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole
+from backend.app.db.models import ApiKeyStatus, BackendEngine, DeviceLinkRequestStatus, Modality, PaidKeyRequestStatus, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole
 from backend.app.db.session import get_async_db, get_async_db_context
 from backend.app.services.inference import InferenceService
 from backend.app.logging_config import get_logger
@@ -162,6 +162,7 @@ def _get_session_serializer() -> URLSafeTimedSerializer:
 # Re-exported: this module is where the rest of the dashboard has always
 # imported it from, and the API layer now shares the same definition.
 from backend.app.core.client_ip import get_client_ip  # noqa: E402,F401
+from backend.app.core.sanitize import sanitize_admin_html  # noqa: E402
 
 
 def get_session_user_id(request: Request) -> Optional[int]:
@@ -251,7 +252,8 @@ async def _admin_masquerade_context(request: Request, real_user: "User", db: Asy
     try:
         pending_quota = await crud.count_pending_quota_requests(db)
         pending_service = await crud.count_pending_service_key_requests(db)
-        pending_total = pending_quota + pending_service
+        pending_paid = await crud.count_pending_paid_key_requests(db)
+        pending_total = pending_quota + pending_service + pending_paid
     except Exception:
         pass
 
@@ -783,7 +785,10 @@ async def agreement_page(
         {
             "request": request,
             "user": user,
-            "agreement_text": agreement["text"],
+            # Admin-authored HTML rendered with |safe: sanitize so a stored
+            # <script>/on*/javascript: cannot execute in every viewer's session
+            # (F-361b56cc2c).
+            "agreement_text": sanitize_admin_html(agreement["text"]),
             "agreement_version": agreement["version"],
         },
     )
@@ -836,7 +841,8 @@ async def view_agreement(
         {
             "request": request,
             "user": user,
-            "agreement_text": agreement["text"],
+            # Sanitized like the acceptance page (F-361b56cc2c).
+            "agreement_text": sanitize_admin_html(agreement["text"]),
             "agreement_version": agreement["version"],
         },
     )
@@ -870,6 +876,10 @@ async def user_dashboard(
     # Check agreement (skip for admin masquerade)
     if not masquerade_user and await _needs_agreement(db, user):
         return RedirectResponse(url="/dashboard/agreement", status_code=302)
+
+    resume = _resume_device_link(request)
+    if resume:
+        return resume
 
     # Get user's API keys
     api_keys = await crud.get_user_api_keys(db, effective_id, include_revoked=True)
@@ -912,6 +922,8 @@ async def user_dashboard(
 
     # Service key requests for this user (to show pending status)
     service_key_requests = await crud.get_user_service_key_requests(db, effective_id)
+    # Paid key requests for this user (to show pending status)
+    paid_key_requests = await crud.get_user_paid_key_requests(db, effective_id)
 
     return templates.TemplateResponse(
         "user/dashboard.html",
@@ -940,6 +952,7 @@ async def user_dashboard(
             "user_tts_speed": user_tts_speed,
             "email_optout": email_optout,
             "service_key_requests": service_key_requests,
+            "paid_key_requests": paid_key_requests,
         },
     )
 
@@ -1440,6 +1453,59 @@ async def request_service_key_revocation(
     return RedirectResponse(url="/dashboard", status_code=302)
 
 
+@dashboard_router.post("/dashboard/request-paid-key")
+async def submit_paid_key_request(
+    request: Request,
+    api_key_id: int = Form(...),
+    billing_account_code: str = Form(...),
+    notes: str = Form(""),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Request that one of the user's keys become a paid key.
+
+    The user designates an existing active key and supplies the institutional
+    billing account code; an admin verifies the code and approves or denies.
+    Mirrors the service-key request flow: no key is paid until approved.
+    """
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    billing_account_code = (billing_account_code or "").strip()
+    if not billing_account_code:
+        return RedirectResponse(url="/dashboard?key_error=billing_code", status_code=302)
+
+    # Validate the key belongs to the user and is active and not already paid
+    key = await crud.get_api_key_by_id(db, api_key_id)
+    if not key or key.user_id != user_id:
+        return RedirectResponse(url="/dashboard", status_code=302)
+    if key.status != ApiKeyStatus.ACTIVE or key.is_paid:
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    # Refuse a duplicate pending request for the same key
+    user_requests = await crud.get_user_paid_key_requests(db, user_id)
+    for r in user_requests:
+        if r.api_key_id == api_key_id and r.status == PaidKeyRequestStatus.PENDING:
+            return RedirectResponse(url="/dashboard", status_code=302)
+
+    await crud.create_paid_key_request(
+        db=db,
+        api_key_id=api_key_id,
+        user_id=user_id,
+        billing_account_code=billing_account_code,
+        notes=notes.strip() or None,
+    )
+    await crud.log_admin_action(
+        db, user_id=user_id, action="paid_key.request",
+        entity_type="paid_key_request", entity_id=str(api_key_id),
+        ip_address=get_client_ip(request),
+        detail=f"billing_account_code={billing_account_code}",
+    )
+    await db.commit()
+
+    return RedirectResponse(url="/dashboard", status_code=302)
+
+
 # Admin Dashboard
 @dashboard_router.get("/admin", response_class=HTMLResponse)
 async def admin_dashboard(
@@ -1615,6 +1681,7 @@ async def admin_requests(
 
     pending_requests = await crud.get_pending_quota_requests(db)
     pending_service_key_requests = await crud.get_pending_service_key_requests(db)
+    pending_paid_key_requests = await crud.get_pending_paid_key_requests(db)
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
@@ -1625,6 +1692,7 @@ async def admin_requests(
             **masq,
             "requests": pending_requests,
             "service_key_requests": pending_service_key_requests,
+            "paid_key_requests": pending_paid_key_requests,
             "success": success,
             "error": error,
         },
@@ -1733,9 +1801,17 @@ async def approve_service_key_request(
     request: Request,
     request_id: int,
     review_notes: str = Form(""),
+    allow_ghost_creation: str = Form(""),
     db: AsyncSession = Depends(get_async_db),
 ):
-    """Approve a service key request."""
+    """Approve a service key request.
+
+    Promotes the key and sets the ghost-creation toggle — the whole
+    forwarded-user attribution switch for the key. With the toggle on, the
+    X-OpenWebUI-User-Email header is read and the request attributed to that
+    user (existing account, or a ghost minted for an unseen email); with it
+    off, the header is ignored and the request lands on the key's owner.
+    """
     user_id = get_session_user_id(request)
     if not user_id:
         return RedirectResponse(url="/login", status_code=302)
@@ -1750,14 +1826,15 @@ async def approve_service_key_request(
         reviewer_id=user_id,
         approved=True,
         review_notes=review_notes.strip() or None,
+        allow_ghost_creation=(allow_ghost_creation == "on"),
     )
     await crud.log_admin_action(
         db, user_id=user_id, action="service_key.approve",
         entity_type="service_key_request", entity_id=str(request_id),
+        detail=f"allow_ghost_creation={allow_ghost_creation == 'on'}",
         ip_address=get_client_ip(request),
     )
     await db.commit()
-
     return RedirectResponse(url="/admin/requests", status_code=302)
 
 
@@ -1794,6 +1871,72 @@ async def deny_service_key_request(
     return RedirectResponse(url="/admin/requests", status_code=302)
 
 
+@dashboard_router.post("/admin/paid-key-requests/{request_id}/approve")
+async def approve_paid_key_request(
+    request: Request,
+    request_id: int,
+    review_notes: str = Form(""),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Approve a paid-key request: the designated key becomes paid."""
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    await crud.review_paid_key_request(
+        db=db,
+        request_id=request_id,
+        reviewer_id=user_id,
+        approved=True,
+        review_notes=review_notes.strip() or None,
+    )
+    await crud.log_admin_action(
+        db, user_id=user_id, action="paid_key.approve",
+        entity_type="paid_key_request", entity_id=str(request_id),
+        ip_address=get_client_ip(request),
+    )
+    await db.commit()
+
+    return RedirectResponse(url="/admin/requests", status_code=302)
+
+
+@dashboard_router.post("/admin/paid-key-requests/{request_id}/deny")
+async def deny_paid_key_request(
+    request: Request,
+    request_id: int,
+    review_notes: str = Form(""),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Deny a paid-key request."""
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    await crud.review_paid_key_request(
+        db=db,
+        request_id=request_id,
+        reviewer_id=user_id,
+        approved=False,
+        review_notes=review_notes.strip() or None,
+    )
+    await crud.log_admin_action(
+        db, user_id=user_id, action="paid_key.deny",
+        entity_type="paid_key_request", entity_id=str(request_id),
+        ip_address=get_client_ip(request),
+    )
+    await db.commit()
+
+    return RedirectResponse(url="/admin/requests", status_code=302)
+
+
 @dashboard_router.post("/admin/service-keys/{key_id}/revoke")
 async def admin_revoke_service_key(
     request: Request,
@@ -1818,6 +1961,145 @@ async def admin_revoke_service_key(
     await db.commit()
 
     return RedirectResponse(url="/admin/api-keys?type_filter=service", status_code=302)
+
+
+@dashboard_router.get("/admin/billing", response_class=HTMLResponse)
+async def admin_billing(
+    request: Request,
+    success: Optional[str] = None,
+    error: Optional[str] = None,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Billing admin: report config, last-sent status, manual send."""
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.has_admin_read):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    from backend.app.services import billing_report as br
+
+    enabled = bool(await crud.get_config_json(db, br.KEY_ENABLED, False))
+    recipient = str(await crud.get_config_json(db, br.KEY_RECIPIENT, "") or "")
+    report_day = await crud.get_config_json(db, br.KEY_REPORT_DAY, 1)
+    last_sent = await crud.get_config_json(db, br.KEY_LAST_SENT, None)
+
+    masq = await _admin_masquerade_context(request, user, db)
+    return templates.TemplateResponse(
+        "admin/billing.html",
+        {
+            "request": request,
+            "user": user,
+            **masq,
+            "enabled": enabled,
+            "recipient": recipient,
+            "report_day": report_day,
+            "last_sent": last_sent,
+            "success": success,
+            "error": error,
+        },
+    )
+
+
+@dashboard_router.post("/admin/billing/config")
+async def update_billing_config(
+    request: Request,
+    enabled: str = Form(""),
+    recipient: str = Form(""),
+    report_day: str = Form("1"),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Save the billing report configuration."""
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    from backend.app.services import billing_report as br
+
+    is_enabled = enabled.strip().lower() in ("1", "true", "on", "yes")
+    recipient = (recipient or "").strip()
+    try:
+        day = int(report_day)
+        if not (1 <= day <= 28):
+            raise ValueError
+    except (TypeError, ValueError):
+        return RedirectResponse(
+            url="/admin/billing?error=Report+day+must+be+1-28", status_code=302
+        )
+
+    await crud.set_config(db, br.KEY_ENABLED, is_enabled)
+    await crud.set_config(db, br.KEY_RECIPIENT, recipient)
+    await crud.set_config(db, br.KEY_REPORT_DAY, day)
+    await crud.log_admin_action(
+        db, user_id=user_id, action="billing.config",
+        entity_type="app_config", entity_id="billing",
+        after_value={"enabled": is_enabled, "recipient": recipient, "report_day": day},
+        ip_address=get_client_ip(request),
+    )
+    await db.commit()
+
+    return RedirectResponse(url="/admin/billing?success=updated", status_code=302)
+
+
+@dashboard_router.post("/admin/billing/send")
+async def send_billing_report_now(
+    request: Request,
+    period: str = Form(""),
+    dry_run: str = Form(""),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Manually send (or preview) the billing report for a month."""
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    from backend.app.services import billing_report as br
+
+    period = (period or "").strip() or None
+    is_dry = dry_run.strip().lower() in ("1", "true", "on", "yes")
+
+    try:
+        summary = await br.send_monthly_billing_report(
+            db, force_period=period, dry_run=is_dry,
+        )
+    except Exception as e:
+        logger.exception("billing_manual_send_failed")
+        return RedirectResponse(
+            url="/admin/billing?error=Send+failed", status_code=302
+        )
+
+    await crud.log_admin_action(
+        db, user_id=user_id, action="billing.send",
+        entity_type="app_config", entity_id="billing",
+        after_value={
+            "period": summary.get("period"),
+            "dry_run": is_dry,
+            "sent": summary.get("sent"),
+            "reason": summary.get("reason"),
+        },
+        ip_address=get_client_ip(request),
+    )
+    await db.commit()
+
+    if summary.get("sent"):
+        return RedirectResponse(
+            url=f"/admin/billing?success=Sent+report+for+{summary.get('period')}",
+            status_code=302,
+        )
+    reason = summary.get("reason") or ("preview" if is_dry else "not sent")
+    return RedirectResponse(
+        url=f"/admin/billing?error=Report+not+sent:+{reason}", status_code=302
+    )
 
 
 @dashboard_router.get("/admin/models", response_class=HTMLResponse)
@@ -2031,6 +2313,83 @@ async def reset_model_multimodal(
 
     return RedirectResponse(
         url="/admin/models?success=reset", status_code=302
+    )
+
+
+@dashboard_router.post("/admin/models/set-pricing")
+async def set_model_pricing(
+    request: Request,
+    model_name: str = Form(...),
+    is_paid: str = Form(""),
+    price_per_million_prompt: str = Form(""),
+    price_per_million_completion: str = Form(""),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Set pricing for all instances of a model (migration 095).
+
+    Prices are USD per 1,000,000 tokens. A model is billable only when is_paid
+    AND both prices are set; otherwise it behaves as free. Blank prices clear
+    them. Validated here so a bad value never reaches the ledger.
+    """
+    import decimal as _decimal
+
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    paid = is_paid.strip().lower() in ("1", "true", "on", "yes")
+
+    def _parse_price(raw: str) -> Optional[_decimal.Decimal]:
+        raw = (raw or "").strip()
+        if not raw:
+            return None
+        try:
+            value = _decimal.Decimal(raw)
+        except _decimal.InvalidOperation:
+            return None
+        if value < 0:
+            return None
+        return value
+
+    p_prompt = _parse_price(price_per_million_prompt)
+    p_completion = _parse_price(price_per_million_completion)
+    if (price_per_million_prompt or "").strip() and p_prompt is None:
+        return RedirectResponse(
+            url="/admin/models?error=Invalid+prompt+price", status_code=302
+        )
+    if (price_per_million_completion or "").strip() and p_completion is None:
+        return RedirectResponse(
+            url="/admin/models?error=Invalid+completion+price", status_code=302
+        )
+
+    from backend.app.db.models import Model
+    from sqlalchemy import select
+    result = await db.execute(select(Model).where(Model.name == model_name).limit(1))
+    model = result.scalar_one_or_none()
+    if not model:
+        return RedirectResponse(
+            url="/admin/models?error=Model+not+found", status_code=302
+        )
+
+    await crud.set_pricing_by_name(db, model_name, paid, p_prompt, p_completion)
+    await crud.log_admin_action(
+        db, user_id=user_id, action="model.set_pricing",
+        entity_type="model", entity_id=model_name,
+        after_value={
+            "is_paid": paid,
+            "price_per_million_prompt": str(p_prompt) if p_prompt is not None else None,
+            "price_per_million_completion": str(p_completion) if p_completion is not None else None,
+        },
+        ip_address=get_client_ip(request),
+    )
+    await db.commit()
+
+    return RedirectResponse(
+        url="/admin/models?success=updated", status_code=302
     )
 
 
@@ -2275,6 +2634,7 @@ async def update_model_metadata(
     description: Optional[str] = Form(None),
     model_url: Optional[str] = Form(None),
     huggingface_url: Optional[str] = Form(None),
+    modality: Optional[str] = Form(None),
     db: AsyncSession = Depends(get_async_db),
 ):
     """Update metadata overrides for all instances of a model."""
@@ -2322,6 +2682,19 @@ async def update_model_metadata(
         overrides["capabilities_override"] = json.dumps(cap_list)
     else:
         overrides["capabilities_override"] = None
+
+    # Modality override (migration 100): an explicit value wins over the
+    # discovery heuristic in routing; empty/None clears back to auto-detect.
+    mod_str = _str_or_none(modality)
+    if mod_str:
+        try:
+            overrides["modality_override"] = Modality(mod_str)
+        except ValueError:
+            return RedirectResponse(
+                url=f"/admin/models?error=Unknown+modality+{mod_str}", status_code=302
+            )
+    else:
+        overrides["modality_override"] = None
 
     await crud.update_model_overrides_by_name(db, model_name, overrides)
     await crud.log_admin_action(
@@ -2770,6 +3143,7 @@ async def register_backend(
     gpu_type: Optional[str] = Form(None),
     node_id: Optional[str] = Form(None),
     gpu_indices: Optional[str] = Form(None),
+    api_key: Optional[str] = Form(None),
     db: AsyncSession = Depends(get_async_db),
 ):
     """Register a new backend."""
@@ -2811,12 +3185,13 @@ async def register_backend(
             gpu_type=gpu_type_val,
             node_id=node_id_val,
             gpu_indices=gpu_indices_val,
+            api_key=api_key.strip() if api_key else None,
         )
         async with get_async_db_context() as audit_db:
             await crud.log_admin_action(
                 audit_db, user_id=user_id, action="backend.register",
                 entity_type="backend", entity_id=name,
-                after_value={"url": url, "engine": engine, "max_concurrent": max_concurrent},
+                after_value={"url": url, "engine": engine, "max_concurrent": max_concurrent, "api_key_set": bool(api_key)},
                 ip_address=get_client_ip(request),
             )
             await audit_db.commit()
@@ -2837,6 +3212,7 @@ async def edit_backend(
     gpu_type: Optional[str] = Form(None),
     node_id: Optional[str] = Form(None),
     gpu_indices: Optional[str] = Form(None),
+    api_key: Optional[str] = Form(None),
     db: AsyncSession = Depends(get_async_db),
 ):
     """Edit an existing backend."""
@@ -2881,6 +3257,10 @@ async def edit_backend(
             kwargs["gpu_indices"] = gpu_indices_val
         else:
             clear_fields.append("gpu_indices")
+        # An empty/blank api_key field means "keep the stored key" — the form
+        # never renders the value back, so a blank submit must not erase it.
+        if api_key and api_key.strip():
+            kwargs["api_key"] = api_key.strip()
         if clear_fields:
             kwargs["_clear_fields"] = clear_fields
 
@@ -2890,7 +3270,7 @@ async def edit_backend(
             await crud.log_admin_action(
                 audit_db, user_id=user_id, action="backend.edit",
                 entity_type="backend", entity_id=str(backend_id),
-                after_value={"name": name, "url": url, "engine": engine, "max_concurrent": max_concurrent},
+                after_value={"name": name, "url": url, "engine": engine, "max_concurrent": max_concurrent, "api_key_set": bool(api_key and api_key.strip())},
                 ip_address=get_client_ip(request),
             )
             await audit_db.commit()
@@ -5393,15 +5773,20 @@ async def admin_images_config(
     if not user or (not user.group or not user.group.has_admin_read):
         return RedirectResponse(url="/dashboard", status_code=302)
 
-    # Model names for dropdowns
+    # Model names for dropdowns. An admin modality override (migration 100)
+    # wins over the discovery heuristic, same as routing does.
     all_models = await crud.get_all_models_with_backends(db)
+
+    def _eff_modality(m):
+        return m.modality_override if m.modality_override is not None else m.modality
+
     diffusion_models = sorted({
         m.name for m in all_models
-        if m.modality == Modality.IMAGE_GENERATION
+        if _eff_modality(m) == Modality.IMAGE_GENERATION
     })
     chat_models = sorted({
         m.name for m in all_models
-        if m.modality in (Modality.CHAT, Modality.MULTIMODAL)
+        if _eff_modality(m) in (Modality.CHAT, Modality.MULTIMODAL)
     })
 
     # Image access is a global default plus per-user exceptions. The list below
@@ -5765,7 +6150,10 @@ async def admin_video_config(
         return RedirectResponse(url="/dashboard", status_code=302)
 
     all_models = await crud.get_all_models_with_backends(db)
-    video_models = sorted({m.name for m in all_models if m.modality == Modality.VIDEO_GENERATION})
+    video_models = sorted({
+        m.name for m in all_models
+        if (m.modality_override if m.modality_override is not None else m.modality) == Modality.VIDEO_GENERATION
+    })
 
     per_page = 50
     users_list, total_count = await crud.get_users(
@@ -5931,7 +6319,10 @@ async def admin_mesh_config(
         return RedirectResponse(url="/dashboard", status_code=302)
 
     all_models = await crud.get_all_models_with_backends(db)
-    mesh_models = sorted({m.name for m in all_models if m.modality == Modality.MESH_GENERATION})
+    mesh_models = sorted({
+        m.name for m in all_models
+        if (m.modality_override if m.modality_override is not None else m.modality) == Modality.MESH_GENERATION
+    })
     aliases = {a.alias_name: a.target_model for a in await crud.get_all_model_aliases(db)}
     default_model = await crud.get_config_json(db, "mesh.default_model", "default-mesh")
     settings = await _mesh_json_config(db, "mesh.model_settings")
@@ -6304,6 +6695,7 @@ async def admin_settings(
             "sampling_policies_json": sampling_policies_json,
             "decisions_enabled": decisions_cfg["enabled"],
             "decisions_default_model": decisions_cfg["default_model"],
+            "decisions_auto_model": decisions_cfg.get("auto_model") or "",
             "decisions_allowed_models": ", ".join(decisions_cfg["allowed_models"]),
             "decisions_upstreams_json": decisions_upstreams_json,
             "decisions_upstream_names": sorted(decisions_cfg["upstreams"]),
@@ -6577,10 +6969,24 @@ async def admin_settings_post(
                     "Decisions default model must be one of the vLLM models or upstream servers"),
                 status_code=302,
             )
+        # Auto mode on /v1/messages: the decision model that picks the
+        # answering model. Unset means the default model (see
+        # services/decisions/__init__.py).
+        auto_model = form.get("decisions_auto_model", "").strip()
+        if auto_model and auto_model not in [*allowed, *upstreams]:
+            return RedirectResponse(
+                url="/admin/settings?error=" + quote_plus(
+                    "Decisions auto model must be one of the vLLM models or upstream servers"),
+                status_code=302,
+            )
         await crud.set_config(db, "decisions.enabled", enabled, description="EXPERIMENTAL System One API on/off")
         await crud.set_config(
             db, "decisions.default_model", default_model,
             description="Model a System One request gets for jev-latest or no model",
+        )
+        await crud.set_config(
+            db, "decisions.auto_model", auto_model or None,
+            description="Decision model that answers auto requests on /v1/messages (empty = the default model)",
         )
         await crud.set_config(
             db, "decisions.allowed_models", allowed,
@@ -6605,7 +7011,8 @@ async def admin_settings_post(
         await crud.log_admin_action(
             db, user_id=user_id, action="settings.set_decisions", entity_type="config",
             # Names only: an upstream entry carries a credential.
-            detail=(f"enabled={enabled} default={default_model} vllm={allowed} upstreams={sorted(upstreams)} "
+            detail=(f"enabled={enabled} default={default_model} auto={auto_model or '(default)'} "
+                    f"vllm={allowed} upstreams={sorted(upstreams)} "
                     f"permutations={tuning['permutations']} temperature={tuning['temperature']} fallbacks={fallbacks}"),
             ip_address=_ip,
         )
@@ -7671,3 +8078,311 @@ async def admin_search_config_post(
         )
 
     return RedirectResponse(url="/admin/search-config", status_code=302)
+
+
+# ---------------------------------------------------------------------------
+# Device Linking Routes
+# ---------------------------------------------------------------------------
+
+
+# Where to go after signing in. Read by /dashboard, which every sign-in (local or
+# SSO) and the use agreement end at, so no login path has to carry it.
+_DEVICE_LINK_COOKIE = "mindrouter_device_link"
+_DEVICE_LINK_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _login_for_device_link(approval_token: str) -> Response:
+    """Send an anonymous visitor to sign in, remembering the request."""
+    response = RedirectResponse(url="/login", status_code=302)
+    if _DEVICE_LINK_TOKEN.fullmatch(approval_token):
+        settings = get_settings()
+        response.set_cookie(
+            key=_DEVICE_LINK_COOKIE,
+            value=approval_token,
+            httponly=True,
+            samesite="lax",
+            secure=settings.session_cookie_secure,
+            max_age=600,
+        )
+    return response
+
+
+def _resume_device_link(request: Request) -> Optional[Response]:
+    """A redirect to the device link the visitor was sent to sign in for. Only
+    a token is taken from the cookie, so it cannot redirect anywhere else."""
+    token = request.cookies.get(_DEVICE_LINK_COOKIE)
+    if not token:
+        return None
+    if not _DEVICE_LINK_TOKEN.fullmatch(token):
+        return None
+    response = RedirectResponse(url=f"/dashboard/device-link/{token}", status_code=302)
+    response.delete_cookie(key=_DEVICE_LINK_COOKIE)
+    return response
+
+
+def _device_link_page(request: Request, page: str, status_code: int = 200, **context) -> Response:
+    return templates.TemplateResponse(
+        f"device_link_{page}.html", {"request": request, **context}, status_code=status_code
+    )
+
+
+async def _reviewable_device_link(request: Request, db, approval_token: str, for_update: bool = False):
+    """(request row, None) while it can still be reviewed, else (None, page)."""
+    from backend.app.api.device_linking import is_past
+
+    req = await crud.get_device_link_request_by_token(db, approval_token, for_update=for_update)
+    if not req:
+        return None, _device_link_page(
+            request, "error", status_code=404, error="This device link request does not exist."
+        )
+    if req.status == DeviceLinkRequestStatus.PENDING and is_past(req.expires_at):
+        await crud.expire_device_link_request(db, req.id)
+        await db.commit()
+        return None, _device_link_page(request, "expired", device_name=req.device_name)
+    if req.status != DeviceLinkRequestStatus.PENDING:
+        return None, _device_link_page(request, req.status.value, device_name=req.device_name)
+    return req, None
+
+
+@dashboard_router.get("/dashboard/device-link/{approval_token}")
+async def device_link_approval_page(
+    request: Request,
+    approval_token: str,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Show the device link approval page, signing the visitor in first."""
+    user_id = get_session_user_id(request)
+    user = await crud.get_user_by_id(db, user_id) if user_id else None
+    if not user:
+        return _login_for_device_link(approval_token)
+
+    req, page = await _reviewable_device_link(request, db, approval_token)
+    if page:
+        return page
+    return _device_link_page(
+        request, "approval", user=user, req=req, approval_token=approval_token
+    )
+
+
+@dashboard_router.post("/dashboard/device-link/{approval_token}/approve")
+async def approve_device_link(
+    request: Request,
+    approval_token: str,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Approve a device link request. The client then claims its own key, so
+    the key is neither created nor shown here."""
+    from backend.app.api.device_linking import DEVICE_LINK_CLAIM_SECONDS
+
+    user_id = get_session_user_id(request)
+    user = await crud.get_user_by_id(db, user_id) if user_id else None
+    if not user:
+        return _login_for_device_link(approval_token)
+
+    req, page = await _reviewable_device_link(request, db, approval_token, for_update=True)
+    if page:
+        return page
+
+    # Checked again at claim time; here so the user hears about it.
+    max_keys = user.group.max_api_keys if user.group else 16
+    if await crud.count_user_active_api_keys(db, user_id) >= max_keys:
+        return _device_link_page(
+            request, "error", user=user,
+            error="You have reached the maximum number of API keys. Please revoke an existing key first.",
+        )
+
+    device_name = req.device_name
+    await crud.approve_device_link_request(
+        db, req.id, user_id,
+        claim_expires_at=datetime.now(timezone.utc) + timedelta(seconds=DEVICE_LINK_CLAIM_SECONDS),
+    )
+    await crud.log_admin_action(
+        db, user_id=user_id, action="device_link.approve",
+        entity_type="device_link_request", entity_id=str(req.id),
+        ip_address=get_client_ip(request),
+        detail=f"device_name={device_name}",
+    )
+    await db.commit()
+    return _device_link_page(request, "approved", user=user, device_name=device_name)
+
+
+@dashboard_router.post("/dashboard/device-link/{approval_token}/deny")
+async def deny_device_link(
+    request: Request,
+    approval_token: str,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Deny a device link request."""
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return _login_for_device_link(approval_token)
+
+    req, page = await _reviewable_device_link(request, db, approval_token, for_update=True)
+    if page:
+        return page
+
+    device_name = req.device_name
+    await crud.deny_device_link_request(db, req.id, user_id)
+    await crud.log_admin_action(
+        db, user_id=user_id, action="device_link.deny",
+        entity_type="device_link_request", entity_id=str(req.id),
+        ip_address=get_client_ip(request),
+        detail=f"device_name={device_name}",
+    )
+    await db.commit()
+    return _device_link_page(request, "denied", device_name=device_name)
+
+
+# ---------------------------------------------------------------------------
+# Admin: Device Link Apps Management
+# ---------------------------------------------------------------------------
+
+
+@dashboard_router.get("/admin/device-link-apps", response_class=HTMLResponse)
+async def admin_device_link_apps(
+    request: Request,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Manage allowed device link apps."""
+    from backend.app.core.client_ip import get_client_ip
+
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    # Get all allowed device apps
+    apps = await crud.get_allowed_device_apps(db, active_only=False)
+
+    masq = await _admin_masquerade_context(request, user, db)
+    return templates.TemplateResponse(
+        "admin/device_link_apps.html",
+        {
+            "request": request,
+            "user": user,
+            **masq,
+            "apps": apps,
+        },
+    )
+
+
+@dashboard_router.post("/admin/device-link-apps/create")
+async def admin_create_device_link_app(
+    request: Request,
+    app_slug: str = Form(...),
+    app_name: str = Form(...),
+    description: str = Form(""),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Create a new allowed device link app."""
+    from backend.app.core.client_ip import get_client_ip
+
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    # Check if slug already exists
+    existing = await crud.get_allowed_device_app_by_slug(db, app_slug)
+    if existing:
+        return RedirectResponse(
+            url=f"/admin/device-link-apps?error=slug_exists", status_code=302
+        )
+
+    # Create the app
+    await crud.create_allowed_device_app(
+        db=db,
+        app_slug=app_slug,
+        app_name=app_name,
+        description=description.strip() or None,
+        created_by=user_id,
+    )
+
+    await crud.log_admin_action(
+        db, user_id=user_id, action="device_link_app.create",
+        entity_type="allowed_device_app", entity_id=app_slug,
+        ip_address=get_client_ip(request),
+        detail=f"app_name={app_name}",
+    )
+
+    await db.commit()
+    return RedirectResponse(url="/admin/device-link-apps?success=created", status_code=302)
+
+
+@dashboard_router.post("/admin/device-link-apps/{app_id}/toggle")
+async def admin_toggle_device_link_app(
+    request: Request,
+    app_id: int,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Toggle an allowed device link app's active status."""
+    from backend.app.core.client_ip import get_client_ip
+
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    # Get current app
+    apps = await crud.get_allowed_device_apps(db, active_only=False)
+    app = next((a for a in apps if a.id == app_id), None)
+    if not app:
+        return RedirectResponse(url="/admin/device-link-apps", status_code=302)
+
+    # Toggle active status
+    await crud.update_allowed_device_app(db, app_id, is_active=not app.is_active)
+
+    await crud.log_admin_action(
+        db, user_id=user_id, action="device_link_app.toggle",
+        entity_type="allowed_device_app", entity_id=str(app_id),
+        ip_address=get_client_ip(request),
+        detail=f"app_slug={app.app_slug} is_active={not app.is_active}",
+    )
+
+    await db.commit()
+    return RedirectResponse(url="/admin/device-link-apps?success=toggled", status_code=302)
+
+
+@dashboard_router.post("/admin/device-link-apps/{app_id}/delete")
+async def admin_delete_device_link_app(
+    request: Request,
+    app_id: int,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Delete an allowed device link app."""
+    from backend.app.core.client_ip import get_client_ip
+
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    # Get app before deleting
+    apps = await crud.get_allowed_device_apps(db, active_only=False)
+    app = next((a for a in apps if a.id == app_id), None)
+    if not app:
+        return RedirectResponse(url="/admin/device-link-apps", status_code=302)
+
+    await crud.delete_allowed_device_app(db, app_id)
+
+    await crud.log_admin_action(
+        db, user_id=user_id, action="device_link_app.delete",
+        entity_type="allowed_device_app", entity_id=str(app_id),
+        ip_address=get_client_ip(request),
+        detail=f"app_slug={app.app_slug}",
+    )
+
+    await db.commit()
+    return RedirectResponse(url="/admin/device-link-apps?success=deleted", status_code=302)

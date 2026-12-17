@@ -350,6 +350,7 @@ _trend_warm_task: Optional[asyncio.Task] = None
 _dlp_task: Optional[asyncio.Task] = None
 _dlp_digest_task: Optional[asyncio.Task] = None
 _key_usage_task: Optional[asyncio.Task] = None
+_billing_task: Optional[asyncio.Task] = None
 
 
 async def _run_migrations() -> None:
@@ -417,7 +418,7 @@ async def _run_migrations() -> None:
 async def lifespan(app: FastAPI) -> AsyncGenerator:
     """Application lifespan manager."""
     global _cleanup_task, _redis_sync_task, _dlp_task, _dlp_digest_task, _cache_warm_task, _trend_warm_task
-    global _key_usage_task
+    global _key_usage_task, _billing_task
     logger.info("Starting MindRouter...")
 
     # Opt-in: bring the schema to head before anything reads it (init_registry
@@ -485,6 +486,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     # API key usage counters are written in batches (services/key_usage.py)
     from backend.app.services import key_usage
     _key_usage_task = asyncio.create_task(key_usage.flush_loop())
+
+    # Monthly paid-model billing report (services/billing_report.py). Sleeps
+    # hourly and sends when the configured report day arrives; the CAS
+    # watermark on billing.last_sent_period is the dedup.
+    from backend.app.services.billing_report import billing_report_loop
+    _billing_task = asyncio.create_task(billing_report_loop())
 
     # DLP scans STORED audit content — with capture disabled it has
     # nothing to scan, which an operator should hear about once.
@@ -589,6 +596,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
             await key_usage.flush()
         except Exception:
             logger.exception("key_usage_final_flush_failed")
+    if _billing_task:
+        _billing_task.cancel()
+        try:
+            await _billing_task
+        except asyncio.CancelledError:
+            pass
     if _video_task:
         _video_task.cancel()
         try:
@@ -694,19 +707,30 @@ def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
     settings = get_settings()
 
-    # Secret-key startup guard (F07): refuse to boot with the built-in dev
-    # placeholder or a too-short key. The session cookies, CSRF tokens and
-    # JWTs are all only as strong as this value, so an insecure one must never
-    # reach production. Prod already sets a real 64-char key and is unaffected;
-    # this only stops an accidental insecure deploy.
+    # Secret-key startup guard (F07): refuse to boot with a built-in or
+    # example placeholder or a too-short key. The session cookies, CSRF tokens
+    # and JWTs are all only as strong as this value, so an insecure one must
+    # never reach production. Prod already sets a real 64-char key and is
+    # unaffected; this only stops an accidental insecure deploy.
+    #
+    # Every placeholder this repository ships is listed: the settings.py
+    # default, the .env.example value (36 chars, so the length check alone let
+    # it through — F-81b74c999e), and the .env.prod.example value. A deployment
+    # that keeps any of them is refused instead of booting with a publicly
+    # known session-signing key.
+    _INSECURE_SECRET_KEYS = frozenset({
+        "dev-secret-key-change-in-production",
+        "your-secret-key-change-in-production",
+        "CHANGE_THIS_SECRET_KEY",
+    })
     if (
-        settings.secret_key == "dev-secret-key-change-in-production"
+        settings.secret_key in _INSECURE_SECRET_KEYS
         or len(settings.secret_key) < 32
     ):
         raise RuntimeError(
             "Refusing to start: SECRET_KEY is unset/insecure. Set a strong "
-            "SECRET_KEY (>= 32 chars, not the built-in dev placeholder) in the "
-            "environment before starting MindRouter."
+            "SECRET_KEY (>= 32 chars, not a built-in or example placeholder) in "
+            "the environment before starting MindRouter."
         )
 
     # Interactive API docs are gated so an internet-facing deployment can hide

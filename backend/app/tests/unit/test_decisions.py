@@ -1357,7 +1357,21 @@ class TestRoute:
 
     def test_both_paths_are_registered(self):
         from backend.app.api import api_router
-        paths = {getattr(r, "path", "") for r in api_router.routes}
+
+        # FastAPI 0.141 wraps included routers in _IncludedRouter; the paths
+        # live on the wrapped router, so walk both levels.
+        paths = set()
+
+        def _collect(routes):
+            for r in routes:
+                p = getattr(r, "path", None)
+                if p:
+                    paths.add(p)
+                orig = getattr(r, "original_router", None)
+                if orig is not None:
+                    _collect(orig.routes)
+
+        _collect(api_router.routes)
         assert {"/v1/systemone", "/v1/decisions"} <= paths
 
 
@@ -1625,7 +1639,8 @@ class TestSettings:
         assert cfg == {"enabled": False, "default_model": "qwen/qwen3.8-27b", "allowed_models": ["qwen/qwen3.8-27b"],
                        "max_state_chars": 32_000, "fanout": 8, "backend_concurrency": 4, "upstreams": {},
                        "permutations": {"noul": 1, "choice": 2, "score": 1},
-                       "temperature": {"noul": 1.35, "choice": 1.05, "score": 1.45}, "fallbacks": {}}
+                       "temperature": {"noul": 1.35, "choice": 1.05, "score": 1.45}, "fallbacks": {},
+                       "auto_model": "qwen/qwen3.8-27b"}
         db.execute.assert_awaited_once()   # one query for every decisions.* key, not one per key
 
     async def test_rows_are_json_decoded_and_upstreams_parsed(self):

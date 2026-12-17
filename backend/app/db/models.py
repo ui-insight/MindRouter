@@ -14,6 +14,7 @@
 
 """SQLAlchemy database models for MindRouter."""
 
+import decimal
 from datetime import datetime
 from enum import Enum as PyEnum
 from typing import List, Optional
@@ -29,6 +30,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -136,6 +138,13 @@ class QuotaRequestStatus(str, PyEnum):
 
 class ServiceKeyRequestStatus(str, PyEnum):
     """Service key request status."""
+    PENDING = "pending"
+    APPROVED = "approved"
+    DENIED = "denied"
+
+
+class PaidKeyRequestStatus(str, PyEnum):
+    """Paid-key request status (billing account verification)."""
     PENDING = "pending"
     APPROVED = "approved"
     DENIED = "denied"
@@ -379,6 +388,21 @@ class ApiKey(Base, TimestampMixin):
     promoted_by: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
     revocation_requested_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     revocation_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Forwarded-user attribution switch for a service key (F-4ce508346b
+    # follow-up): when True, the X-OpenWebUI-User-Email header is read and the
+    # request is attributed to that user (existing account, or a ghost minted
+    # for an unseen email); when False (the default), the header is ignored and
+    # the request lands on the key's owner. The admin sets this at approval
+    # time in the service-endpoint panel.
+    allow_ghost_creation: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    # RETIRED: the per-key assertion secret for the signed identity header. The
+    # signed-identity path was removed (the ghost toggle is now the whole
+    # attribution control); the column remains for keys promoted while it
+    # existed and is never read or written. Kept out of exports as
+    # credential-shaped material (crud._SECRET_TABLE_COLUMNS).
+    assertion_secret_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     # Expiry-reminder watermarks: set when the early/urgent email is sent,
     # cleared on renewal so a renewed key is reminded again next cycle.
     reminder_early_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -405,6 +429,14 @@ class ApiKey(Base, TimestampMixin):
     # and cannot meaningfully rotate it — the app does that for them.
     hidden: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("0"))
 
+    # --- Paid-key entitlement (migration 096) ------------------------------
+    # Set when an admin approves this key's paid-key request (billing account
+    # code verified). The inference gate reads is_paid from the key alone, with
+    # no join to the request table. billing_account_code is recorded for the
+    # audit trail and the monthly billing report.
+    is_paid: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("0"))
+    billing_account_code: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+
     # Relationships
     user: Mapped["User"] = relationship("User", back_populates="api_keys", foreign_keys=[user_id])
     promoted_by_user: Mapped[Optional["User"]] = relationship("User", foreign_keys=[promoted_by])
@@ -415,6 +447,7 @@ class ApiKey(Base, TimestampMixin):
         Index("ix_api_keys_status_user", "status", "user_id"),
         Index("ix_api_keys_is_service", "is_service"),
         Index("ix_api_keys_app_id", "app_id"),
+        Index("ix_api_keys_is_paid", "is_paid"),
     )
 
 
@@ -564,6 +597,99 @@ class ServiceKeyRequest(Base, TimestampMixin):
     )
 
 
+class PaidKeyRequest(Base, TimestampMixin):
+    """Request to make an API key a paid key (billing account verification).
+
+    Mirrors ServiceKeyRequest: the user designates one of their existing keys
+    and supplies an institutional billing account code; an admin verifies the
+    code exists and approves or denies. On approval the designated key gets
+    ``is_paid=True`` and the code recorded, in the same transaction.
+    """
+
+    __tablename__ = "paid_key_requests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    api_key_id: Mapped[int] = mapped_column(Integer, ForeignKey("api_keys.id"), nullable=False)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
+    billing_account_code: Mapped[str] = mapped_column(String(100), nullable=False)
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    status: Mapped[PaidKeyRequestStatus] = mapped_column(
+        Enum(PaidKeyRequestStatus, values_callable=_enum_values),
+        nullable=False,
+        default=PaidKeyRequestStatus.PENDING,
+    )
+
+    # Admin review
+    reviewed_by: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    review_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    # Relationships
+    api_key: Mapped["ApiKey"] = relationship("ApiKey", foreign_keys=[api_key_id])
+    user: Mapped["User"] = relationship("User", foreign_keys=[user_id])
+    reviewer: Mapped[Optional["User"]] = relationship("User", foreign_keys=[reviewed_by])
+
+    __table_args__ = (
+        Index("ix_paid_key_requests_status", "status"),
+    )
+
+
+class PaidUsage(Base):
+    """Durable ledger of paid-model usage, for billing.
+
+    One row per paid-model completion, written in the same transaction as the
+    request's completion accounting. This table is the source of truth for the
+    monthly billing report and is deliberately NOT touched by retention: the
+    requests table's archived_* offsets are per-user / per-key / per-model
+    only, with no user x model cross, so they cannot reconstruct a per-user
+    per-model bill once the request rows are deleted. The price in force at
+    completion is snapshotted here (price_per_million_*) along with the
+    computed cost, so a later price change never distorts a bill already
+    incurred. request_uuid is unique, making the write idempotent against the
+    completion path's retries.
+    """
+
+    __tablename__ = "paid_usage"
+
+    # SQLite (unit tests) only autoincrements an INTEGER primary key.
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
+    )
+    # NULL once the account is deleted: the charge outlives the user, and
+    # billed_to keeps who it belongs to (migration 102).
+    user_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
+    api_key_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("api_keys.id"), nullable=True)
+    billed_to: Mapped[Optional[str]] = mapped_column(String(600), nullable=True)
+    model: Mapped[str] = mapped_column(String(200), nullable=False)
+
+    prompt_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    completion_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    total_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+
+    # Price snapshot (USD per 1M tokens) + the computed cost, both fixed at
+    # write time.
+    price_per_million_prompt: Mapped[decimal.Decimal] = mapped_column(Numeric(12, 6), nullable=False)
+    price_per_million_completion: Mapped[decimal.Decimal] = mapped_column(Numeric(12, 6), nullable=False)
+    cost_usd: Mapped[decimal.Decimal] = mapped_column(Numeric(12, 6), nullable=False)
+
+    # Idempotency: the completion path retries; a retried write must not bill
+    # twice. One ledger row per request.
+    request_uuid: Mapped[str] = mapped_column(String(36), unique=True, nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    # Relationships
+    user: Mapped[Optional["User"]] = relationship("User", foreign_keys=[user_id])
+    api_key: Mapped[Optional["ApiKey"]] = relationship("ApiKey", foreign_keys=[api_key_id])
+
+    __table_args__ = (
+        Index("ix_paid_usage_user_created", "user_id", "created_at"),
+        Index("ix_paid_usage_created", "created_at"),
+    )
+
+
 # Node Models
 class Node(Base, TimestampMixin):
     """Physical server node with GPU hardware and sidecar agent."""
@@ -672,6 +798,14 @@ class Backend(Base, TimestampMixin):
     node_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("nodes.id"), nullable=True)
     gpu_indices: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)  # e.g. [0, 1] or null for all
 
+    # Outbound credential (migration 099). PLAINTEXT shared secret sent as
+    # ``Authorization: Bearer`` on every inference-proxy call to this backend
+    # (health/discovery included). Empty = no header (internal, unauthenticated
+    # backends). Set for external OpenAI-compatible providers. Redacted from
+    # config exports (crud._SECRET_TABLE_COLUMNS); never rendered back into a
+    # page (admin API returns ``api_key_set`` only).
+    api_key: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+
     # Relationships
     node: Mapped[Optional["Node"]] = relationship("Node", back_populates="backends")
     models: Mapped[List["Model"]] = relationship("Model", back_populates="backend", cascade="all, delete-orphan")
@@ -734,6 +868,13 @@ class Model(Base, TimestampMixin):
 
     # Capabilities
     modality: Mapped[Modality] = mapped_column(Enum(Modality, values_callable=_enum_values), nullable=False, default=Modality.CHAT)
+    # Admin override for modality (NULL = discovery heuristic wins). Set this
+    # for image models on engines whose discovery cannot tell (e.g. an Ollama
+    # FLUX/Klein server advertises no image capability), so the model routes
+    # to /v1/images/generations instead of 404-ing as "not found".
+    modality_override: Mapped[Optional[Modality]] = mapped_column(
+        Enum(Modality, values_callable=_enum_values), nullable=True
+    )
     context_length: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     model_max_context: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     supports_multimodal: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -789,6 +930,28 @@ class Model(Base, TimestampMixin):
     # State
     is_loaded: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     last_used: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Pricing (migration 095). A model is billable only when is_paid AND both
+    # prices are set; otherwise it behaves exactly as a free model. Prices are
+    # USD per 1,000,000 tokens. The price in force at completion is snapshotted
+    # onto each paid_usage ledger row, so a later price change never distorts a
+    # bill already incurred.
+    is_paid: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, server_default=text("0"))
+    price_per_million_prompt: Mapped[Optional[decimal.Decimal]] = mapped_column(
+        Numeric(12, 6), nullable=True
+    )
+    price_per_million_completion: Mapped[Optional[decimal.Decimal]] = mapped_column(
+        Numeric(12, 6), nullable=True
+    )
+
+    @property
+    def is_billable(self) -> bool:
+        """True when this model charges money: flagged paid AND both prices set."""
+        return bool(
+            self.is_paid
+            and self.price_per_million_prompt is not None
+            and self.price_per_million_completion is not None
+        )
 
     # Relationships
     backend: Mapped["Backend"] = relationship("Backend", back_populates="models")
@@ -1552,6 +1715,86 @@ class AdminAuditLog(Base):
         Index("ix_admin_audit_user_time", "user_id", "timestamp"),
         Index("ix_admin_audit_entity", "entity_type", "entity_id"),
         Index("ix_admin_audit_action", "action"),
+    )
+
+
+class DeviceLinkRequestStatus(str, PyEnum):
+    """Device link request status types."""
+    PENDING = "pending"
+    APPROVED = "approved"
+    DENIED = "denied"
+    EXPIRED = "expired"
+
+
+class DeviceLinkRequest(Base, TimestampMixin):
+    """Request to link a device (CLI, desktop) to a user account.
+
+    Mirrors ServiceKeyRequest but for device linking: the client requests access,
+    the user approves from the dashboard, and the client then claims its API
+    key once. The key is created at claim time, so no plaintext is ever stored.
+    """
+
+    __tablename__ = "device_link_requests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
+
+    # Device identification (self-reported by client)
+    device_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    platform: Mapped[str] = mapped_column(String(50), nullable=False)
+    client_version: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+
+    # Request metadata
+    ip_address: Mapped[Optional[str]] = mapped_column(String(45), nullable=True)
+    user_agent: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+
+    # Approval token (used in URL and for polling)
+    approval_token: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+
+    # Status
+    status: Mapped[DeviceLinkRequestStatus] = mapped_column(
+        Enum(DeviceLinkRequestStatus, values_callable=_enum_values),
+        nullable=False,
+        default=DeviceLinkRequestStatus.PENDING,
+    )
+
+    # Expiration (1 hour TTL)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    # User review
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Issued credential
+    api_key_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("api_keys.id"), nullable=True)
+
+    # Relationships
+    user: Mapped[Optional["User"]] = relationship("User", foreign_keys=[user_id])
+    api_key: Mapped[Optional["ApiKey"]] = relationship("ApiKey")
+
+    __table_args__ = (
+        Index("ix_device_link_requests_status", "status"),
+        Index("ix_device_link_requests_token", "approval_token"),
+    )
+
+
+class AllowedDeviceApp(Base, TimestampMixin):
+    """Application allowed to request device links.
+
+    Admin-managed allowlist. While the table is empty any client may request a
+    link; once it has a row, every request must name an active app_slug.
+    """
+
+    __tablename__ = "allowed_device_apps"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    app_slug: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    app_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_by: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
+
+    __table_args__ = (
+        Index("ix_allowed_device_apps_active", "is_active"),
     )
 
 

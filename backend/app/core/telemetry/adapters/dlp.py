@@ -35,7 +35,7 @@ still loading, which we report as NOT healthy.
 """
 
 import time
-from typing import Optional
+from typing import Dict, Optional
 
 import httpx
 
@@ -64,9 +64,10 @@ class DlpAdapter:
     verification exactly as VLLMAdapter does.
     """
 
-    def __init__(self, base_url: str, timeout: float = 10.0):
+    def __init__(self, base_url: str, timeout: float = 10.0, api_key: str = ""):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self._api_key = api_key or ""
         self._client: Optional[httpx.AsyncClient] = None
 
     async def _get_client(self) -> httpx.AsyncClient:
@@ -75,8 +76,13 @@ class DlpAdapter:
             self._client = httpx.AsyncClient(
                 base_url=self.base_url,
                 timeout=self.timeout,
+                headers=self._auth_headers(),
             )
         return self._client
+
+    def _auth_headers(self) -> Dict[str, str]:
+        """Outbound credential for external providers (backend.api_key)."""
+        return {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
 
     async def close(self) -> None:
         """Close the HTTP client."""

@@ -325,8 +325,9 @@ Admin → Settings → "Decisions API (System One)", or `app_config`:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `decisions.enabled` | `false` | Master switch (404 when off) |
+| `decisions.enabled` | `false` | Master switch (404 when off). Also gates auto mode on `/v1/messages`. |
 | `decisions.default_model` | `qwen/qwen3.8-27b` | What `jev-latest`, `jev-preview` and a missing `model` resolve to. A vLLM model or an upstream name. |
+| `decisions.auto_model` | the default model | The decision model that answers `"model": "auto"` requests on `/v1/messages` (auto mode, below). A vLLM model or an upstream name. |
 | `decisions.allowed_models` | `["qwen/qwen3.8-27b"]` | vLLM chat models that may be letter-scored. Use the catalog name exactly as `/v1/models` lists it. |
 | `decisions.permutations` | `{"noul": 1, "choice": 2, "score": 1}` | Option orders scored and averaged per question type on vLLM models (1 or 2). A request's own `permutations` overrides it. |
 | `decisions.temperature` | `{"noul": 1.35, "choice": 1.05, "score": 1.45}` | Temperature applied to each question type's probabilities on vLLM models (0.2–5; `1` is off; above 1 softens). Fitted on Qwen3.8-27B; refit if you change the model. |
@@ -468,6 +469,26 @@ model card reports that the base checkpoints are near chance zero-shot on the
 fine-tuned on that benchmark; measure before relying on it
 (`tests/decisions_bench.py --model laya --only calibration`).
 
+## Auto mode on `/v1/messages`
+
+A request to the Anthropic Messages endpoint with `"model": "auto"` is
+answered by a decision model first: the conversation is rendered into one
+state, the decision model (`decisions.auto_model`, defaulting to
+`decisions.default_model`) answers one `choice` question over the candidate
+models, and the winner answers the conversation. The response names the
+model that answered, and `x-mindrouter-decision` carries the winner, its
+probability and the backend that decided. Streaming carries no new SSE
+events — `message_start.model` names the winner.
+
+The decision leg runs with the same operational shape as `/v1/systemone`:
+the enabled gate (404 when off), the candidate allow-list, availability and
+`Retry-After`, quota + RPM before any GPU work, an audited `requests` row
+(`parameters.auto = true`), DLP on the state, fallbacks (`decisions.fallbacks`
+apply to the decision model too), and the `mindrouter_decisions_*` metrics.
+The decision is charged like a decisions request; the chat completion is
+charged once through the normal inference path, including the paid-model
+gate. Full design: [anthropic-auto-design.md](anthropic-auto-design.md).
+
 ## Limitations and known risks
 
 * **Not Jev.** Same request and response shape; different model, different
@@ -500,6 +521,10 @@ fine-tuned on that benchmark; measure before relying on it
 * **A fallback is a different model.** Its numbers differ and its limits
   differ; thresholds tuned on one do not carry over exactly. `model` in the
   response says which answered.
+* **Auto mode picks among chat models only.** A candidate is a decisions name
+  (`decisions.allowed_models` ∪ `decisions.upstreams`) that is also a chat
+  model the gateway serves; an upstream that only speaks System One is never
+  a candidate. At most 20 candidates (letter scoring's option cap).
 * **Position bias** on vLLM models: letter readouts favour positions.
   Averaging over reversed options cancels most of it and is on by default for
   `choice` questions only, where it raised accuracy from 0.643 to 0.718; it

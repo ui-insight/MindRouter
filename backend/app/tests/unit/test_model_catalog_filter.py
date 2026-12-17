@@ -111,9 +111,12 @@ def api():
     return _load_models_api()
 
 
-def _model(modality):
+def _model(modality, modality_override=None):
     m = MagicMock()
     m.modality = modality
+    # Explicit None (not a MagicMock auto-attr) so the override-wins branch
+    # (migration 100) is exercised as "no override set".
+    m.modality_override = modality_override
     return m
 
 
@@ -168,6 +171,37 @@ class TestIsChatModel:
         """A model offered for chat must also be browsable in the catalog."""
         mod, _ = api
         assert mod.CHAT_MODALITIES <= mod.CATALOG_MODALITIES
+
+
+class TestModalityOverride:
+    """Migration 100: an admin-set modality_override wins over the discovery
+    heuristic in the catalog/chat filters, so an image model tagged
+    image_generation stays out of the LLM catalog and out of chat pickers."""
+
+    def test_override_image_generation_excluded_from_catalog(self, api):
+        mod, Modality = api
+        # Discovery says chat (an Ollama FLUX advertises nothing), admin says
+        # image_generation: the catalog must honour the override.
+        assert mod.is_catalog_model(
+            _model(Modality.CHAT, modality_override=Modality.IMAGE_GENERATION)
+        ) is False
+
+    def test_override_chat_included_in_catalog(self, api):
+        mod, Modality = api
+        assert mod.is_catalog_model(
+            _model(Modality.IMAGE_GENERATION, modality_override=Modality.CHAT)
+        ) is True
+
+    def test_override_image_generation_excluded_from_chat(self, api):
+        mod, Modality = api
+        assert mod.is_chat_model(
+            _model(Modality.CHAT, modality_override=Modality.IMAGE_GENERATION)
+        ) is False
+
+    def test_no_override_falls_back_to_modality(self, api):
+        mod, Modality = api
+        assert mod.is_catalog_model(_model(Modality.CHAT)) is True
+        assert mod.is_chat_model(_model(Modality.CHAT)) is True
 
 
 def _strip_comments(source: str) -> str:
@@ -336,11 +370,14 @@ class TestEveryCatalogAppliesTheFilter:
         assert "is_catalog_model" in src, "/api/tags must apply the same filter"
 
     def test_anthropic_models_delegates(self):
-        """It reuses list_models, so it inherits the filter — assert the
+        """It reuses the shared catalog, so it inherits the filter — assert the
         delegation rather than a duplicated filter."""
         src = (_APP / "api" / "anthropic_api.py").read_text()
         i = src.index("async def anthropic_models")
-        assert "list_models" in src[i:i + 600]
+        assert "anthropic_catalog(request, db)" in src[i:i + 1200]
+        models_src = (_APP / "api" / "models_api.py").read_text()
+        j = models_src.index("async def anthropic_catalog")
+        assert "_collect_catalog_models()" in models_src[j:j + 600]
 
     def test_no_other_endpoint_lists_all_backend_models(self):
         """Catch a fourth catalog appearing without the filter."""
@@ -355,8 +392,13 @@ class TestEveryCatalogAppliesTheFilter:
                 # admin operational telemetry: seeing every backend's models,
                 # including image/video/voice, is the point
                 continue
-            # video/image/mesh discovery filter by engine instead, which is fine
+            # video/image/mesh discovery filter by engine instead, which is
+            # fine. v1_openai.py's /images/models also admits any model whose
+            # admin modality_override is image_generation (migration 100), so
+            # it matches the override check as well as the engine guard.
             if re.search(r"engine.*!=.*BackendEngine\.(VIDEO|DIFFUSION|MESH)", src):
+                continue
+            if path.name == "v1_openai.py" and "modality_override" in src:
                 continue
             offenders.append(path.name)
         assert not offenders, (
