@@ -321,3 +321,76 @@ def test_validation_happens_before_any_row_is_mutated():
     validating would commit an approval with no grant applied."""
     body = _crud_fn_src(code_only=True)
     assert body.index("raise ValueError") < body.index("quota_request.status = status")
+
+
+# --------------------------------------------------------------------------
+# RPM after an admin edit (2.9.119)
+#
+# RPM is copied into quotas.rpm_limit, not read from the group. Moving a user
+# to another group copied nothing, and the Edit User form posts its RPM field
+# pre-filled with the current value, so a power-users member stayed at the old
+# group's 200 RPM instead of 1500 for three months.
+# --------------------------------------------------------------------------
+
+
+def _rpm(current=200, prev=3, new=10, group_rpm=1500, submitted=None):
+    return qb.rpm_after_admin_edit(
+        current_rpm=current, previous_group_id=prev, new_group_id=new,
+        new_group_rpm=group_rpm, submitted_rpm=submitted,
+    )
+
+
+def test_group_change_with_prefilled_rpm_takes_the_new_groups_rpm():
+    """The incident: form re-posts 200 untouched while the group changes."""
+    assert _rpm(current=200, submitted=200) == 1500
+
+
+def test_group_change_through_the_api_takes_the_new_groups_rpm():
+    assert _rpm(current=200, submitted=None) == 1500
+
+
+def test_typed_rpm_wins_over_the_group():
+    assert _rpm(current=200, submitted=750) == 750
+
+
+def test_typed_rpm_wins_without_a_group_change():
+    assert _rpm(current=200, prev=10, new=10, submitted=50) == 50
+
+
+def test_no_group_change_keeps_the_current_rpm():
+    """Saving the form for a name change must not reset a custom RPM."""
+    assert _rpm(current=777, prev=10, new=10, submitted=777) == 777
+    assert _rpm(current=777, prev=10, new=10, submitted=None) == 777
+
+
+def test_group_change_to_a_group_without_rpm_keeps_the_current_rpm():
+    assert _rpm(current=200, group_rpm=None, submitted=200) == 200
+
+
+def test_moving_down_a_group_lowers_the_rpm_too():
+    assert _rpm(current=1500, prev=10, new=1, group_rpm=60, submitted=1500) == 60
+
+
+def _section(src, start, end_marker):
+    body = src[src.index(start):]
+    return body[:body.index(end_marker)]
+
+
+def test_edit_user_form_applies_the_rule_and_audits_rpm():
+    routes = (_APP / "dashboard" / "routes.py").read_text()
+    edit = _section(routes, "async def edit_user(", "\n@dashboard_router.")
+    assert "rpm_after_admin_edit(" in edit
+    assert "previous_group_id = target.group_id" in edit
+    # The old unconditional copy of the pre-filled field is gone.
+    assert "quota.rpm_limit = rpm_limit" not in edit
+    assert '"rpm_limit": previous_rpm' in edit
+    tpl = (_APP / "dashboard" / "templates" / "admin" / "user_detail.html").read_text()
+    assert 'id="rpm_limit_help"' in tpl
+
+
+def test_admin_api_patch_user_applies_the_rule_and_audits_rpm():
+    api = (_APP / "api" / "admin_api.py").read_text()
+    patch = _section(api, "async def update_user(", "\n# Group Management")
+    assert "rpm_after_admin_edit(" in patch
+    assert "previous_group_id = user.group_id" in patch
+    assert 'after_value["rpm_limit"] = new_rpm' in patch

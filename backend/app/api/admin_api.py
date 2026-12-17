@@ -31,7 +31,7 @@ from starlette.requests import Request
 from backend.app.api.auth import require_admin, require_admin_or_session, require_admin_read, require_admin_read_or_session
 from backend.app.core.scheduler.policy import get_scheduler
 from backend.app.core.telemetry.registry import get_registry
-from backend.app.core.quota_budget import effective_token_budget
+from backend.app.core.quota_budget import effective_token_budget, rpm_after_admin_edit
 from backend.app.db import crud
 from backend.app.db.models import ApiKeyStatus, BackendEngine, BackendStatus, Group, RequestStatus, User, UserRole
 from backend.app.db.session import get_async_db, get_async_db_context
@@ -1982,6 +1982,7 @@ async def update_user(
         )
 
     # Validate group if changing
+    group = None
     if "group_id" in updates and updates["group_id"] is not None:
         group = await crud.get_group_by_id(db, updates["group_id"])
         if not group:
@@ -1990,7 +1991,26 @@ async def update_user(
                 detail=f"Group with id {updates['group_id']} not found",
             )
 
+    previous_group_id = user.group_id
     updated = await crud.update_user(db, user_id, **updates)
+
+    # RPM is copied into the quota row, not read from the group, so a group
+    # change must carry the new group's RPM with it.
+    before_value = None
+    after_value = dict(updates)
+    if group is not None:
+        quota = await crud.get_user_quota(db, user_id)
+        if quota is not None:
+            new_rpm = rpm_after_admin_edit(
+                current_rpm=quota.rpm_limit,
+                previous_group_id=previous_group_id,
+                new_group_id=group.id,
+                new_group_rpm=group.rpm_limit,
+            )
+            if new_rpm != quota.rpm_limit:
+                before_value = {"group_id": previous_group_id, "rpm_limit": quota.rpm_limit}
+                after_value["rpm_limit"] = new_rpm
+                quota.rpm_limit = new_rpm
 
     await crud.log_admin_action(
         db,
@@ -1998,7 +2018,8 @@ async def update_user(
         action="user.update",
         entity_type="user",
         entity_id=str(user_id),
-        after_value=updates,
+        before_value=before_value,
+        after_value=after_value,
         ip_address=_get_client_ip(http_request),
     )
 
