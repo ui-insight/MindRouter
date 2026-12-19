@@ -33,7 +33,7 @@ Interactive API docs are also available at `/docs` (Swagger UI) and `/redoc` (Re
 - **Image Generation**: Text-to-image and image-to-image / reference edit via `/v1/images/generations` and `/v1/images/edits` (diffusion backends; per-account enablement)
 - **Video Generation**: Asynchronous text-to-video with keyframe conditioning via `/v1/videos` (per-account enablement, per-user storage quota)
 - **Image to 3D**: Asynchronous image-to-mesh via `/v1/meshes`: one picture in, a textured GLB (PBR) and a preview out, with a 3D viewer tab. Models: Hunyuan3D 2.1 (default), TRELLIS.2 and Pixal3D, each on its own GPU worker (`mesh-worker/`). Admin → Meshes sets the service switch, default model, face/texture ranges, per-model caps and settings, and license acceptance (per-account enablement, per-user storage quota). See [docs/mesh-api.md](docs/mesh-api.md)
-- **Document OCR**: Text extraction from PDFs and images via `/v1/ocr`
+- **Document OCR**: Text extraction from PDFs and images via `/v1/ocr` and `/v1/ocrmd`, plus Office documents (DOCX, PPTX, XLSX, DOC, PPT, XLS) when LibreOffice is installed (optional; see [Building without LibreOffice](#building-without-libreoffice))
 - **Structured Outputs**: JSON schema validation across all backends
 - **Quota Management**: Per-user token budgets with role-based weights
 - **Node/Backend Architecture**: Separate physical GPU nodes from inference endpoints — one sidecar poll per node, GPU-to-backend assignment
@@ -65,7 +65,9 @@ Interactive API docs are also available at `/docs` (Swagger UI) and `/redoc` (Re
 # Copy environment template
 cp .env.example .env
 
-# Edit .env with your settings (database passwords, secret key, etc.)
+# Edit .env with your settings (database passwords, secret key, etc.).
+# Optional: INSTALL_LIBREOFFICE=false builds a smaller image that cannot OCR
+# Office documents; see "Building without LibreOffice" below before building.
 nano .env
 
 # Start all services
@@ -77,6 +79,36 @@ docker compose exec app alembic upgrade head
 # Seed development data
 docker compose exec app python scripts/seed_dev_data.py
 ```
+
+### Building without LibreOffice
+
+The image includes LibreOffice by default. MindRouter uses it for one job: letting the OCR endpoints (`/v1/ocr`, `/v1/ocrmd`) read Office documents. LibreOffice lays a DOCX, PPTX, XLSX, DOC, PPT or XLS file out into pages, the way it would print, and the OCR model reads those pages as images. That keeps the reading order of columns, text boxes, tables and slides, catches text that exists only inside pictures (a scan pasted into a report, a screenshot on a slide), and covers the older binary formats.
+
+LibreOffice is also the largest optional part of the image. If you don't need OCR of Office documents, build without it:
+
+```bash
+# Set it in .env (INSTALL_LIBREOFFICE=false), or pass it for one build:
+INSTALL_LIBREOFFICE=false docker compose build
+
+# Production stack (deploy/DEPLOYMENT.md): it is a build setting, so it goes
+# in the shell or .env, not in .env.prod
+INSTALL_LIBREOFFICE=false docker compose -f docker-compose.prod.yml up -d --build
+
+# Plain docker
+docker build --build-arg INSTALL_LIBREOFFICE=false -t mindrouter .
+```
+
+What changes without LibreOffice:
+
+| | With LibreOffice (default) | Without |
+|---|---|---|
+| OCR of images (PNG, JPEG, WebP, GIF, TIFF, BMP) and PDFs | Yes | Yes |
+| OCR of Office documents (DOCX, PPTX, XLSX, DOC, PPT, XLS) | Yes | No: refused with `415` and a message asking for a PDF, before any quota is used |
+| Chat attachments (DOCX, XLSX, PPTX text) | Yes | Yes (read with Python libraries, no LibreOffice) |
+| Everything else | Yes | Yes |
+| Image size | Larger | Smaller (LibreOffice is the largest optional part) |
+
+For many installations this is a worthwhile trade: users can still OCR an Office document by exporting it to PDF first. The admin OCR page (`/admin/ocr-config`) and the app's startup log (`ocr_office_documents`) show whether the running image has LibreOffice. The value must be `true` or `false`; anything else fails the build. Switching later only takes a rebuild.
 
 ### API Access
 

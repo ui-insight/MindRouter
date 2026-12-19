@@ -62,6 +62,80 @@ logger = get_logger(__name__)
 Image.MAX_IMAGE_PIXELS = 256_000_000
 
 
+# ---------------------------------------------------------------------------
+# Office documents (optional: needs LibreOffice)
+# ---------------------------------------------------------------------------
+
+# Office documents reach the model the way PDFs do, as page images: headless
+# LibreOffice lays the document out into PDF pages, as it would print them,
+# so the model sees columns, tables, slides and the text inside pictures.
+# LibreOffice is optional at install time (Dockerfile build argument
+# INSTALL_LIBREOFFICE, default true). Without it, images and PDFs are read as
+# usual and Office documents are refused up front with OFFICE_UNAVAILABLE_MESSAGE.
+OFFICE_TYPES = {
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/msword": ".doc",
+    "application/vnd.ms-powerpoint": ".ppt",
+    "application/vnd.ms-excel": ".xls",
+}
+OFFICE_EXTENSIONS = frozenset(OFFICE_TYPES.values())
+
+OFFICE_UNAVAILABLE_MESSAGE = (
+    "Office documents (DOCX, PPTX, XLSX, DOC, PPT, XLS) cannot be read on this "
+    "server: it was installed without LibreOffice, which lays them out into "
+    "pages for OCR. Save or export the document as a PDF and send that instead."
+)
+
+_IMAGE_FORMATS = "images (PNG, JPEG, WebP, GIF, TIFF, BMP)"
+
+
+class OfficeConversionUnavailable(RuntimeError):
+    """An Office document arrived and LibreOffice is not installed.
+
+    A RuntimeError, so a caller that maps RuntimeError still fails the
+    request; the OCR endpoints catch it first and answer 415."""
+
+    def __init__(self, message: str = OFFICE_UNAVAILABLE_MESSAGE):
+        super().__init__(message)
+
+
+def libreoffice_path() -> str | None:
+    """The LibreOffice binary Office documents are converted with, or None
+    when this installation has none (built with INSTALL_LIBREOFFICE=false)."""
+    return shutil.which("libreoffice") or shutil.which("soffice")
+
+
+def office_ocr_available() -> bool:
+    """True when Office documents can be OCR'd here (LibreOffice is on PATH)."""
+    return libreoffice_path() is not None
+
+
+def office_suffix(content_type: str, filename: str | None) -> str | None:
+    """The Office file suffix to convert a document with, or None when it is
+    not an Office document. The content type decides; the filename extension
+    is only consulted for a type that is neither PDF nor an image."""
+    suffix = OFFICE_TYPES.get(content_type)
+    if suffix is None and content_type != "application/pdf" and not content_type.startswith("image/"):
+        ext = Path(filename or "").suffix.lower()
+        if ext in OFFICE_EXTENSIONS:
+            suffix = ext
+    return suffix
+
+
+def supported_formats(office_available: bool | None = None) -> str:
+    """The formats the OCR endpoints accept here, for error messages."""
+    if office_available is None:
+        office_available = office_ocr_available()
+    if office_available:
+        return f"{_IMAGE_FORMATS}, PDF, and Office documents (DOCX, PPTX, XLSX, DOC, PPT, XLS)"
+    return (
+        f"{_IMAGE_FORMATS} and PDF (Office documents need LibreOffice, "
+        "which this server does not have)"
+    )
+
+
 _DEFAULT_PROMPT_OCRMD = (
     "Convert ALL of the following page images to well-structured markdown. "
     "Render tables as proper markdown tables with correct columns and rows. "
@@ -400,8 +474,10 @@ async def document_to_images(
     """
     Convert a document to a list of PNG byte buffers (one per page).
 
-    Supports: images, PDFs, DOCX, PPTX, XLSX.
-    Office formats are converted via LibreOffice headless → PDF → images.
+    Supports: images, PDFs, and (when LibreOffice is installed) DOCX, PPTX,
+    XLSX, DOC, PPT and XLS. Office formats are converted via LibreOffice
+    headless → PDF → images; without LibreOffice they raise
+    OfficeConversionUnavailable.
     """
     # Images: single page (or multi-frame GIF/TIFF). Decoding runs off the
     # event loop like the PDF branch, and the frame count is bounded so a
@@ -415,20 +491,7 @@ async def document_to_images(
         return await _pdf_to_images(file_bytes, dpi)
 
     # Office formats → PDF → images
-    office_types = {
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
-        "application/msword": ".doc",
-        "application/vnd.ms-powerpoint": ".ppt",
-        "application/vnd.ms-excel": ".xls",
-    }
-    suffix = office_types.get(content_type)
-    if suffix is None:
-        # Try to infer from filename extension
-        ext = Path(filename).suffix.lower()
-        if ext in (".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls"):
-            suffix = ext
+    suffix = office_suffix(content_type, filename)
     if suffix:
         pdf_bytes = await _office_to_pdf(file_bytes, suffix)
         return await _pdf_to_images(pdf_bytes, dpi)
@@ -491,20 +554,19 @@ async def _pdf_to_images_range(
 
 
 async def _office_to_pdf(file_bytes: bytes, suffix: str) -> bytes:
-    """Convert Office document to PDF via LibreOffice headless."""
-    async with _conversions:
-        return await _office_to_pdf_unlimited(file_bytes, suffix)
+    """Convert Office document to PDF via LibreOffice headless.
 
-
-async def _office_to_pdf_unlimited(file_bytes: bytes, suffix: str) -> bytes:
-    """The LibreOffice conversion itself; _office_to_pdf holds the limit."""
-    lo_path = shutil.which("libreoffice") or shutil.which("soffice")
+    Raises OfficeConversionUnavailable at once, without waiting for a
+    conversion slot, when this installation has no LibreOffice."""
+    lo_path = libreoffice_path()
     if not lo_path:
-        raise RuntimeError(
-            "LibreOffice is not installed. Office document OCR requires "
-            "'libreoffice' or 'soffice' on PATH."
-        )
+        raise OfficeConversionUnavailable()
+    async with _conversions:
+        return await _office_to_pdf_unlimited(file_bytes, suffix, lo_path)
 
+
+async def _office_to_pdf_unlimited(file_bytes: bytes, suffix: str, lo_path: str) -> bytes:
+    """The LibreOffice conversion itself; _office_to_pdf holds the limit."""
     with tempfile.TemporaryDirectory(prefix="ocr_lo_") as tmpdir:
         input_path = Path(tmpdir) / f"input{suffix}"
         input_path.write_bytes(file_bytes)
@@ -1205,20 +1267,10 @@ async def _perform_ocr_admitted(
     # found").  Resolving here covers every caller; a real name is unchanged.
     model, _ = get_registry().resolve_alias(model)
 
-    # For Office docs, convert to PDF first (then treat as PDF)
-    office_types = {
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
-        "application/msword": ".doc",
-        "application/vnd.ms-powerpoint": ".ppt",
-        "application/vnd.ms-excel": ".xls",
-    }
-    suffix = office_types.get(content_type)
-    if suffix is None and not is_pdf and not content_type.startswith("image/"):
-        ext = Path(filename).suffix.lower()
-        if ext in (".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls"):
-            suffix = ext
+    # For Office docs, convert to PDF first (then treat as PDF). Without
+    # LibreOffice this raises OfficeConversionUnavailable; the endpoints
+    # refuse Office uploads before admission, so this is the backstop.
+    suffix = office_suffix(content_type, filename)
     if suffix:
         t0 = _time.monotonic()
         file_bytes = await _office_to_pdf(file_bytes, suffix)

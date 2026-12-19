@@ -18,6 +18,14 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        # true (default) or false. LibreOffice lets /v1/ocr and /v1/ocrmd read
+        # Office documents (DOCX, PPTX, XLSX, DOC, PPT, XLS); false leaves it
+        # out for a much smaller image, and those endpoints then read images
+        # and PDFs only. A build setting, so it is NOT read from .env.prod:
+        # pass it in the shell (INSTALL_LIBREOFFICE=false docker compose -f
+        # docker-compose.prod.yml up -d --build) or put it in .env.
+        INSTALL_LIBREOFFICE: ${INSTALL_LIBREOFFICE:-true}
     # No host port - nginx proxies on internal network
     env_file:
       - .env.prod

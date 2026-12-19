@@ -337,10 +337,14 @@ async def public_dashboard(
     if user_id:
         user = await crud.get_user_by_id(db, user_id)
 
+    # OCR reads Office documents only where LibreOffice is installed.
+    from backend.app.services.ocr import office_ocr_available
+
     return templates.TemplateResponse(
         "public/index.html",
         {
             "request": request,
+            "office_ocr_available": office_ocr_available(),
             "app_name": settings.app_name,
             "total_backends": len(all_backends),
             "healthy_backends": len(healthy_backends),
@@ -365,9 +369,13 @@ async def documentation(
     if user_id:
         user = await crud.get_user_by_id(db, user_id)
 
+    # The OCR section says whether this installation reads Office documents
+    # (they need LibreOffice, which is optional at install time).
+    from backend.app.services.ocr import office_ocr_available
+
     return templates.TemplateResponse(
         "public/documentation.html",
-        {"request": request, "user": user},
+        {"request": request, "user": user, "office_ocr_available": office_ocr_available()},
     )
 
 
@@ -5259,6 +5267,10 @@ async def admin_ocr_config(
     aliases = await crud.get_all_model_aliases(db)
     multimodal_models, multimodal_aliases = _ocr_model_choices(all_models, aliases)
 
+    # Office documents need LibreOffice, optional at install time; show
+    # which this installation has, since the API refuses them without it.
+    from backend.app.services.ocr import libreoffice_path
+
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
         "admin/ocr_config.html",
@@ -5266,6 +5278,7 @@ async def admin_ocr_config(
             "request": request,
             "user": user,
             **masq,
+            "libreoffice_path": libreoffice_path(),
             "multimodal_models": multimodal_models,
             "multimodal_aliases": multimodal_aliases,
             "enabled": await crud.get_config_json(db, "ocr.enabled", True),

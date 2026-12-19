@@ -87,6 +87,24 @@ sudo chown -R 1000:1000 /srv/mindrouter/artifacts /srv/mindrouter/video
 
 The `chown` is the part that bites. Docker silently creates a missing bind-mount source as a **root-owned** directory, while the application container runs as **uid 1000**. A root-owned artifact directory does not stop anything: the container starts, passes its health check, serves traffic, and then every artifact and upload write fails at runtime, long after the deploy looked successful. Leave the archive database directory alone — the MariaDB image initializes and takes ownership of its own data directory on first start.
 
+
+**Choose: with or without LibreOffice.** The image includes LibreOffice by default. MindRouter uses it for one thing: letting `/v1/ocr` and `/v1/ocrmd` read Office documents (DOCX, PPTX, XLSX, DOC, PPT, XLS). LibreOffice lays each document out into pages, the way it would print, and the OCR model reads those pages as images, so it keeps the reading order of columns, text boxes, tables and slides, reads text that exists only inside pictures (a scan pasted into a report, a screenshot on a slide), and handles the older binary formats. It is also the largest optional part of the image.
+
+| | With LibreOffice (default) | Without |
+|---|---|---|
+| OCR of images (PNG, JPEG, WebP, GIF, TIFF, BMP) and PDFs | Yes | Yes |
+| OCR of Office documents | Yes | No: refused with `415` and a message asking for a PDF, before any quota is used |
+| Chat attachments (DOCX, XLSX, PPTX text) | Yes | Yes (read with Python libraries) |
+| Image size | Larger | Smaller (LibreOffice is the largest optional part) |
+
+For many sites leaving it out is a worthwhile trade: users can still OCR an Office document by exporting it to PDF first. To leave it out, record the choice in the `.env` file next to the compose file (create it if it does not exist). It is a **build** setting, so it does **not** go in `.env.prod`, which only reaches the running container:
+
+```bash
+echo "INSTALL_LIBREOFFICE=false" >> .env
+```
+
+Every later `docker compose -f docker-compose.prod.yml ... --build` then keeps LibreOffice out. To add it back, set the line to `true` (or delete it) and rebuild. The value must be `true` or `false`; anything else fails the build.
+
 ## Step 4: Configure SSL Certificate
 
 The Docker nginx container expects SSL certificates at `./nginx/ssl/`.
@@ -144,7 +162,8 @@ sudo setsebool -P container_manage_cgroup 1
 ```bash
 cd /opt/mindrouter
 
-# Build and start containers
+# Build and start containers. LibreOffice is included unless you chose
+# otherwise in Step 3 (INSTALL_LIBREOFFICE=false in .env or the shell).
 docker compose -f docker-compose.prod.yml up -d --build
 
 # Check status
@@ -153,6 +172,16 @@ docker compose -f docker-compose.prod.yml ps
 # View logs
 docker compose -f docker-compose.prod.yml logs -f app
 ```
+
+### Check: with or without LibreOffice
+
+**Admin → OCR** (`/admin/ocr-config`) says whether this image can read Office documents, and the app logs `ocr_office_documents` with `available=true` or `false` at startup:
+
+```bash
+docker compose -f docker-compose.prod.yml logs app | grep ocr_office_documents
+```
+
+To change your mind later, edit `INSTALL_LIBREOFFICE` in `.env` (see Step 3) and rebuild with the command above. See [Building without LibreOffice](../README.md#building-without-libreoffice) for the full comparison.
 
 ## Step 9: Run Database Migrations
 
