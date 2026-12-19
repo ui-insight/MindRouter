@@ -1625,7 +1625,8 @@ class TestSettings:
         assert cfg == {"enabled": False, "default_model": "qwen/qwen3.8-27b", "allowed_models": ["qwen/qwen3.8-27b"],
                        "max_state_chars": 32_000, "fanout": 8, "backend_concurrency": 4, "upstreams": {},
                        "permutations": {"noul": 1, "choice": 2, "score": 1},
-                       "temperature": {"noul": 1.35, "choice": 1.05, "score": 1.45}, "fallbacks": {}}
+                       "temperature": {"noul": 1.35, "choice": 1.05, "score": 1.45}, "fallbacks": {},
+                       "auto_model": "qwen/qwen3.8-27b"}
         db.execute.assert_awaited_once()   # one query for every decisions.* key, not one per key
 
     async def test_rows_are_json_decoded_and_upstreams_parsed(self):

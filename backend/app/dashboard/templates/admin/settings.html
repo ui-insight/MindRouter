@@ -240,6 +240,11 @@
                                     <div class="form-text">Answers <code>jev-latest</code>, <code>jev-preview</code> and requests that name no model. A vLLM model or an upstream name.</div>
                                 </div>
                                 <div class="mb-3">
+                                    <label for="decisions_auto_model" class="form-label">Auto model (for <code>/v1/messages</code> auto mode)</label>
+                                    <input type="text" class="form-control" id="decisions_auto_model" name="decisions_auto_model" value="{{ decisions_auto_model }}" placeholder="defaults to the default model">
+                                    <div class="form-text">The decision model that answers <code>"model": "auto"</code> requests on the Anthropic Messages endpoint: it picks which catalog model answers the conversation. Must be one of the models above. Leave empty to use the default model.</div>
+                                </div>
+                                <div class="mb-3">
                                     <label for="decisions_allowed_models" class="form-label">vLLM models (comma-separated)</label>
                                     <input type="text" class="form-control" id="decisions_allowed_models" name="decisions_allowed_models" value="{{ decisions_allowed_models }}">
                                     <div class="form-text">Catalog names exactly as <code>/v1/models</code> lists them (for example <code>qwen/qwen3.8-27b</code>). Only models this scoring method has been validated on. At most 20 options per choice.</div>
@@ -268,7 +273,7 @@
                                 <button type="submit" class="btn btn-primary btn-sm">Save</button>
                             </form>
                             {% else %}
-                            <p class="mb-0">Decisions API: <span class="badge {% if decisions_enabled %}bg-success">Enabled{% else %}bg-secondary">Disabled{% endif %}</span> &middot; default <code>{{ decisions_default_model }}</code> &middot; vLLM <code>{{ decisions_allowed_models or '(none)' }}</code> &middot; upstream <code>{{ decisions_upstream_names | join(', ') or '(none)' }}</code></p>
+                            <p class="mb-0">Decisions API: <span class="badge {% if decisions_enabled %}bg-success">Enabled{% else %}bg-secondary">Disabled{% endif %}</span> &middot; default <code>{{ decisions_default_model }}</code> &middot; auto <code>{{ decisions_auto_model or '(default model)' }}</code> &middot; vLLM <code>{{ decisions_allowed_models or '(none)' }}</code> &middot; upstream <code>{{ decisions_upstream_names | join(', ') or '(none)' }}</code></p>
                             {% endif %}
                         </div>
                     </div>

@@ -38,6 +38,7 @@ the in-app [`/documentation`](#api-reference) page):
 - [Voice (TTS / STT)](voice-api.md) — `/v1/audio/speech`, `/v1/audio/transcriptions`
 - [Media studio integration guide](media-studio-integration.md) — end-to-end recipe: images → video keyframes → clips → stitch → narration (for building a storyboarding / ad-mockup app)
 - [Decisions API / System One (experimental)](decisions-api.md) — `/v1/systemone` (alias `/v1/decisions`): TypeSafe's System One wire format (Jev) for typed `noul` / `choice` / `score` decisions with probabilities; `model` selects letter scoring on a vLLM model or an upstream decision server such as Laya
+- [Anthropic auto mode & model discovery](anthropic-auto-design.md) — `"model": "auto"` on `/v1/messages` (a decision model picks the answering model, reusing the System One engine), the Anthropic-shaped `/anthropic/v1/models` list, the Claude Code `/model` picker view (`claude-router-<hex>` ids so non-Claude models appear), and the `decisions.auto_model` setting. Design and implementation notes
 - [Extraction API / System One: Extract](extract-api.md) — `/v1/systemone/extract` (alias `/v1/extract`): Cloudflare Clairic's wire format for typed values (text, numbers, dates, lists, estimates, forecasts) from text, JSON, images and PDFs, each with a confidence and a null probability; DLP under the site policy
 
 ### Operator / admin guides
@@ -683,9 +684,9 @@ This endpoint accepts and returns data in the Anthropic Messages API format. Ant
 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
-| POST | `/anthropic/v1/messages` | API Key | Anthropic Messages API (streaming and non-streaming) |
+| POST | `/anthropic/v1/messages` | API Key | Anthropic Messages API (streaming and non-streaming). `"model": "auto"` is answered by a decision model that picks which catalog model answers — see [auto mode](#auto-mode) |
 | POST | `/v1/messages` | API Key | Same handler, also mounted at the OpenAI base path for clients that append `/v1/messages` to a bare host |
-| GET | `/anthropic/v1/models` | API Key | Model list served at the Anthropic base path (delegates to `/v1/models`; identical response body) |
+| GET | `/anthropic/v1/models` | API Key | Model list at the Anthropic base path, in Anthropic's list shape (`{data: [{name, …}]}`), projected from `/v1/models`; includes `auto` when auto mode is enabled |
 
 #### Messages
 
@@ -760,6 +761,39 @@ message = client.messages.create(
 - Structured output via `output_config.format` with `type: "json_schema"`
 - Parameters: `max_tokens` (required), `temperature`, `top_p`, `top_k`, `stop_sequences`, `stream`
 - `metadata.user_id` mapping
+
+#### Auto mode
+
+`"model": "auto"` on either messages path is answered by a decision model
+first (the System One engine, `decisions.auto_model`, defaulting to
+`decisions.default_model`): the conversation is rendered into one state, the
+decision model answers one `choice` question over the candidate chat models
+(`decisions.allowed_models` ∪ `decisions.upstreams`, chat-capable only, at
+most 20), and the winner answers the conversation. The response's `model`
+names the winner, and the `x-mindrouter-decision` header carries it with its
+probability and the deciding backend; streaming carries no new SSE events
+(`message_start.model` names the winner). Off unless `decisions.enabled`
+(404 when off). The decision is metered and audited like a `/v1/systemone`
+request; the chat completion is charged once through the normal path,
+including the paid-model gate. Full design and limits:
+[anthropic-auto-design.md](anthropic-auto-design.md).
+
+#### Claude Code model picker
+
+Claude Code's `/model` picker only keeps a gateway model whose `id` contains
+`claude` or `anthropic` — a client-side filter no gateway response can
+override. So when Claude Code (User-Agent `claude-cli/…` or `claude-code/…`)
+lists models, MindRouter rewrites every non-Claude id to
+`claude-router-<hex>` (the scheme LiteLLM uses), carrying `source_model` for
+readability and a `[1m]` mark for a ≥1M-token window, and decodes that id back
+to the real catalog name on `/v1/messages`. The result: your Qwen/Gemma models
+appear in the picker (with `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`
+set), and selecting one routes to the real model. Claude Desktop (third-party
+inference, gateway provider) gets the same list; set its gateway base URL to
+the host or the host plus `/anthropic`, without `/v1`. Every other client sees
+the plain catalog ids. A forged or stale `claude-router-…` id is never trusted —
+it only decodes when it re-encodes to itself. Full design:
+[anthropic-auto-design.md](anthropic-auto-design.md#25-the-claude-code-picker-view).
 
 > **Note:** This is inbound-only -- there are no Anthropic backends. Requests are translated to canonical format and routed to Ollama/vLLM backends like any other request.
 
@@ -2337,8 +2371,9 @@ In addition to the environment variables above, MindRouter stores runtime config
 | `chat.core_models` | JSON array | `[]` | Models pinned to chat dropdown |
 | `sampling.policies` | JSON object | `{}` | Per-model `min_temperature` floor and `max_tokens` cap applied at the gateway (`"*"` = every model); see "Sampling guard rails" |
 | `scheduler.affinity` | JSON object | `{"enabled": false, "min_prompt_tokens": 8000, "max_skew": 4}` | Conversation affinity: keep a long conversation on the backend holding its prompt cache unless it has more than `max_skew` extra requests in flight; see "Conversation affinity" |
-| `decisions.enabled` | boolean | `false` | **Experimental** System One API (`/v1/systemone`) master switch |
+| `decisions.enabled` | boolean | `false` | **Experimental** System One API (`/v1/systemone`) master switch; also gates auto mode on `/v1/messages` |
 | `decisions.default_model` | string | `qwen/qwen3.8-27b` | What `jev-latest` / a missing `model` resolves to: a vLLM model or an upstream name |
+| `decisions.auto_model` | string | the default model | The decision model that answers `"model": "auto"` requests on `/v1/messages` (auto mode): a vLLM model or an upstream name. See [anthropic-auto-design.md](anthropic-auto-design.md) |
 | `decisions.allowed_models` | JSON array | `["qwen/qwen3.8-27b"]` | vLLM chat models that may be letter-scored (catalog names) |
 | `decisions.permutations` | JSON object | `{"noul": 1, "choice": 2, "score": 1}` | Option orders scored and averaged per question type on vLLM models |
 | `decisions.temperature` | JSON object | `{"noul": 1.35, "choice": 1.05, "score": 1.45}` | Temperature applied to each question type's probabilities on vLLM models (`1` = off) |

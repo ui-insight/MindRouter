@@ -16,10 +16,10 @@
 
 import json
 import uuid
-from typing import AsyncIterator, Tuple
+from typing import AsyncIterator, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.model_availability import (
@@ -30,15 +30,27 @@ from backend.app.api.model_availability import (
     unavailable_message,
 )
 from backend.app.api.auth import authenticate_request
+from backend.app.core import claude_code_ids
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.core.translators.anthropic_in import AnthropicInTranslator
 from backend.app.db.models import ApiKey, User
 from backend.app.db.session import get_async_db
 from backend.app.logging_config import bind_request_context, get_logger
+from backend.app.services.decisions import AUTO_MODEL_ID, decide_auto_model
+from backend.app.services.decisions.auto import DECISION_HEADER
 from backend.app.services.inference import InferenceService
 
 logger = get_logger(__name__)
 router = APIRouter(tags=["anthropic"])
+
+
+def _anthropic_error(status_code: int, error_type: str, message: str, headers: Optional[dict] = None):
+    """An Anthropic-shaped error envelope (the shape /anthropic/v1/* uses)."""
+    return JSONResponse(
+        status_code=status_code,
+        content={"type": "error", "error": {"type": error_type, "message": message}},
+        headers=headers,
+    )
 
 
 @router.post("/anthropic/v1/messages")
@@ -91,6 +103,61 @@ async def messages(
 
     model = body.get("model", canonical.model)
 
+    # Claude Code's picker lists every non-Claude model under a reversible
+    # claude-router-<hex> id (core/claude_code_ids.py), so a request may name
+    # that listed id instead of the real catalog name. Decode it back before
+    # anything else reads the model: an id that does not re-encode to itself is
+    # not trusted, and an unknown one falls through to the normal 404.
+    if claude_code_ids.looks_listed(canonical.model):
+        decoded = claude_code_ids.decode(canonical.model)
+        if decoded is not None:
+            canonical.model = decoded
+            model = decoded
+
+    # Auto mode: a decision model picks which catalog model answers the
+    # conversation (services/decisions/auto.py). The decision leg runs with
+    # the full decisions operational shape — enabled gate, candidates,
+    # availability, quota, audit row, DLP, fallbacks — and its winner becomes
+    # canonical.model for the normal inference path below.
+    decision_meta: Optional[dict] = None
+    if canonical.model == AUTO_MODEL_ID:
+        try:
+            decision = await decide_auto_model(
+                db,
+                user=user,
+                api_key=api_key,
+                request=request,
+                messages=canonical.messages,
+                system=body.get("system"),
+                endpoint=request.url.path,
+            )
+        except Exception as e:
+            from backend.app.services.decisions.auto import AutoModelError
+
+            if not isinstance(e, AutoModelError):
+                raise
+            logger.warning(
+                "anthropic_auto_mode_refused",
+                status_code=e.status_code, error_type=type(e).__name__,
+            )
+            _type = (
+                "not_found_error" if e.status_code == 404
+                else "invalid_request_error" if e.status_code in (400, 422)
+                else "overloaded_error" if e.status_code == 503
+                else "api_error"
+            )
+            return _anthropic_error(e.status_code, _type, e.detail, e.headers)
+        canonical.model = decision.model
+        model = decision.model
+        decision_meta = {
+            "model": decision.model,
+            "backend": decision.backend_name,
+            "probability": decision.probability,
+            **({"fallback": decision.fallback} if decision.fallback else {}),
+            **({"truncated": True} if decision.truncated else {}),
+            **decision.extras,
+        }
+
     # Early model validation — reject unknown models before queuing
     registry = get_registry()
     canonical.model, _ = registry.resolve_alias(canonical.model)
@@ -102,27 +169,23 @@ async def messages(
             raw_model=body.get("model"),
             availability=_availability,
         )
-        from fastapi.responses import JSONResponse
-
         _unavailable = _availability == UNAVAILABLE
-        return JSONResponse(
-            status_code=(
-                status.HTTP_503_SERVICE_UNAVAILABLE
-                if _unavailable
-                else status.HTTP_404_NOT_FOUND
-            ),
-            content={
-                "type": "error",
-                "error": {
-                    "type": "overloaded_error" if _unavailable else "not_found_error",
-                    "message": unavailable_message(canonical.model, _availability),
-                },
-            },
-            headers={"Retry-After": str(RETRY_AFTER_SECONDS)} if _unavailable else None,
+        return _anthropic_error(
+            status.HTTP_503_SERVICE_UNAVAILABLE if _unavailable else status.HTTP_404_NOT_FOUND,
+            "overloaded_error" if _unavailable else "not_found_error",
+            unavailable_message(canonical.model, _availability),
+            {"Retry-After": str(RETRY_AFTER_SECONDS)} if _unavailable else None,
         )
 
     # Create inference service
     service = InferenceService(db)
+
+    # The decision header: which model auto mode picked, and how sure it was.
+    # Streaming carries no new SSE events (message_start.model already names
+    # the winner); this header and the audit row carry the decision.
+    decision_headers = (
+        {DECISION_HEADER: _decision_header_value(decision_meta)} if decision_meta else {}
+    )
 
     # Handle streaming vs non-streaming
     if canonical.stream:
@@ -137,11 +200,31 @@ async def messages(
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
                 "X-Request-ID": request_id,
+                **decision_headers,
             },
         )
     else:
         response = await service.chat_completion(canonical, user, api_key, request)
-        return AnthropicInTranslator.format_response(response, model)
+        body = AnthropicInTranslator.format_response(response, model)
+        if decision_headers:
+            return JSONResponse(content=body, headers=decision_headers)
+        return body
+
+
+def _decision_header_value(decision_meta: dict) -> str:
+    """``x-mindrouter-decision``: model=…; p=…; backend=… (probabilities to 2
+    places; the full answer is in the audit row)."""
+    parts = [f"model={decision_meta.get('model', '?')}"]
+    probability = decision_meta.get("probability")
+    if probability is not None:
+        try:
+            parts.append(f"p={float(probability):.2f}")
+        except (TypeError, ValueError):
+            pass
+    backend = decision_meta.get("backend")
+    if backend:
+        parts.append(f"backend={backend}")
+    return "; ".join(parts)
 
 
 async def _stream_anthropic_events(
@@ -371,6 +454,14 @@ async def anthropic_models(
     db: AsyncSession = Depends(get_async_db),
     auth: Tuple[User, ApiKey] = Depends(authenticate_request),
 ):
-    """Serve model list at the Anthropic base path for CoWork compatibility."""
-    from backend.app.api.models_api import list_models
-    return await list_models(request=request, db=db, auth=auth)
+    """Serve the model list at the Anthropic base path, in Anthropic's list
+    shape ({data: [{id, type: "model", ...}]}), from the same catalog
+    /v1/models serves. ``auto`` appears only when auto mode is available.
+    Claude Code and Claude Desktop get the picker view: every non-Claude id is
+    rewritten to claude-router-<hex> so their model pickers keep it.
+
+    This must not call the /v1/models handler: that one returns a ready
+    JSONResponse to Anthropic clients, not a model list."""
+    from backend.app.api.models_api import anthropic_catalog
+
+    return await anthropic_catalog(request, db)
