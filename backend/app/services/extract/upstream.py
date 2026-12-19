@@ -21,9 +21,15 @@
 
 ``url`` is the server root (``/v1/extract`` is appended); ``model`` is the name
 sent upstream (``null`` omits it); ``images`` / ``documents`` say whether the
-server takes those inputs. A server registered as a backend with engine
-``extract`` and the same URL is health-polled and skipped while down
-(``registry.extract_server_state``).
+server takes those inputs. ``replicas`` lists more copies of the same model,
+each ``{"url": ..., "api_key": ...}``; the other keys are shared.
+
+A server registered as a backend with engine ``extract`` and the same URL is
+health-polled and skipped while down (``registry.extract_server_state``).
+Registered copies are scheduled like LLM backends
+(core/scheduler/upstream_dispatch.py): fair share, the least busy healthy copy,
+each copy's ``max_concurrent``, and failover to another copy. A model with no
+usable registered copy is dialed directly at its first unregistered address.
 
 The reply is not trusted: its answers must be exactly the requested fields,
 its scores probabilities, its token counts plausible. By default the runtime's
@@ -42,7 +48,7 @@ import httpx
 
 from backend.app.logging_config import get_logger
 from backend.app.services.decisions.systemone import SystemOneValidationError
-from backend.app.services.decisions.upstream import _detail_text
+from backend.app.services.decisions.upstream import _detail_text, parse_replicas
 
 from . import ExtractBackendError
 
@@ -52,7 +58,7 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/\-]{0,99}$")
 DEFAULT_TIMEOUT = 120.0
 # PDF pages and the first request of a new field-type combination take seconds.
 MAX_TIMEOUT = 300.0
-_KEYS = {"url", "api_key", "model", "timeout", "images", "documents"}
+_KEYS = {"url", "api_key", "model", "timeout", "images", "documents", "replicas"}
 
 USAGE_KEYS = ("state_tokens", "image_tokens", "schema_tokens", "input_tokens", "output_tokens", "passes")
 # Token counts land in INT columns. Clairic's ``input_tokens`` re-counts the
@@ -82,6 +88,13 @@ class ExtractUpstream:
     timeout: float = DEFAULT_TIMEOUT
     images: bool = False      # the server accepts ``images``
     documents: bool = False   # the server accepts ``documents`` (PDFs)
+    # More copies of the same model: ((url, api_key), ...). Kept out of repr: they carry keys.
+    replicas: tuple = field(default=(), repr=False)
+
+    @property
+    def servers(self) -> tuple:
+        """Every copy of the model as (url, api_key), its own url first."""
+        return ((self.url, self.api_key), *self.replicas)
 
 
 def parse_extract_upstreams(raw: Any) -> tuple[dict[str, ExtractUpstream], list[str]]:
@@ -126,8 +139,12 @@ def parse_extract_upstreams(raw: Any) -> tuple[dict[str, ExtractUpstream], list[
                 break
             flags[flag] = value
         else:
+            replicas, problem = parse_replicas(name, spec.get("replicas"), url)
+            if problem:
+                problems.append(problem)
+                continue
             out[name] = ExtractUpstream(name=name, url=url.rstrip("/"), api_key=api_key, model=model,
-                                        timeout=float(timeout), **flags)
+                                        timeout=float(timeout), replicas=replicas, **flags)
     return out, problems
 
 
@@ -178,7 +195,11 @@ class ExtractUpstreamBackend:
         return current[1]
 
     async def extract(self, upstream: ExtractUpstream, payload: dict[str, Any], field_names: list[str], *,
-                      concurrency: int = 4) -> ExtractAnswer:
+                      concurrency: int | None = 4) -> ExtractAnswer:
+        """Send one request to ``upstream.url``. ``concurrency`` bounds the
+        requests this process sends that model at once; None means the caller
+        already holds a scheduler slot on this server (upstream_dispatch.py),
+        whose fleet-wide ``max_concurrent`` is the limit instead."""
         body = dict(payload)
         if upstream.model is not None:
             body["model"] = upstream.model
@@ -191,12 +212,13 @@ class ExtractUpstreamBackend:
 
         verify = bool(getattr(get_settings(), "internal_tls_verify", True))
         timeout = httpx.Timeout(connect=10.0, read=upstream.timeout, write=30.0, pool=10.0)
-        gate = self._gate(upstream.name, concurrency)
-        try:
-            # Waiting for a slot is bounded too: past the timeout the server is busy, not sick.
-            await asyncio.wait_for(gate.acquire(), upstream.timeout)
-        except asyncio.TimeoutError:
-            raise ExtractBackendError(f"extraction model '{upstream.name}' is busy", 503) from None
+        gate = None if concurrency is None else self._gate(upstream.name, concurrency)
+        if gate is not None:
+            try:
+                # Waiting for a slot is bounded too: past the timeout the server is busy, not sick.
+                await asyncio.wait_for(gate.acquire(), upstream.timeout)
+            except asyncio.TimeoutError:
+                raise ExtractBackendError(f"extraction model '{upstream.name}' is busy", 503) from None
         try:
             async with httpx.AsyncClient(timeout=timeout, verify=verify) as client:
                 resp = await client.post(f"{upstream.url}/v1/extract", json=body, headers=headers)
@@ -207,7 +229,8 @@ class ExtractUpstreamBackend:
             logger.warning("extract_upstream_unreachable", upstream=upstream.name, error_type=type(e).__name__)
             raise ExtractBackendError(f"extraction model '{upstream.name}' is unreachable", 502) from e
         finally:
-            gate.release()
+            if gate is not None:
+                gate.release()
 
         if resp.status_code in (400, 413, 422):
             # The server refused the request's content: the caller's to fix. Its

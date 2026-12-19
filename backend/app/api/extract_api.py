@@ -34,6 +34,7 @@ See docs/extract-api.md.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 import uuid
 from dataclasses import dataclass
@@ -45,6 +46,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.auth import authenticate_request
 from backend.app.api.voice_api import _check_quota
+from backend.app.core.scheduler.queue import JobModality
+from backend.app.core.scheduler.upstream_dispatch import (
+    NoReplica,
+    ReplicasBusy,
+    ServerPlan,
+    UpstreamDispatch,
+    estimate_tokens,
+    job_model,
+    run_on_replicas,
+)
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.db import crud
 from backend.app.db.models import ApiKey, Modality, User
@@ -108,15 +119,21 @@ _FALLBACK_STATUSES = frozenset({500, 502, 503, 504})
 # Of those, the ones that count against a monitored server's circuit breaker.
 # 503 is "busy", which is load, not sickness.
 _SICK_STATUSES = frozenset({500, 502, 504})
+# The ones after which another copy of the same model is tried. Not 504: a
+# request that outran the timeout on one copy would on the next (the chat
+# path's rule), and the caller has already waited that long.
+_FAILOVER_STATUSES = frozenset({500, 502, 503})
 
 
 @dataclass
 class _Target:
-    """One extraction server that could answer the request, checked and ready."""
+    """One extraction model that could answer the request, checked and ready:
+    its setting and how to reach it (scheduled copies, or one server dialed
+    directly)."""
 
     name: str                       # the name it goes by in the settings (and in the reply)
     upstream: Any
-    monitor_id: Optional[int] = None
+    servers: ServerPlan
 
 
 class _Unavailable(Exception):
@@ -165,17 +182,17 @@ async def _prepare(name: str, *, wire: ExtractWire, cfg: dict, requested, regist
     if wire.documents and not upstream.documents:
         raise _invalid(["documents"], f"model '{name}' does not accept documents")
     try:
-        monitor_id, problem = await registry.extract_server_state(upstream.url, db)
+        servers = await registry.upstream_plan("extract", upstream.servers, db)
     except Exception as e:
         # Monitoring is an optimisation: dial as if unregistered rather than fail.
         logger.warning("extract_server_lookup_failed", model=name, error_type=type(e).__name__)
-        monitor_id, problem = None, None
-    if problem:
+        servers = ServerPlan.unregistered(upstream.servers)
+    if not servers.usable:
         raise _Unavailable(
-            status.HTTP_503_SERVICE_UNAVAILABLE, f"model '{name}' is unavailable ({problem})",
-            {"Retry-After": "15"}, reason=problem,
+            status.HTTP_503_SERVICE_UNAVAILABLE, f"model '{name}' is unavailable ({servers.reason})",
+            {"Retry-After": "15"}, reason=servers.reason,
         )
-    return _Target(name=name, upstream=upstream, monitor_id=monitor_id)
+    return _Target(name=name, upstream=upstream, servers=servers)
 
 
 async def _prepare_fallback(name: str, **ctx) -> Optional[_Target]:
@@ -330,11 +347,17 @@ async def extract(
             **_origin(request),
         )
         # Commit the audit row BEFORE dialing out (the 2.9.81 lock-order rule).
-        await crud.update_request_started(db, db_request.id, backend_id=target.monitor_id)
+        # A scheduled request's row stays QUEUED until a copy is free.
+        direct = target.servers.direct
+        if direct is not None:
+            await crud.update_request_started(db, db_request.id, backend_id=direct.monitor_id)
         await db.commit()
         try:
-            answered = await backend.extract(target.upstream, payload, field_names,
-                                             concurrency=cfg["backend_concurrency"])
+            if direct is not None:
+                monitor_id = direct.monitor_id
+                answered = await dial(target, direct.url, direct.api_key, monitor_id, cfg["backend_concurrency"])
+            else:
+                answered, monitor_id = await scheduled(target, db_request)
         except SystemOneValidationError as e:
             await _record_failure(db, db_request.id, e.audit_message, "422")
             EXTRACT_REQUESTS.labels(target.name, backend.name, "error").inc()
@@ -344,8 +367,6 @@ async def extract(
             EXTRACT_REQUESTS.labels(target.name, backend.name, "error").inc()
             logger.warning("extract_request_failed", model=target.name, status=e.status_code, error=str(e),
                            fields=len(field_names))
-            if target.monitor_id is not None and e.status_code in _SICK_STATUSES:
-                await _report(registry.report_live_failure, target.monitor_id)
             headers = {"Retry-After": "2"} if e.status_code == 503 else None
             raise _AttemptFailed(HTTPException(e.status_code, detail=str(e), headers=headers),
                                  retryable=e.status_code in _FALLBACK_STATUSES, reason=str(e)[:160]) from e
@@ -360,12 +381,56 @@ async def extract(
             EXTRACT_REQUESTS.labels(target.name, backend.name, "error").inc()
             raise _AttemptFailed(
                 HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail="extraction request failed")) from None
-        if target.monitor_id is not None:
-            await _report(registry.report_live_success, target.monitor_id)
-        return db_request, answered
+        return db_request, answered, monitor_id
+
+    async def dial(target: _Target, url: str, api_key, monitor_id: int | None, concurrency: int | None):
+        """One call to one copy of the model, reported to its circuit breaker
+        when it is registered. ``concurrency`` None: a scheduler slot is held."""
+        upstream = target.upstream
+        if (url, api_key) != (upstream.url, upstream.api_key):
+            upstream = dataclasses.replace(upstream, url=url, api_key=api_key)
+        try:
+            answered = await backend.extract(upstream, payload, field_names, concurrency=concurrency)
+        except ExtractBackendError as e:
+            if monitor_id is not None and e.status_code in _SICK_STATUSES:
+                await _report(registry.report_live_failure, monitor_id)
+            raise
+        if monitor_id is not None:
+            await _report(registry.report_live_success, monitor_id)
+        return answered
+
+    async def scheduled(target: _Target, db_request):
+        """The request through the scheduler to the model's registered copies:
+        fair share, the least busy copy, each copy's max_concurrent across the
+        fleet, and failover to another copy (core/scheduler/upstream_dispatch.py).
+        Returns (answer, backend id of the copy that gave it)."""
+        async def started(claim):
+            await crud.update_request_started(db, db_request.id, backend_id=claim.replica.backend_id)
+            await db.commit()
+
+        dispatch = UpstreamDispatch(
+            model=job_model("extract", target.name), modality=JobModality.EXTRACT,
+            replicas=target.servers.scheduled, user=user, api_key_id=api_key.id,
+            request_uuid=db_request.request_uuid, estimated_tokens=estimate_tokens(upstream_state),
+            registry=registry,
+        )
+        try:
+            answered, claim = await run_on_replicas(
+                dispatch,
+                lambda replica: dial(target, replica.url, replica.api_key, replica.backend_id, None),
+                max_wait=target.upstream.timeout,
+                failover=lambda e: isinstance(e, ExtractBackendError) and e.status_code in _FAILOVER_STATUSES,
+                tokens=lambda a: a.billable_input + a.output_tokens,
+                on_claimed=started,
+            )
+        except ReplicasBusy:
+            raise ExtractBackendError(f"extraction model '{target.name}' is busy", 503) from None
+        except NoReplica as e:
+            raise ExtractBackendError(f"extraction model '{target.name}' is unavailable ({e.reason})", 503) from None
+        return answered, claim.replica.backend_id
 
     try:
-        db_request, answered = await attempt(target, fallback)
+        db_request, answered, monitor_id = await attempt(target, fallback)
     except _AttemptFailed as failed:
         alternative = await _prepare_fallback(name, **ctx) if failed.retryable and fallback is None else None
         if alternative is None:
@@ -373,7 +438,7 @@ async def extract(
         fallback = {"requested": name, "reason": failed.reason}
         target = alternative
         try:
-            db_request, answered = await attempt(target, fallback)
+            db_request, answered, monitor_id = await attempt(target, fallback)
         except _AttemptFailed as failed_again:
             raise failed_again.error from None
     if fallback:
@@ -473,7 +538,7 @@ async def extract(
                 prompt_tokens=answered.input_tokens,
                 completion_tokens=answered.output_tokens,
                 tokens_estimated=False,
-                backend_id=target.monitor_id,
+                backend_id=monitor_id,
             )
             await crud.update_quota_usage(db, user.id, token_cost)
             # The responses row, as chat writes one per completion.

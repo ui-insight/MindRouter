@@ -142,7 +142,7 @@ How the two kinds differ:
 | Model passes per request | One per question (two for a `choice`) | Clef: one for the whole request |
 | State size | `decisions.max_state_chars`, then the model's context (large) | `decisions.max_state_chars`, then the upstream's (Clef: 16,384 tokens as deployed; Laya: 512–1,024). A cut state is reported in `metadata.truncated`. |
 | Cost | One 1-token forward pass per question on a 27B model; state prefix-cached after the first | One small encoder pass |
-| Routing | A healthy, circuit-closed replica chosen per request | A fixed URL. Health-checked when the server is also registered as a backend with engine `decision` (see Monitoring a decision server) |
+| Routing | A healthy, circuit-closed replica chosen per request | Its URL and any `replicas`. Copies registered as backends with engine `decision` are scheduled like LLM backends: fair share, the least busy copy, each copy's `max_concurrent`, failover (see Several copies of a decision server) |
 
 ## Request
 
@@ -330,11 +330,11 @@ Admin → Settings → "Decisions API (System One)", or `app_config`:
 | `decisions.allowed_models` | `["qwen/qwen3.8-27b"]` | vLLM chat models that may be letter-scored. Use the catalog name exactly as `/v1/models` lists it. |
 | `decisions.permutations` | `{"noul": 1, "choice": 2, "score": 1}` | Option orders scored and averaged per question type on vLLM models (1 or 2). A request's own `permutations` overrides it. |
 | `decisions.temperature` | `{"noul": 1.35, "choice": 1.05, "score": 1.45}` | Temperature applied to each question type's probabilities on vLLM models (0.2–5; `1` is off; above 1 softens). Fitted on Qwen3.8-27B; refit if you change the model. |
-| `decisions.upstreams` | `{}` | Upstream System One servers: `{"clef": {"url": "https://host:8004", "api_key": "…", "model": "clef", "images": true, "timeout": 30}}`. `model` is the name sent upstream (`null` omits it; Laya then picks a checkpoint by language). `images: true` marks an upstream that accepts the `images` extension. |
+| `decisions.upstreams` | `{}` | Upstream System One servers: `{"clef": {"url": "https://host:8004", "api_key": "…", "model": "clef", "images": true, "timeout": 30, "replicas": [{"url": "https://host2:8004", "api_key": "…"}]}}`. `model` is the name sent upstream (`null` omits it; Laya then picks a checkpoint by language). `images: true` marks an upstream that accepts the `images` extension. `replicas` (up to 16) lists more copies of the same model; the other keys are shared. |
 | `decisions.fallbacks` | `{}` | Model that answers instead when a model is not working: `{"clef": "qwen/qwen3.8-27b"}`. Both names must be offered here; one hop only. |
 | `decisions.max_state_chars` | `32000` | Ceiling on the rendered state (hard cap 64,000) |
 | `decisions.fanout` | `8` | Concurrent scoring calls per request (vLLM models) |
-| `decisions.backend_concurrency` | `4` | Concurrent calls to one backend or upstream across all requests, per app worker process. With 8 workers the worst case on one replica is 32. |
+| `decisions.backend_concurrency` | `4` | Concurrent calls to one vLLM backend, or to an upstream that is not scheduled, across all requests, per app worker process. With 8 workers the worst case on one replica is 32. A scheduled upstream copy uses its backend's `max_concurrent` instead. |
 
 ### Metering
 
@@ -432,6 +432,43 @@ a decision server out of service**: with a fallback configured, callers keep
 getting answers. An upstream with no matching backend behaves as before:
 dialed every time, not monitored.
 
+### Several copies of a decision server
+
+Since 2.9.120 an upstream may list more copies of the same model under
+`replicas`, each `{"url": ..., "api_key": ...}` (model, timeout and images are
+shared):
+
+```json
+{"clef": {"url": "https://aspen4.example.edu:8001", "api_key": "…", "model": "clef", "images": true,
+          "replicas": [{"url": "https://aspen5.example.edu:8001", "api_key": "…"}]}}
+```
+
+Copies that are registered as `decision` backends and healthy go through the
+same scheduler as LLM requests (`core/scheduler/upstream_dispatch.py`):
+
+* **Fair share.** The request joins the scheduler's queue with the caller's
+  group weight (or quota override), and its tokens are charged to the
+  caller's share when it completes, so one heavy user cannot crowd out the
+  rest while the copies are full.
+* **Least busy copy.** The usual scorer picks among healthy, circuit-closed
+  copies by load, latency and throughput.
+* **`max_concurrent` per copy, across the fleet.** Each copy takes at most its
+  backend's `max_concurrent` requests at once, counted across every app
+  worker (the same Redis admission counters LLM backends use). Set it to what
+  the server can run at once. While every copy is full a request waits, the
+  fairest waiter first, for up to the upstream's `timeout`; then it is busy
+  (`503`, or the fallback answers).
+* **Failover.** A copy that answers 500/502/503 or cannot be reached is left
+  out and the next copy is tried, in the same request and audit row. A
+  timeout (504) is not retried on another copy, as on the chat path. When
+  every copy has failed, the model fallback, if any, answers.
+
+The scheduled call does not also take the per-process
+`decisions.backend_concurrency` gate. A copy that is not registered is only
+used when no registered copy can answer, and is dialed as before (that gate,
+no scheduling). The admin queue monitor lists every registered copy under the
+model's name.
+
 ### Adding Clef as an upstream
 
 [Clef](https://huggingface.co/Cloudflare/clef) (Cloudflare, Apache-2.0) is
@@ -481,19 +518,23 @@ fine-tuned on that benchmark; measure before relying on it
   to the reference labels; in 70% of its errors the reference answer was its
   second choice.
 * **20 choice options** on vLLM models. TypeSafe allows 255.
-* **No scheduler slot.** Scoring calls go straight to a replica and do not
-  count against `max_concurrent`; `decisions.backend_concurrency` and the
-  per-user RPM limit bound the load instead.
+* **No scheduler slot for letter scoring.** vLLM scoring calls go straight to
+  a replica and do not count against `max_concurrent` (one request fans out
+  into several calls); `decisions.backend_concurrency` and the per-user RPM
+  limit bound the load instead. Upstream servers registered as backends are
+  scheduled (see Several copies of a decision server).
 * **An upstream is monitored only if it is also registered as a backend**
   (engine `decision`, same URL; see Monitoring a decision server). Without
   that there is no health polling, circuit breaker or GPU telemetry, and a
   broken upstream costs each caller a timeout before the fallback answers.
-* **One upstream URL per model name.** Several instances of a decision server
-  are not load-balanced by MindRouter.
-* **One retry within a vLLM model, none for an upstream.** A vLLM model's
-  request is tried on one other replica when the first answers 5xx or cannot
-  be reached; an upstream decision server has one URL and no second try.
-  After that the configured fallback, if any, answers. Without one, clients
+* **Copies of an upstream are scheduled only when registered.** Several
+  instances of a decision server are load-balanced and fail over when each is
+  registered as a `decision` backend; an unregistered copy is dialed only when
+  no registered copy can answer.
+* **One retry within a vLLM model.** A vLLM model's request is tried on one
+  other replica when the first answers 5xx or cannot be reached; an upstream
+  tries each of its registered copies once. After that the configured
+  fallback, if any, answers. Without one, clients
   should retry (TypeSafe's SDK does). Nothing in the response says that a
   second replica answered; the gateway log does
   (`decision_backend_retry_on_another_replica`).

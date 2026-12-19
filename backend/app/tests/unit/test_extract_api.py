@@ -28,6 +28,7 @@ from fastapi import HTTPException
 
 import backend.app.api.decisions_api as decisions_api
 import backend.app.api.extract_api as api
+from backend.app.core.scheduler.upstream_dispatch import DirectServer, ServerPlan
 from backend.app.services import extract as pkg
 from backend.app.services import systemone_audit as saudit
 from backend.app.services import systemone_dlp as sdlp
@@ -510,9 +511,26 @@ def _crud():
     return crud
 
 
+def _plan_for(state):
+    """registry.upstream_plan answering from per-server states: ``(backend id,
+    problem)``, or a function of the url giving one. A registered server with
+    no problem is dialed directly here (as one registered but not yet
+    health-checked is); TestScheduledReplicas covers the scheduled path."""
+    def plan(engine, servers, db):
+        direct, reasons = None, []
+        for url, api_key in servers:
+            backend_id, problem = state(url) if callable(state) else state
+            if problem:
+                reasons.append(problem)
+            elif direct is None:
+                direct = DirectServer(url, api_key, backend_id)
+        return ServerPlan(direct=direct) if direct else ServerPlan(reason=reasons[0] if reasons else "unavailable")
+    return plan
+
+
 def _registry(state=(None, None)):
     reg = MagicMock()
-    reg.extract_server_state = AsyncMock(side_effect=state if callable(state) else None, return_value=state)
+    reg.upstream_plan = AsyncMock(side_effect=_plan_for(state))
     reg.report_live_failure, reg.report_live_success = AsyncMock(), AsyncMock()
     return reg
 
@@ -680,9 +698,7 @@ class TestRoute:
         m.crud.update_quota_usage.assert_awaited_once()            # charged once, for the answer
 
     async def test_a_known_down_server_goes_straight_to_the_fallback(self):
-        reg = _registry()
-        reg.extract_server_state = AsyncMock(
-            side_effect=lambda url, db: (9, "unhealthy") if url == "https://m:8001" else (None, None))
+        reg = _registry(lambda url: (9, "unhealthy") if url == "https://m:8001" else (None, None))
         m = await _call(BODY, cfg={"fallbacks": {"clairic": "flash"}}, registry=reg)
         assert m.backend.extract.await_count == 1 and m.result["model"] == "flash"
         assert m.result["metadata"]["fallback"] == {"requested": "clairic", "reason": "unhealthy"}
@@ -709,9 +725,11 @@ class TestRoute:
 
     async def test_a_lookup_failure_dials_as_if_unregistered(self):
         reg = _registry()
-        reg.extract_server_state = AsyncMock(side_effect=RuntimeError("db"))
+        reg.upstream_plan = AsyncMock(side_effect=RuntimeError("db"))
         m = await _call(BODY, registry=reg)
         assert m.result["model"] == "clairic"
+        assert m.backend.extract.call_args.args[0].url == "https://m:8001"
+        assert m.backend.extract.call_args.kwargs["concurrency"] == 4       # the per-process limit, as before
 
     async def test_an_unexpected_error_is_500_without_its_text(self):
         with pytest.raises(HTTPException) as e:
@@ -879,7 +897,7 @@ async def _decide(body, screen=None, images=False, dlp_on=True):
                            "confidence": 0.8}},
         input_tokens=40, output_tokens=0, upstream_model="clef", extras={}))
     registry = MagicMock()
-    registry.decision_server_state = AsyncMock(return_value=(None, None))
+    registry.upstream_plan = AsyncMock(side_effect=_plan_for((None, None)))
     registry.resolve_alias = MagicMock(side_effect=lambda m: (m, None))
     cfg = {"enabled": True, "default_model": "clef", "allowed_models": [], "max_state_chars": 32_000, "fanout": 8,
            "backend_concurrency": 4, "upstreams": {"clef": clef}, "fallbacks": {},
@@ -1632,3 +1650,189 @@ class TestAuditHelpers:
         lazy = saudit.LazyRecord("extract", {**BODY, "images": [_png_url()]})
         first, second = await lazy.get(), await lazy.get()
         assert first is second and len(_media_dirs(tmp_path)) == 1
+
+
+# --------------------------------------------------------------------------
+# 9. Scheduled copies (core/scheduler/upstream_dispatch.py)
+# --------------------------------------------------------------------------
+
+_COPY_URLS = {21: "https://m:8001", 82: "https://marten:8001"}
+
+
+def _copy_rows(max_concurrent=1, ids=(21, 82)):
+    from backend.app.db.models import Backend, BackendEngine, BackendStatus
+
+    return [Backend(id=i, name=f"clairic-{i}", url=_COPY_URLS[i], engine=BackendEngine.EXTRACT,
+                    status=BackendStatus.HEALTHY, max_concurrent=max_concurrent, current_concurrent=0,
+                    priority=0, throughput_score=1.0, gpu_memory_gb=None) for i in ids]
+
+
+def _scheduled_registry(ids=(21, 82)):
+    """clairic's copies are registered and healthy; flash is not registered."""
+    from backend.app.core.scheduler.upstream_dispatch import Replica
+
+    copies = tuple(Replica(i, _COPY_URLS[i], f"key-{i}") for i in ids)
+    reg = _registry()
+    reg.upstream_plan = AsyncMock(side_effect=lambda engine, servers, db: (
+        ServerPlan(scheduled=copies) if servers[0][0] == "https://m:8001"
+        else ServerPlan(direct=DirectServer(*servers[0]))))
+    reg.is_backend_available = AsyncMock(return_value=True)
+    reg.get_gpu_utilizations = AsyncMock(return_value={})
+    reg.latency_tracker.get_all_latencies = AsyncMock(return_value={})
+    reg.latency_tracker.record_latency = AsyncMock()
+    return reg
+
+
+class _Scheduler:
+    """A real scheduler for the route, over stub backend rows."""
+
+    def __init__(self, rows):
+        from backend.app.core.scheduler.policy import SchedulerPolicy
+
+        self.sched, self.rows = SchedulerPolicy(), {r.id: r for r in rows}
+
+    def __enter__(self):
+        from contextlib import ExitStack
+
+        from backend.app.core.scheduler import policy, routing
+        from backend.app.core.scheduler import upstream_dispatch as ud
+
+        async def load(ids):
+            return [self.rows[i] for i in ids if i in self.rows]
+
+        self._stack = ExitStack()
+        for target, name, value in ((policy, "get_scheduler", lambda: self.sched), (ud, "_load_backends", load),
+                                    (ud, "_user_weight", AsyncMock(return_value=("", 1.0))),
+                                    (routing.redis_client, "_redis", None), (routing.redis_client, "_available", False),
+                                    (routing.redis_client, "_adm_snapshot", None)):
+            self._stack.enter_context(patch.object(target, name, value))
+        return self
+
+    def __exit__(self, *exc):
+        self._stack.close()
+
+    def depth(self, backend_id):
+        return self.sched.router._backend_queue_depths.get(backend_id, 0)
+
+    async def idle(self):
+        return all(self.depth(i) == 0 for i in self.rows) and not await self.sched.router.queue.get_all_jobs()
+
+
+def _crud_with_uuid():
+    crud = _crud()
+    crud.create_request = AsyncMock(return_value=MagicMock(id=55, request_uuid="5c1f0e3a-row"))
+    return crud
+
+
+def _short_wait(seconds=0.3):
+    import dataclasses
+
+    return {"upstreams": {**_UPSTREAMS, "clairic": dataclasses.replace(_UPSTREAMS["clairic"], timeout=seconds)}}
+
+
+class TestScheduledReplicas:
+    async def test_registered_copies_are_scheduled_and_the_process_gate_is_skipped(self):
+        reg = _scheduled_registry()
+        with _Scheduler(_copy_rows()) as s:
+            m = await _call(BODY, registry=reg, crud=_crud_with_uuid())
+            upstream = m.backend.extract.call_args.args[0]
+            assert m.backend.extract.call_args.kwargs["concurrency"] is None       # the scheduler holds the limit
+            backend_id = m.crud.update_request_started.call_args.kwargs["backend_id"]
+            assert upstream.url == _COPY_URLS[backend_id] and upstream.api_key == f"key-{backend_id}"
+            assert upstream.name == "clairic" and upstream.model == "clairic"     # the rest of the setting is shared
+            assert m.crud.update_request_completed.call_args.kwargs["backend_id"] == backend_id
+            reg.report_live_success.assert_awaited_once_with(backend_id)
+            charged = m.crud.update_quota_usage.call_args.args[2]
+            assert s.sched.router.fair_share._user_states[1].recent_tokens == charged   # fair share sees the cost
+            assert await s.idle()
+        assert m.result["model"] == "clairic" and "fallback" not in m.result["metadata"]
+
+    async def test_a_failing_copy_fails_over_inside_the_same_request(self):
+        reg = _scheduled_registry()
+        urls = []
+
+        async def extract(upstream, payload, names, concurrency):
+            urls.append(upstream.url)
+            if len(urls) == 1:
+                raise ExtractBackendError("extraction model 'clairic' is unreachable", 502)
+            return _answer()
+
+        with _Scheduler(_copy_rows()) as s:
+            m = await _call(BODY, registry=reg, extract=extract, crud=_crud_with_uuid())
+            assert await s.idle()
+        assert len(urls) == 2 and urls[0] != urls[1]
+        first = next(i for i, u in _COPY_URLS.items() if u == urls[0])
+        second = next(i for i, u in _COPY_URLS.items() if u == urls[1])
+        reg.report_live_failure.assert_awaited_once_with(first)
+        assert m.result["model"] == "clairic" and "fallback" not in m.result["metadata"]
+        m.crud.create_request.assert_awaited_once()                    # one request, one row
+        m.crud.update_request_failed.assert_not_awaited()
+        assert m.crud.update_request_completed.call_args.kwargs["backend_id"] == second
+
+    async def test_a_timeout_is_not_retried_on_another_copy(self):
+        with _Scheduler(_copy_rows()) as s:
+            with pytest.raises(HTTPException) as e:
+                await _call(BODY, registry=_scheduled_registry(), crud=_crud_with_uuid(),
+                            extract=ExtractBackendError("extraction model 'clairic' timed out", 504))
+            assert await s.idle()
+        assert e.value.status_code == 504
+        assert e.value.mocks.backend.extract.await_count == 1
+        assert e.value.mocks.crud.update_request_failed.call_args.kwargs["error_code"] == "504"
+
+    async def test_when_every_copy_fails_the_fallback_answers(self):
+        with _Scheduler(_copy_rows()) as s:
+            calls = []
+
+            async def extract(upstream, payload, names, concurrency):
+                calls.append((upstream.name, concurrency))
+                if upstream.name == "clairic":
+                    raise ExtractBackendError("extraction model 'clairic' returned HTTP 500", 502)
+                return _answer()
+
+            m = await _call(BODY, cfg={"fallbacks": {"clairic": "flash"}}, registry=_scheduled_registry(),
+                            extract=extract, crud=_crud_with_uuid())
+            assert await s.idle()
+        assert calls == [("clairic", None), ("clairic", None), ("flash", 4)]    # both copies, then flash, gated
+        assert m.result["model"] == "flash" and m.result["metadata"]["fallback"]["requested"] == "clairic"
+
+    async def test_copies_busy_for_the_whole_wait_is_503_and_nothing_is_dialed(self):
+        from backend.app.core.scheduler.queue import JobModality
+        from backend.app.core.scheduler.upstream_dispatch import Replica, UpstreamDispatch
+
+        rows = _copy_rows(ids=(21,))
+        with _Scheduler(rows) as s:
+            holder = UpstreamDispatch(model="extract:clairic", modality=JobModality.EXTRACT,
+                                      replicas=[Replica(21, _COPY_URLS[21])], user=MagicMock(id=9), api_key_id=1,
+                                      request_uuid="holder", registry=_scheduled_registry(ids=(21,)))
+            held = await holder.claim(1)
+            with pytest.raises(HTTPException) as e:
+                await _call(BODY, cfg=_short_wait(), registry=_scheduled_registry(ids=(21,)), crud=_crud_with_uuid())
+            assert e.value.status_code == 503 and e.value.headers == {"Retry-After": "2"} and "busy" in e.value.detail
+            e.value.mocks.backend.extract.assert_not_awaited()
+            e.value.mocks.crud.update_request_started.assert_not_awaited()      # never left the queue
+            assert e.value.mocks.crud.update_request_failed.call_args.kwargs["error_code"] == "503"
+            # With a fallback configured, the busy model hands the request on.
+            m = await _call(BODY, cfg={**_short_wait(), "fallbacks": {"clairic": "flash"}},
+                            registry=_scheduled_registry(ids=(21,)), crud=_crud_with_uuid())
+            assert m.result["model"] == "flash"
+            await holder.succeeded(held, 1)
+            assert await s.idle()
+
+    async def test_a_client_that_leaves_gives_the_slot_back(self):
+        entered = asyncio.Event()
+
+        async def extract(upstream, payload, names, concurrency):
+            entered.set()
+            await asyncio.sleep(60)
+
+        with _Scheduler(_copy_rows(ids=(21,))) as s:
+            crud = _crud_with_uuid()
+            task = asyncio.create_task(_call(BODY, registry=_scheduled_registry(ids=(21,)), extract=extract,
+                                             crud=crud))
+            await asyncio.wait_for(entered.wait(), 2)
+            assert s.depth(21) == 1
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert await s.idle()
+        assert crud.update_request_failed.call_args.kwargs["error_code"] == "499"
