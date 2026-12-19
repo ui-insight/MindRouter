@@ -28,6 +28,7 @@ from sqlalchemy.orm import selectinload
 from backend.app.db.models import (
     MODELLESS_ENGINES,
     AdminAuditLog,
+    AllowedDeviceApp,
     ApiKey,
     App,
     ApiKeyStatus,
@@ -38,6 +39,8 @@ from backend.app.db.models import (
     BackendStatus,
     BackendTelemetry,
     BlogPost,
+    DeviceLinkRequest,
+    DeviceLinkRequestStatus,
     DlpAlert,
     DlpSeverity,
     EmailLog,
@@ -683,9 +686,12 @@ async def delete_user(db: AsyncSession, user_id: int) -> bool:
         )
         await db.execute(delete(Conversation).where(Conversation.id.in_(capi_pks)))
 
-    # --- Service-key promotion requests ---
+    # --- Key promotion requests and device links ---
     await db.execute(
         delete(ServiceKeyRequest).where(ServiceKeyRequest.user_id == user_id)
+    )
+    await db.execute(
+        delete(DeviceLinkRequest).where(DeviceLinkRequest.user_id == user_id)
     )
 
     # --- Detach references that must survive the user ---
@@ -733,6 +739,11 @@ async def delete_user(db: AsyncSession, user_id: int) -> bool:
         update(ServiceKeyRequest)
         .where(ServiceKeyRequest.reviewed_by == user_id)
         .values(reviewed_by=None)
+    )
+    await db.execute(
+        update(AllowedDeviceApp)
+        .where(AllowedDeviceApp.created_by == user_id)
+        .values(created_by=None)
     )
     # Deleting the admin who registered an app must not delete the app —
     # it is shared infrastructure, and its users' keys depend on it.
@@ -1297,6 +1308,9 @@ async def delete_api_key(db: AsyncSession, api_key_id: int) -> bool:
     """
     await db.execute(
         delete(ServiceKeyRequest).where(ServiceKeyRequest.api_key_id == api_key_id)
+    )
+    await db.execute(
+        delete(DeviceLinkRequest).where(DeviceLinkRequest.api_key_id == api_key_id)
     )
     result = await db.execute(delete(ApiKey).where(ApiKey.id == api_key_id))
     await db.flush()
@@ -6681,3 +6695,234 @@ async def list_expired_mesh_jobs(db: AsyncSession, cutoff: datetime, limit: int)
         .limit(limit)
     )
     return list(result.scalars().all())
+
+
+# ---------------------------------------------------------------------------
+# Device Linking CRUD
+# ---------------------------------------------------------------------------
+
+
+async def create_device_link_request(
+    db: AsyncSession,
+    device_name: str,
+    platform: str,
+    approval_token: str,
+    expires_at: datetime,
+    client_version: Optional[str] = None,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
+) -> DeviceLinkRequest:
+    """Create a new device link request."""
+    req = DeviceLinkRequest(
+        device_name=device_name,
+        platform=platform,
+        client_version=client_version,
+        ip_address=ip_address,
+        user_agent=user_agent,
+        approval_token=approval_token,
+        expires_at=expires_at,
+        status=DeviceLinkRequestStatus.PENDING,
+    )
+    db.add(req)
+    await db.flush()
+    return req
+
+
+async def get_device_link_request_by_token(
+    db: AsyncSession,
+    approval_token: str,
+    for_update: bool = False,
+) -> Optional[DeviceLinkRequest]:
+    """Get a device link request by its approval token. ``for_update`` locks
+    the row, so two reviews or two claims cannot both succeed."""
+    query = (
+        select(DeviceLinkRequest)
+        .where(DeviceLinkRequest.approval_token == approval_token)
+        .execution_options(populate_existing=True)
+    )
+    if for_update:
+        query = query.with_for_update()
+    result = await db.execute(query)
+    return result.scalar_one_or_none()
+
+
+async def approve_device_link_request(
+    db: AsyncSession,
+    request_id: int,
+    user_id: int,
+    claim_expires_at: datetime,
+) -> Optional[DeviceLinkRequest]:
+    """Approve a device link request. The client has until
+    ``claim_expires_at`` to collect its key."""
+    result = await db.execute(
+        select(DeviceLinkRequest).where(DeviceLinkRequest.id == request_id)
+    )
+    req = result.scalar_one_or_none()
+    if req:
+        req.status = DeviceLinkRequestStatus.APPROVED
+        req.user_id = user_id
+        req.reviewed_at = datetime.now(timezone.utc)
+        req.expires_at = claim_expires_at
+        await db.flush()
+    return req
+
+
+async def deny_device_link_request(
+    db: AsyncSession,
+    request_id: int,
+    user_id: int,
+) -> Optional[DeviceLinkRequest]:
+    """Deny a device link request."""
+    result = await db.execute(
+        select(DeviceLinkRequest).where(DeviceLinkRequest.id == request_id)
+    )
+    req = result.scalar_one_or_none()
+    if req:
+        req.status = DeviceLinkRequestStatus.DENIED
+        req.user_id = user_id
+        req.reviewed_at = datetime.now(timezone.utc)
+        await db.flush()
+    return req
+
+
+async def expire_device_link_request(
+    db: AsyncSession,
+    request_id: int,
+) -> Optional[DeviceLinkRequest]:
+    """Mark a device link request as expired."""
+    result = await db.execute(
+        select(DeviceLinkRequest).where(DeviceLinkRequest.id == request_id)
+    )
+    req = result.scalar_one_or_none()
+    if req and req.status == DeviceLinkRequestStatus.PENDING:
+        req.status = DeviceLinkRequestStatus.EXPIRED
+        await db.flush()
+    return req
+
+
+async def get_user_device_link_requests(
+    db: AsyncSession,
+    user_id: int,
+    status: Optional[DeviceLinkRequestStatus] = None,
+) -> List[DeviceLinkRequest]:
+    """Get device link requests for a user."""
+    query = select(DeviceLinkRequest).where(DeviceLinkRequest.user_id == user_id)
+    if status:
+        query = query.where(DeviceLinkRequest.status == status)
+    query = query.order_by(DeviceLinkRequest.created_at.desc())
+    result = await db.execute(query)
+    return list(result.scalars().all())
+
+
+async def get_pending_device_link_requests(
+    db: AsyncSession,
+    user_id: Optional[int] = None,
+) -> List[DeviceLinkRequest]:
+    """Get pending device link requests (optionally for a specific user)."""
+    query = select(DeviceLinkRequest).where(
+        DeviceLinkRequest.status == DeviceLinkRequestStatus.PENDING
+    )
+    if user_id:
+        query = query.where(DeviceLinkRequest.user_id == user_id)
+    query = query.order_by(DeviceLinkRequest.created_at.asc())
+    result = await db.execute(query)
+    return list(result.scalars().all())
+
+
+# ---------------------------------------------------------------------------
+# Allowed Device Apps CRUD
+# ---------------------------------------------------------------------------
+
+
+async def create_allowed_device_app(
+    db: AsyncSession,
+    app_slug: str,
+    app_name: str,
+    created_by: Optional[int] = None,
+    description: Optional[str] = None,
+) -> AllowedDeviceApp:
+    """Create a new allowed device app."""
+    app = AllowedDeviceApp(
+        app_slug=app_slug,
+        app_name=app_name,
+        description=description,
+        created_by=created_by,
+        is_active=True,
+    )
+    db.add(app)
+    await db.flush()
+    return app
+
+
+async def get_allowed_device_app_by_slug(
+    db: AsyncSession,
+    app_slug: str,
+) -> Optional[AllowedDeviceApp]:
+    """Get an allowed device app by its slug."""
+    result = await db.execute(
+        select(AllowedDeviceApp).where(AllowedDeviceApp.app_slug == app_slug)
+    )
+    return result.scalar_one_or_none()
+
+
+async def device_app_allowed(db: AsyncSession, app_slug: Optional[str]) -> bool:
+    """Whether a client may request a device link. An empty allowlist is open
+    to any client; otherwise the request must name an active app. The slug is
+    self-reported, so this is a policy gate and not authentication."""
+    if app_slug:
+        app = await get_allowed_device_app_by_slug(db, app_slug)
+        return bool(app and app.is_active)
+    result = await db.execute(select(AllowedDeviceApp.id).limit(1))
+    return result.first() is None
+
+
+async def get_allowed_device_apps(
+    db: AsyncSession,
+    active_only: bool = False,
+) -> List[AllowedDeviceApp]:
+    """Get all allowed device apps."""
+    query = select(AllowedDeviceApp)
+    if active_only:
+        query = query.where(AllowedDeviceApp.is_active == True)
+    query = query.order_by(AllowedDeviceApp.app_name.asc())
+    result = await db.execute(query)
+    return list(result.scalars().all())
+
+
+async def update_allowed_device_app(
+    db: AsyncSession,
+    app_id: int,
+    is_active: Optional[bool] = None,
+    app_name: Optional[str] = None,
+    description: Optional[str] = None,
+) -> Optional[AllowedDeviceApp]:
+    """Update an allowed device app."""
+    result = await db.execute(
+        select(AllowedDeviceApp).where(AllowedDeviceApp.id == app_id)
+    )
+    app = result.scalar_one_or_none()
+    if app:
+        if is_active is not None:
+            app.is_active = is_active
+        if app_name is not None:
+            app.app_name = app_name
+        if description is not None:
+            app.description = description
+        await db.flush()
+    return app
+
+
+async def delete_allowed_device_app(
+    db: AsyncSession,
+    app_id: int,
+) -> bool:
+    """Delete an allowed device app."""
+    result = await db.execute(
+        select(AllowedDeviceApp).where(AllowedDeviceApp.id == app_id)
+    )
+    app = result.scalar_one_or_none()
+    if app:
+        await db.delete(app)
+        await db.flush()
+        return True
+    return False

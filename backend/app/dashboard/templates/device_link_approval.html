@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+
+{% block title %}Approve Device Link - {{ brand.app_name }}{% endblock %}
+
+{% block content %}
+{% set active = "device_link_apps" %}
+<div class="container py-5">
+    <div class="row justify-content-center">
+        <div class="col-md-8 col-lg-6">
+            <div class="card">
+                <div class="card-header">
+                    <h4 class="mb-0">
+                        <i class="bi bi-device-hdd"></i> Device Link Request
+                    </h4>
+                </div>
+                <div class="card-body">
+                    <p class="text-muted mb-4">
+                        A device is requesting access to your MindRouter account. Review the details below and approve or deny the request.
+                    </p>
+
+                    <div class="card bg-light mb-4">
+                        <div class="card-body">
+                            <h6 class="card-subtitle mb-3 text-muted">Device Information</h6>
+                            <table class="table table-sm table-borderless mb-0">
+                                <tr>
+                                    <td class="text-muted" style="width: 40%;">Device Name</td>
+                                    <td><strong>{{ req.device_name }}</strong></td>
+                                </tr>
+                                <tr>
+                                    <td class="text-muted">Platform</td>
+                                    <td>{{ req.platform }}</td>
+                                </tr>
+                                {% if req.client_version %}
+                                <tr>
+                                    <td class="text-muted">Client Version</td>
+                                    <td>{{ req.client_version }}</td>
+                                </tr>
+                                {% endif %}
+                                {% if req.ip_address %}
+                                <tr>
+                                    <td class="text-muted">IP Address</td>
+                                    <td><code>{{ req.ip_address }}</code></td>
+                                </tr>
+                                {% endif %}
+                                {% if req.user_agent %}
+                                <tr>
+                                    <td class="text-muted">User Agent</td>
+                                    <td><small class="text-muted">{{ req.user_agent[:100] }}{% if req.user_agent|length > 100 %}...{% endif %}</small></td>
+                                </tr>
+                                {% endif %}
+                                <tr>
+                                    <td class="text-muted">Requested</td>
+                                    <td>{{ req.created_at.strftime('%Y-%m-%d %H:%M:%S UTC') }}</td>
+                                </tr>
+                                <tr>
+                                    <td class="text-muted">Expires</td>
+                                    <td>{{ req.expires_at.strftime('%Y-%m-%d %H:%M:%S UTC') }}</td>
+                                </tr>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="alert alert-warning">
+                        <i class="bi bi-exclamation-triangle"></i>
+                        <strong>Only approve a request you just started yourself.</strong>
+                        If someone sent you this link, deny it: approving gives their device access to your account.
+                    </div>
+
+                    <div class="alert alert-info">
+                        <i class="bi bi-info-circle"></i>
+                        <strong>What happens next?</strong>
+                        <ul class="mb-0 mt-2">
+                            <li>If you approve, a new API key will be created for this device</li>
+                            <li>The key will expire according to your group's settings ({{ user.group.api_key_expiry_days if user and user.group else 45 }} days)</li>
+                            <li>The device will be able to make inference requests using this key</li>
+                        </ul>
+                    </div>
+
+                    <form method="post" class="d-grid gap-2">
+                        <button type="submit" formaction="/dashboard/device-link/{{ approval_token }}/approve" class="btn btn-success btn-lg">
+                            <i class="bi bi-check-circle"></i> Approve Device
+                        </button>
+                        <button type="submit" formaction="/dashboard/device-link/{{ approval_token }}/deny" class="btn btn-outline-danger">
+                            <i class="bi bi-x-circle"></i> Deny Request
+                        </button>
+                    </form>
+                </div>
+            </div>
+
+            <div class="text-center mt-3">
+                <small class="text-muted">
+                    This request will expire automatically if not reviewed within 1 hour.
+                </small>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

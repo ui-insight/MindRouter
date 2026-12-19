@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+
+{% block title %}Device Denied - {{ brand.app_name }}{% endblock %}
+
+{% block content %}
+<div class="container py-5">
+    <div class="row justify-content-center">
+        <div class="col-md-8 col-lg-6">
+            <div class="card">
+                <div class="card-header bg-danger text-white">
+                    <h4 class="mb-0">
+                        <i class="bi bi-x-circle"></i> Device Denied
+                    </h4>
+                </div>
+                <div class="card-body text-center">
+                    <div class="mb-4">
+                        <i class="bi bi-x-circle-fill text-danger" style="font-size: 4rem;"></i>
+                    </div>
+                    <h5 class="card-title">Denied access for "{{ device_name }}"</h5>
+                    <p class="card-text text-muted">
+                        The device request has been denied. No API key was created.
+                    </p>
+                    <p class="text-muted mb-0">
+                        <small>You can close this tab and return to your device.</small>
+                    </p>
+                </div>
+            </div>
+
+            <div class="text-center mt-3">
+                <a href="/dashboard" class="btn btn-outline-primary">
+                    <i class="bi bi-speedometer2"></i> Go to Dashboard
+                </a>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
