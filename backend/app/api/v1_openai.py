@@ -992,11 +992,20 @@ async def list_image_models(
     names: List[str] = []
     seen = set()
     for backend in await registry.get_all_backends():
-        if getattr(backend, "engine", None) != BackendEngine.DIFFUSION:
-            continue
+        # Diffusion engines serve image models by engine; any other engine's
+        # model can still be an image model when an admin has set the
+        # modality override (migration 094) — e.g. an Ollama-served
+        # FLUX/Klein server, whose discovery advertises no image capability.
+        is_diffusion = getattr(backend, "engine", None) == BackendEngine.DIFFUSION
         for model in await registry.get_backend_models(backend.id):
             name = getattr(model, "name", None)
-            if name and name not in seen:
+            if not name or name in seen:
+                continue
+            override = getattr(model, "modality_override", None)
+            is_image = is_diffusion or (
+                override is not None and override == Modality.IMAGE_GENERATION
+            )
+            if is_image:
                 seen.add(name)
                 names.append(name)
 

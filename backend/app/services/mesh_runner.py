@@ -317,7 +317,9 @@ class MeshRunner:
             return
         status: Optional[Dict[str, Any]] = None
         try:
-            status = await self.worker.poll(backend["url"], backend_job_id)
+            status = await self.worker.poll(
+                backend["url"], backend_job_id, api_key=backend.get("api_key")
+            )
         except httpx.HTTPStatusError as exc:
             if exc.response is not None and exc.response.status_code == 404:
                 if await self.repo.readopt(job_id, self.worker_id, self.stale_threshold_seconds):
@@ -329,7 +331,9 @@ class MeshRunner:
         # is collected even if the job is now past its wall-clock limit.
         if self._over_wall(job) and (status or {}).get("status") != "completed":
             if await self.repo.readopt(job_id, self.worker_id, self.stale_threshold_seconds):
-                await self.worker.cancel(backend["url"], backend_job_id)
+                await self.worker.cancel(
+                    backend["url"], backend_job_id, api_key=backend.get("api_key")
+                )
                 await self.repo.fail(
                     job_id, error_code="wall_timeout",
                     error_message=f"job exceeded the {self.max_wall_seconds}s time limit",
@@ -372,7 +376,7 @@ class MeshRunner:
         still run, then requeue under the retry cap (it re-runs from scratch),
         otherwise fail and refund. Returns the pause before the next claim."""
         if backend and worker_job_id:
-            await self.worker.cancel(backend["url"], worker_job_id)
+            await self.worker.cancel(backend["url"], worker_job_id, api_key=backend.get("api_key"))
         attempts = int(job.get("attempts") or 0) + 1
         if attempts <= self.max_retries:
             await self.repo.requeue(job["id"], attempts=attempts, clear_backend=True)
@@ -430,7 +434,9 @@ class MeshRunner:
                 return None
 
             try:
-                worker_job_id = await self.worker.submit(backend["url"], payload)
+                worker_job_id = await self.worker.submit(
+                    backend["url"], payload, api_key=backend.get("api_key")
+                )
             except WorkerSubmitError as exc:
                 return await self._submit_failed(job, exc)
 
@@ -458,18 +464,18 @@ class MeshRunner:
         errors = 0
         while True:
             if await self.repo.is_cancelled(job["id"]):
-                await self.worker.cancel(backend["url"], worker_job_id)
+                await self.worker.cancel(backend["url"], worker_job_id, api_key=backend.get("api_key"))
                 await self.repo.mark_cancelled(job["id"])
                 return None
             if self._over_wall(job):
-                await self.worker.cancel(backend["url"], worker_job_id)
+                await self.worker.cancel(backend["url"], worker_job_id, api_key=backend.get("api_key"))
                 await self.repo.fail(
                     job["id"], error_code="wall_timeout",
                     error_message=f"job exceeded the {self.max_wall_seconds}s time limit",
                 )
                 return None
             try:
-                status = await self.worker.poll(backend["url"], worker_job_id)
+                status = await self.worker.poll(backend["url"], worker_job_id, api_key=backend.get("api_key"))
                 errors = 0
             except httpx.HTTPStatusError as exc:
                 if exc.response is not None and exc.response.status_code == 404:
@@ -536,14 +542,20 @@ class MeshRunner:
         beat = asyncio.create_task(self._heartbeat(job["id"]))
         try:
             try:
-                glb = await self.worker.fetch(backend["url"], worker_job_id, VARIANT_GLB, glb_path)
+                glb = await self.worker.fetch(
+                    backend["url"], worker_job_id, VARIANT_GLB, glb_path,
+                    api_key=backend.get("api_key"),
+                )
             except (WorkerFetchError, httpx.HTTPError, OSError) as exc:
                 logger.warning("mesh_runner_fetch_failed", job=job_uuid, error=str(exc)[:300])
                 await self.repo.fail(job["id"], error_code="fetch_failed", error_message=_fetch_error_text(exc))
                 return
             preview_size = 0
             try:
-                preview = await self.worker.fetch(backend["url"], worker_job_id, VARIANT_PREVIEW, preview_path)
+                preview = await self.worker.fetch(
+                    backend["url"], worker_job_id, VARIANT_PREVIEW, preview_path,
+                    api_key=backend.get("api_key"),
+                )
                 preview_size = preview.size_bytes
             except Exception as exc:  # a missing preview never fails the job
                 logger.warning("mesh_runner_preview_unavailable", job=job_uuid, error=type(exc).__name__)
@@ -733,7 +745,7 @@ class CrudMeshJobRepo:
         backends = await get_registry().get_backends_with_model(model, Modality.MESH_GENERATION)
         for b in sorted(backends, key=lambda b: b.id):
             if b.id not in exclude:
-                return {"id": b.id, "url": b.url}
+                return {"id": b.id, "url": b.url, "api_key": getattr(b, "api_key", None) or ""}
         return None
 
 

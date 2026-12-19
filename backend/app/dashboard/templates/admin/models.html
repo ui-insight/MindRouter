@@ -302,6 +302,8 @@
                                             <dl class="row small mb-0">
                                                 <dt class="col-5">Family:</dt>
                                                 <dd class="col-7">{{ first.family or 'Unknown' }}{% if first.family_override is not none %} <span class="badge bg-info" style="font-size:0.6rem">override</span>{% endif %}</dd>
+                                                <dt class="col-5">Modality:</dt>
+                                                <dd class="col-7">{{ (first.modality_override or first.modality).value }}{% if first.modality_override is not none %} <span class="badge bg-info" style="font-size:0.6rem">override</span>{% endif %}</dd>
                                                 <dt class="col-5">Context:</dt>
                                                 <dd class="col-7">{{ '{:,}'.format(first.context_length) if first.context_length else 'Unknown' }}{% if first.context_length_override is not none %} <span class="badge bg-info" style="font-size:0.6rem">override</span>{% endif %}</dd>
                                                 {% if first.model_max_context and first.model_max_context != first.context_length %}
@@ -525,7 +527,7 @@
 
                                     <!-- Edit Metadata -->
                                     {% if not is_read_only %}
-                                    {% set has_any_override = first.context_length_override is not none or first.embedding_length_override is not none or first.head_count_override is not none or first.layer_count_override is not none or first.feed_forward_length_override is not none or first.capabilities_override is not none or first.family_override is not none or first.parameter_count_override is not none or first.quantization_override is not none or first.model_format_override is not none or first.parent_model_override is not none or first.description or first.model_url %}
+                                    {% set has_any_override = first.context_length_override is not none or first.embedding_length_override is not none or first.head_count_override is not none or first.layer_count_override is not none or first.feed_forward_length_override is not none or first.capabilities_override is not none or first.family_override is not none or first.parameter_count_override is not none or first.quantization_override is not none or first.model_format_override is not none or first.parent_model_override is not none or first.modality_override is not none or first.description or first.model_url %}
                                     <div class="mb-2">
                                         <button class="btn btn-sm btn-outline-primary" type="button"
                                                 data-bs-toggle="collapse" data-bs-target="#editMeta-{{ loop.index }}">
@@ -629,6 +631,17 @@
                                                             <input type="text" class="form-control form-control-sm{% if first.capabilities_override is not none %} border-info{% endif %}"
                                                                    name="capabilities" value="{{ cap_display }}"
                                                                    placeholder="e.g. completion, vision, tools">
+                                                        </div>
+                                                        <div class="col-md-6">
+                                                            <label class="form-label small">Modality <span class="text-muted">(routing)</span></label>
+                                                            <select class="form-select form-select-sm{% if first.modality_override is not none %} border-info{% endif %}"
+                                                                    name="modality">
+                                                                <option value="" {% if first.modality_override is none %}selected{% endif %}>Auto-detect ({{ first.modality.value }})</option>
+                                                                {% for m in ['chat', 'completion', 'embedding', 'multimodal', 'reranking', 'tts', 'stt', 'image_generation', 'video_generation', 'mesh_generation'] %}
+                                                                <option value="{{ m }}" {% if first.modality_override is not none and first.modality_override.value == m %}selected{% endif %}>{{ m }}</option>
+                                                                {% endfor %}
+                                                            </select>
+                                                            <div class="form-text">Overrides the discovery heuristic. Set <code>image_generation</code> for image models on engines that can't advertise it (e.g. Ollama-served FLUX/Klein).</div>
                                                         </div>
                                                     </div>
                                                     <div class="mt-3 d-flex gap-2">

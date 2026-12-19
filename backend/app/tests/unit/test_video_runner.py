@@ -36,14 +36,27 @@ _STUB_NAMES = {
     "backend.app": MagicMock(),
     "backend.app.services": MagicMock(),
     "backend.app.logging_config": MagicMock(get_logger=MagicMock(return_value=MagicMock())),
+    # video_worker_client imports get_settings from backend.app.settings since
+    # the 2.9.21 X-Worker-Key release; without this stub the module's real
+    # import fails under the MagicMock package chain and collection dies.
+    "backend.app.settings": MagicMock(get_settings=MagicMock(return_value=MagicMock())),
 }
 _prev = {n: sys.modules.get(n, _MISSING) for n in _STUB_NAMES}
 for _n, _s in _STUB_NAMES.items():
     sys.modules[_n] = _s
 
-# video_worker_client (httpx-only) and video_store (os-only) are chain-safe;
-# load them for real and register under the names video_runner imports, so its
-# module-level bindings (FetchResult, job_output_path) resolve to the real ones.
+# video_worker_client (httpx-only), video_store (os-only) and its pathsafe
+# dependency (os/re-only) are chain-safe; load them for real and register
+# under the names video_runner imports, so its module-level bindings
+# (FetchResult, job_output_path) resolve to the real ones.
+_core_dir = Path(__file__).resolve().parents[2] / "core"
+_sysmodules_prev = {n: sys.modules.get(n, _MISSING) for n in ["backend.app.core", "backend.app.core.pathsafe"]}
+sys.modules.setdefault("backend.app.core", MagicMock())
+_pathsafe = _spec_load(
+    "pathsafe_real",
+    _core_dir / "pathsafe.py",
+    extra_sys_name="backend.app.core.pathsafe",
+)
 _wc = _spec_load(
     "video_worker_client_real",
     _svc_dir / "video_worker_client.py",
@@ -57,6 +70,12 @@ _store = _spec_load(
 _runner_mod = _spec_load("video_runner_real", _svc_dir / "video_runner.py")
 
 for _n, _old in _prev.items():
+    if _old is _MISSING:
+        sys.modules.pop(_n, None)
+    else:
+        sys.modules[_n] = _old
+
+for _n, _old in _sysmodules_prev.items():
     if _old is _MISSING:
         sys.modules.pop(_n, None)
     else:
@@ -156,23 +175,23 @@ class FakeWorker:
         self.submitted = False
         self.cancelled = False
 
-    async def submit(self, base_url, payload):
+    async def submit(self, base_url, payload, api_key=None):
         if self._submit_error:
             raise self._submit_error
         self.submitted = True
         return "wjob-1"
 
-    async def poll(self, base_url, worker_job_id):
+    async def poll(self, base_url, worker_job_id, api_key=None):
         if self._poll_error:
             raise self._poll_error
         return self._poll.pop(0) if len(self._poll) > 1 else self._poll[0]
 
-    async def fetch(self, base_url, worker_job_id, dest_path):
+    async def fetch(self, base_url, worker_job_id, dest_path, api_key=None):
         with open(dest_path, "wb") as fh:
             fh.write(b"fake-mp4")
         return self._fetch
 
-    async def cancel(self, base_url, worker_job_id):
+    async def cancel(self, base_url, worker_job_id, api_key=None):
         self.cancelled = True
 
 
