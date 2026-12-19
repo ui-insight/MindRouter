@@ -1967,7 +1967,7 @@ Per-model and per-feature runtime tunables (chat defaults, voice, video presets 
 | `SESSION_COOKIE_NAME` | str | `mindrouter_session` | Session cookie name |
 | `SESSION_COOKIE_SECURE` | bool | `false` | HTTPS-only cookies |
 | `SESSION_COOKIE_HTTPONLY` | bool | `true` | JavaScript-inaccessible cookies |
-| `SESSION_COOKIE_SAMESITE` | str | `lax` | SameSite cookie policy |
+| `SESSION_COOKIE_SAMESITE` | str | `lax` | SameSite cookie policy. Keep `lax` — `strict` breaks SSO (the IdP's 302 redirect to the dashboard is cross-site and browsers withhold `Strict` cookies on it). The SSO CSRF state cookies are always `SameSite=None; Secure` regardless. |
 | `API_KEY_HASH_ALGORITHM` | str | `argon2` | API key hashing algorithm |
 
 ### Single Sign-On (SSO)

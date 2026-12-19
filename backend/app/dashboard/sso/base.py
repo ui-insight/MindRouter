@@ -52,6 +52,45 @@ def state_serializer() -> URLSafeTimedSerializer:
     return URLSafeTimedSerializer(get_settings().secret_key)
 
 
+def set_state_cookie(response, key: str, value: str) -> None:
+    """Set an OAuth/SAML CSRF state cookie.
+
+    ``SameSite`` is hardcoded to ``None`` (with ``Secure``, which browsers
+    require for ``None``) regardless of ``SESSION_COOKIE_SAMESITE``: the IdP
+    returns to the callback on a request that is *cross-site* with respect to
+    the IdP's origin, and browsers treat that hop inconsistently — a
+    ``SameSite=Lax`` cookie is withheld when the IdP returns via a non-GET
+    (form_post / SAML HTTP-POST binding) and when the IdP sits behind an SSO
+    intermediary (ADFS, CAS). A state cookie withheld there fails the callback
+    as an invalid/expired state and the user bounces back to /login with no
+    error banner — the exact "SSO sends me back to the login page" symptom.
+    ``SameSite=None`` survives every callback shape.
+
+    ``Secure`` is hardcoded True (required for ``SameSite=None``), so state
+    cookies are never stored over plain http — SSO therefore requires HTTPS,
+    the same constraint SAML already has (the saml_request_id cookie).
+    """
+    response.set_cookie(
+        key=key,
+        value=value,
+        httponly=True,
+        samesite="none",
+        secure=True,
+        max_age=STATE_MAX_AGE,
+    )
+
+
+def delete_state_cookie(response, key: str) -> None:
+    """Delete a state cookie with the same attributes it was set with.
+
+    The ``Set-Cookie`` that removes a cookie must match the attributes the
+    original carried (name, domain, path), so pass the same ``Secure`` flag
+    used at set time; otherwise the deletion is stored as a second, separate
+    cookie instead of expiring the original.
+    """
+    response.delete_cookie(key=key, httponly=True, samesite="none", secure=True)
+
+
 def new_signed_state() -> str:
     """Generate a signed random CSRF state token."""
     return state_serializer().dumps(secrets.token_urlsafe(32))
@@ -196,8 +235,20 @@ async def find_or_create_sso_user(
     return user
 
 
-async def finish_login(db: AsyncSession, user, clear_cookie: Optional[str] = None):
-    """Common tail of every SSO callback: commit, set session, redirect."""
+async def finish_login(
+    db: AsyncSession,
+    user,
+    clear_cookie: Optional[str] = None,
+    delete_cookie=None,
+):
+    """Common tail of every SSO callback: commit, set session, redirect.
+
+    ``clear_cookie`` is the name of a CSRF state cookie to remove on success;
+    ``delete_cookie`` (a callable taking ``(response, key)``) deletes it with
+    the same attributes it was set with — required when the state cookie is
+    ``SameSite=None``, since a plain ``delete_cookie`` emits no ``Secure``
+    flag and browsers would treat the deletion as a different cookie.
+    """
     from fastapi.responses import RedirectResponse
 
     from backend.app.dashboard.routes import _needs_agreement, set_session_cookie
@@ -212,5 +263,8 @@ async def finish_login(db: AsyncSession, user, clear_cookie: Optional[str] = Non
     response = RedirectResponse(url=target, status_code=302)
     set_session_cookie(response, user.id)
     if clear_cookie:
-        response.delete_cookie(key=clear_cookie)
+        if delete_cookie is not None:
+            delete_cookie(response, clear_cookie)
+        else:
+            response.delete_cookie(key=clear_cookie)
     return response

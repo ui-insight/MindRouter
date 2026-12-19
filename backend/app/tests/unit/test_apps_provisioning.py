@@ -276,10 +276,15 @@ class TestGroupClassificationFix:
         assert "not getattr(user, \"group_classified\", True)" in src
         assert "user.group_classified = True" in src
 
-    def test_requires_job_title_to_reclassify(self):
+    def test_requires_a_directory_signal_to_reclassify(self):
+        """Reclassification needs SOME directory attribute — an app role or a
+        jobTitle. With neither, the account stays unclassified rather than
+        being moved to the default group on a guess."""
         src = self._azure_src()
         i = src.index('group_classified", True)')
-        assert "and job_title" in src[i:i + 200]
+        assert "directory_signal" in src[i:i + 200]
+        # The signal is the union of the two directory sources.
+        assert "bool(app_roles) or bool(job_title)" in src
 
     def test_uses_stdlib_log_formatting(self):
         """azure_auth binds a STDLIB logger; structlog kwargs raise TypeError
@@ -344,3 +349,66 @@ class TestAuditTrail:
         assert "reason=str(e)" in block
         assert "was not accepted" in block
         assert "detail=str(e)" not in block
+
+
+class TestAppRoleGroupMapping:
+    """Entra application roles feed the same group classification as jobTitle.
+
+    Roles are an explicit assignment in Entra and outrank an inferred
+    jobTitle; the mapping is configured by env var because role names are
+    arbitrary strings. The privileged-group protection must hold for
+    role-based reclassification too.
+    """
+
+    def _azure_src(self):
+        return (_APP / "dashboard" / "azure_auth.py").read_text()
+
+    def test_roles_beat_job_title(self):
+        src = self._azure_src()
+        assert "_resolve_group_from_directory" in src
+        i = src.index("def _resolve_group_from_directory")
+        block = src[i:i + 900]
+        # Roles are checked first; jobTitle is the fallback.
+        assert "_map_app_roles_to_group(app_roles)" in block
+        assert "_map_job_title_to_group(job_title)" in block
+
+    def test_role_mapping_is_exact_not_substring(self):
+        """Role names are arbitrary strings set in Entra, unlike jobTitle
+        text — substring guessing would silently mis-map them."""
+        src = self._azure_src()
+        i = src.index("def _map_app_roles_to_group")
+        block = src[i:i + 1200]
+        assert "mapping.get(role.strip().lower())" in block
+        assert "in title_lower" not in block  # no substring rules here
+
+    def test_callback_reads_roles_from_the_id_token(self):
+        src = self._azure_src()
+        assert "_roles_from_id_token" in src
+        i = src.index("def _roles_from_id_token")
+        block = src[i:i + 1500]
+        assert 'decoded.get("roles")' in block
+
+    def test_callback_does_not_relax_the_app_token_verifier(self):
+        """security/entra_tokens.py refuses tokens carrying `roles` — that
+        refusal is the id_token-vs-access-token discriminator for the
+        id_token flow. The callback's local decode must not touch it."""
+        sec = (_APP / "security" / "entra_tokens.py").read_text()
+        assert "roles" in sec  # the refusal is still there
+        i = sec.index("for access_only in")
+        assert '"roles"' in sec[i:i + 200]
+
+    def test_reclassification_uses_the_roles_first_resolver(self):
+        src = self._azure_src()
+        i = src.index("user_group_classified")
+        block = src[i - 1000:i]
+        assert "_resolve_group_from_directory(app_roles, job_title)" in block
+
+    def test_jit_creation_uses_the_roles_first_resolver(self):
+        src = self._azure_src()
+        i = src.index("# 3. Create new user via JIT provisioning")
+        block = src[i:i + 400]
+        assert "_resolve_group_from_directory(app_roles, job_title)" in block
+
+    def test_settings_define_the_role_map(self):
+        settings = (_APP / "settings.py").read_text()
+        assert "azure_ad_app_role_group_map" in settings
