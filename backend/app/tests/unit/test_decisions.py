@@ -1357,7 +1357,21 @@ class TestRoute:
 
     def test_both_paths_are_registered(self):
         from backend.app.api import api_router
-        paths = {getattr(r, "path", "") for r in api_router.routes}
+
+        # FastAPI 0.141 wraps included routers in _IncludedRouter; the paths
+        # live on the wrapped router, so walk both levels.
+        paths = set()
+
+        def _collect(routes):
+            for r in routes:
+                p = getattr(r, "path", None)
+                if p:
+                    paths.add(p)
+                orig = getattr(r, "original_router", None)
+                if orig is not None:
+                    _collect(orig.routes)
+
+        _collect(api_router.routes)
         assert {"/v1/systemone", "/v1/decisions"} <= paths
 
 
