@@ -28,10 +28,12 @@ from fastapi.responses import RedirectResponse
 from backend.app.dashboard.sso.base import (
     SSOConfigError,
     SSOProfile,
+    delete_state_cookie,
     find_or_create_sso_user,
     finish_login,
     new_signed_state,
     public_base_url,
+    set_state_cookie,
     validate_state,
 )
 from backend.app.logging_config import get_logger
@@ -176,14 +178,12 @@ async def begin_login(request: Request, cfg: OIDCConfig):
         url=urlunsplit(("https", issuer_netloc, ep.path, urlencode(params), "")),
         status_code=302,
     )
-    response.set_cookie(
-        key=_state_cookie(cfg.provider_id),
-        value=signed_state,
-        httponly=True,
-        samesite="lax",
-        secure=get_settings().session_cookie_secure,
-        max_age=600,
-    )
+    # SameSite=None (never Lax): the IdP's return hop to the callback is
+    # cross-site, and a Lax state cookie is withheld when the IdP returns via
+    # a non-GET or sits behind an SSO intermediary — the callback then fails
+    # state validation and the user bounces back to /login. See
+    # sso/base.py::set_state_cookie.
+    set_state_cookie(response, _state_cookie(cfg.provider_id), signed_state)
     return response
 
 
@@ -325,7 +325,9 @@ async def handle_callback(
         )
 
     user = await find_or_create_sso_user(db, profile, cfg.default_group)
-    return await finish_login(db, user, clear_cookie=_state_cookie(cfg.provider_id))
+    return await finish_login(
+        db, user, clear_cookie=_state_cookie(cfg.provider_id), delete_cookie=delete_state_cookie
+    )
 
 
 def _email_is_verified(claims: dict) -> bool:

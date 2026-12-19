@@ -74,7 +74,7 @@ When deploying MindRouter in production, follow these recommendations:
 
 1. **Change all default credentials.** Generate a strong, random `SECRET_KEY` and set unique database passwords. Never use the defaults shipped in example configuration files.
 
-2. **Enable secure cookies.** Set `SESSION_COOKIE_SECURE=True` for any deployment served over HTTPS (which should be all production deployments).
+2. **Enable secure cookies.** Set `SESSION_COOKIE_SECURE=True` for any deployment served over HTTPS (which should be all production deployments). Keep `SESSION_COOKIE_SAMESITE=Lax` — do not set `Strict`: SSO sign-in lands on the dashboard via a 302 redirect from the IdP, and browsers withhold `Strict` session cookies on that cross-site redirect hop, bouncing every SSO login back to the login page.
 
 3. **Restrict CORS origins.** Set `CORS_ORIGINS` to your actual domain(s) rather than using a wildcard. For example: `CORS_ORIGINS=https://mindrouter.example.edu`.
 
@@ -127,7 +127,7 @@ The following environment variables control security-relevant behavior in MindRo
 |---|---|---|
 | `SECRET_KEY` | Secret key used for HMAC signing of session cookies and tokens. Must be a strong, random value in production. | Development default (insecure) |
 | `SESSION_COOKIE_SECURE` | When `True`, session cookies are only sent over HTTPS connections. Set to `True` in all production deployments. | `False` |
-| `SESSION_COOKIE_SAMESITE` | Controls the `SameSite` attribute of session cookies. Recommended: `Lax` or `Strict`. | `Lax` |
+| `SESSION_COOKIE_SAMESITE` | Controls the `SameSite` attribute of session cookies. Use `Lax` — `Strict` breaks SSO (the IdP's 302 redirect to the dashboard is a cross-site hop that browsers do not send `Strict` cookies on). | `Lax` |
 | `CORS_ORIGINS` | Comma-separated list of allowed CORS origins. Restrict to your actual domain(s) in production. | `localhost` only (development) |
 | `SIDECAR_SECRET_KEY` | Shared secret used to authenticate communication between the MindRouter backend and sidecar agents on cluster nodes. | None |
 | `DATABASE_URL` | Database connection string including credentials. Keep this value secret and never commit it to version control. | None |

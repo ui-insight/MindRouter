@@ -199,6 +199,105 @@ class TestWhoCountsAsDirect:
         assert sso.count("user.last_direct_login_at = user.last_login_at") == 2             # existing and new accounts
 
 
+class TestAppRoleGroupMapping:
+    """Entra application roles feed group classification ahead of jobTitle.
+
+    Functional coverage against a real in-memory schema: the resolver's
+    precedence and the privileged-group protection.
+    """
+
+    _ROLES_PROFILE = {
+        "id": "22222222-3333-4444-5555-666666666666",
+        "mail": "role.person@example.edu",
+        "userPrincipalName": "role.person@example.edu",
+        "displayName": "Role Person",
+        "jobTitle": "Student",
+        "appRoles": ["ai.faculty"],
+    }
+
+    async def _groups(self, db):
+        from backend.app.db.models import Group
+
+        for name in ("students", "staff", "faculty", "other", "admin"):
+            db.add(Group(name=name, display_name=name.title(), token_budget=1, rpm_limit=30))
+        await db.flush()
+
+    def _map_env(self, monkeypatch, raw):
+        # azure_auth binds get_settings at import time
+        # (`from backend.app.settings import get_settings`), so the patch has
+        # to land on the azure_auth module, not the settings module.
+        from types import SimpleNamespace
+
+        from backend.app.dashboard import azure_auth
+
+        monkeypatch.setattr(
+            azure_auth, "get_settings",
+            lambda: SimpleNamespace(azure_ad_app_role_group_map=raw,
+                                    azure_ad_default_group="other"),
+        )
+
+    async def test_app_role_beats_job_title(self, db, monkeypatch):
+        from backend.app.dashboard.azure_auth import find_or_create_azure_user
+
+        self._map_env(monkeypatch, "ai.faculty=faculty")
+        await self._groups(db)
+        user = await find_or_create_azure_user(db, dict(self._ROLES_PROFILE), direct=False)
+        assert user is not None
+        await db.refresh(user, ["group"])
+        # The role maps to faculty; jobTitle "Student" would have said students.
+        assert user.group.name == "faculty"
+
+    async def test_job_title_still_applies_when_no_role_matches(self, db, monkeypatch):
+        from backend.app.dashboard.azure_auth import find_or_create_azure_user
+
+        self._map_env(monkeypatch, "ai.admins=admin")
+        await self._groups(db)
+        user = await find_or_create_azure_user(db, dict(self._ROLES_PROFILE), direct=False)
+        assert user is not None
+        await db.refresh(user, ["group"])
+        assert user.group.name == "students"  # jobTitle "Student", no role match
+
+    async def test_unclassified_user_is_reclassified_from_a_role(self, db, monkeypatch):
+        from backend.app.dashboard.azure_auth import find_or_create_azure_user
+
+        self._map_env(monkeypatch, "ai.faculty=faculty")
+        await self._groups(db)
+        # An account provisioned without directory data, then signed in with a role.
+        user = await find_or_create_azure_user(db, dict(self._ROLES_PROFILE), direct=False)
+        user.group_classified = False
+        await db.flush()
+        again = await find_or_create_azure_user(db, dict(self._ROLES_PROFILE))
+        assert again.group.name == "faculty"
+        assert again.group_classified is True
+
+    async def test_privileged_group_is_never_overwritten_by_a_role(self, db, monkeypatch):
+        from backend.app.db.models import Group
+        from backend.app.dashboard.azure_auth import find_or_create_azure_user
+
+        self._map_env(monkeypatch, "ai.student=students")
+        await self._groups(db)
+        # The privileged test only fires for a group that IS privileged.
+        admin_group = await _get_group(db, "admin")
+        admin_group.is_admin = True
+        await db.flush()
+        user = await find_or_create_azure_user(db, dict(self._ROLES_PROFILE), direct=False)
+        user.group_id = admin_group.id
+        user.group_classified = False
+        await db.flush()
+        again = await find_or_create_azure_user(db, dict(self._ROLES_PROFILE))
+        assert again.group.name == "admin"
+        assert again.group_classified is True  # settled, deliberately left alone
+
+
+async def _get_group(db, name):
+    from sqlalchemy import select
+
+    from backend.app.db.models import Group
+
+    result = await db.execute(select(Group).where(Group.name == name))
+    return result.scalar_one()
+
+
 def _admin():
     user = MagicMock()
     user.id, user.username, user.full_name = 1, "admin", "Admin"

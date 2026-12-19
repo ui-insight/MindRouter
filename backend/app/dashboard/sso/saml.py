@@ -33,9 +33,11 @@ from backend.app.dashboard.sso.base import (
     STATE_MAX_AGE,
     SSOConfigError,
     SSOProfile,
+    delete_state_cookie,
     find_or_create_sso_user,
     finish_login,
     public_base_url,
+    set_state_cookie,
     state_serializer,
 )
 from backend.app.logging_config import get_logger
@@ -275,14 +277,7 @@ async def begin_login(request: Request):
         # "lax" this cookie would be missing on every login from an IdP that
         # does not share our registrable domain, and handle_acs would reject
         # the response as unsolicited. Consequence: SAML requires HTTPS.
-        response.set_cookie(
-            key=REQUEST_ID_COOKIE,
-            value=state_serializer().dumps(auth.get_last_request_id()),
-            httponly=True,
-            samesite="none",
-            secure=True,
-            max_age=STATE_MAX_AGE,
-        )
+        set_state_cookie(response, REQUEST_ID_COOKIE, state_serializer().dumps(auth.get_last_request_id()))
         return response
     except Exception as e:
         logger.error("saml_login_init_failed", error=str(e))
@@ -355,7 +350,9 @@ async def handle_acs(request: Request, db):
         )
 
     user = await find_or_create_sso_user(db, profile, get_settings().saml_default_group)
-    return await finish_login(db, user, clear_cookie=REQUEST_ID_COOKIE)
+    return await finish_login(
+        db, user, clear_cookie=REQUEST_ID_COOKIE, delete_cookie=delete_state_cookie
+    )
 
 
 def profile_from_assertion(
