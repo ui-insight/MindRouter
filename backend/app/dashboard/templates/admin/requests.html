@@ -151,6 +151,14 @@
                                 <label for="review_notes_{{ req.id }}" class="form-label">Review Notes (optional)</label>
                                 <textarea class="form-control" id="review_notes_{{ req.id }}" form="approve_form_{{ req.id }}" name="review_notes" rows="2" placeholder="Optional notes..."></textarea>
                             </div>
+                            <div class="form-check mb-3">
+                                <input class="form-check-input" type="checkbox" id="allow_ghost_{{ req.id }}"
+                                       name="allow_ghost_creation" form="approve_form_{{ req.id }}">
+                                <label class="form-check-label" for="allow_ghost_{{ req.id }}">
+                                    Enable forwarded-user attribution
+                                    <span class="text-muted small">— on: the app's email header attributes each request to that user (existing account, or a new account created for an unseen address). Off: the header is ignored and requests land on the key's owner.</span>
+                                </label>
+                            </div>
                             <div class="d-flex gap-2 justify-content-end">
                                 <form id="approve_form_{{ req.id }}" method="POST" action="/admin/service-key-requests/{{ req.id }}/approve">
                                     <button type="submit" class="btn btn-success">

@@ -124,6 +124,11 @@
                                         {{ key.name }}
                                         {% if key.is_service %}
                                         <span class="badge bg-info"><i class="bi bi-gear-fill me-1"></i>Service</span>
+                                        {% if key.allow_ghost_creation %}
+                                        <span class="badge bg-success ms-1" title="This service key may create accounts for unseen forwarded emails">ghosts: on</span>
+                                        {% else %}
+                                        <span class="badge bg-secondary ms-1" title="This service key only attributes to existing accounts">ghosts: off</span>
+                                        {% endif %}
                                         {% endif %}
                                         {% if pending_svc_req.found %}
                                         <span class="badge bg-warning text-dark"><i class="bi bi-hourglass-split me-1"></i>Service Pending</span>

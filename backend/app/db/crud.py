@@ -3348,10 +3348,14 @@ async def review_service_key_request(
     reviewer_id: int,
     approved: bool,
     review_notes: Optional[str] = None,
+    allow_ghost_creation: bool = False,
 ) -> Optional[ServiceKeyRequest]:
     """Approve or deny a service key request.
 
-    If approved, promotes the associated API key to service status.
+    If approved, promotes the associated API key to service status and sets the
+    ghost-creation toggle — the whole forwarded-user attribution switch for the
+    key (on: the email header is read and the request attributed to that user;
+    off: the header is ignored and the request lands on the key's owner).
     """
     result = await db.execute(
         select(ServiceKeyRequest)
@@ -3377,6 +3381,8 @@ async def review_service_key_request(
         key.promoted_at = datetime.now(timezone.utc)
         key.promoted_by = reviewer_id
         key.expires_at = None  # Service keys never expire
+        # Ghost-creation toggle: the attribution switch for this service key.
+        key.allow_ghost_creation = bool(allow_ghost_creation)
 
     await db.flush()
     return req

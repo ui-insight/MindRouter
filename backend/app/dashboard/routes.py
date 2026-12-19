@@ -1733,9 +1733,17 @@ async def approve_service_key_request(
     request: Request,
     request_id: int,
     review_notes: str = Form(""),
+    allow_ghost_creation: str = Form(""),
     db: AsyncSession = Depends(get_async_db),
 ):
-    """Approve a service key request."""
+    """Approve a service key request.
+
+    Promotes the key and sets the ghost-creation toggle — the whole
+    forwarded-user attribution switch for the key. With the toggle on, the
+    X-OpenWebUI-User-Email header is read and the request attributed to that
+    user (existing account, or a ghost minted for an unseen email); with it
+    off, the header is ignored and the request lands on the key's owner.
+    """
     user_id = get_session_user_id(request)
     if not user_id:
         return RedirectResponse(url="/login", status_code=302)
@@ -1750,14 +1758,15 @@ async def approve_service_key_request(
         reviewer_id=user_id,
         approved=True,
         review_notes=review_notes.strip() or None,
+        allow_ghost_creation=(allow_ghost_creation == "on"),
     )
     await crud.log_admin_action(
         db, user_id=user_id, action="service_key.approve",
         entity_type="service_key_request", entity_id=str(request_id),
+        detail=f"allow_ghost_creation={allow_ghost_creation == 'on'}",
         ip_address=get_client_ip(request),
     )
     await db.commit()
-
     return RedirectResponse(url="/admin/requests", status_code=302)
 
 
