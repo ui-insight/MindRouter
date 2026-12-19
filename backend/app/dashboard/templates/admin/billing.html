@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+
+{% block title %}Billing — MindRouter Admin{% endblock %}
+
+{% block content %}
+<div class="container-fluid py-4">
+    <div class="row">
+        {% set active = "billing" %}{% include "admin/_sidebar.html" %}
+
+        <div class="col-md-10 py-3">
+            <h1 class="mb-4"><i class="bi bi-credit-card"></i> Billing</h1>
+
+            {% if success %}
+            <div class="alert alert-success alert-dismissible fade show">
+                {{ success }}
+                <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+            </div>
+            {% endif %}
+            {% if error %}
+            <div class="alert alert-danger alert-dismissible fade show">
+                {{ error }}
+                <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+            </div>
+            {% endif %}
+
+            <div class="card mb-4">
+                <div class="card-header">
+                    <h5 class="mb-0"><i class="bi bi-envelope me-1"></i> Monthly Billing Report</h5>
+                </div>
+                <div class="card-body">
+                    <p class="text-muted">
+                        A report of paid-model usage for the month just closed is emailed to the
+                        configured address on the configured day. Charges come from the usage
+                        ledger, with each completion's price snapshotted at the time — a later
+                        price change never alters a finished month.
+                    </p>
+                    {% if not is_read_only %}
+                    <form method="POST" action="/admin/billing/config">
+                        <div class="row g-3">
+                            <div class="col-md-3">
+                                <div class="form-check form-switch">
+                                    <input class="form-check-input" type="checkbox" role="switch" id="billing_enabled" name="enabled" value="1" {% if enabled %}checked{% endif %}>
+                                    <label class="form-check-label" for="billing_enabled">Enable monthly report</label>
+                                </div>
+                            </div>
+                            <div class="col-md-5">
+                                <label for="recipient" class="form-label">Report recipient (finance email)</label>
+                                <input type="email" class="form-control" id="recipient" name="recipient" value="{{ recipient }}" placeholder="finance@example.edu">
+                            </div>
+                            <div class="col-md-2">
+                                <label for="report_day" class="form-label">Send on day</label>
+                                <input type="number" class="form-control" id="report_day" name="report_day" min="1" max="28" value="{{ report_day }}">
+                            </div>
+                            <div class="col-md-2 d-flex align-items-end">
+                                <button type="submit" class="btn btn-primary w-100"><i class="bi bi-save"></i> Save</button>
+                            </div>
+                        </div>
+                    </form>
+                    {% else %}
+                    <p>
+                        {% if enabled %}<span class="badge bg-success">Enabled</span>{% else %}<span class="badge bg-secondary">Disabled</span>{% endif %}
+                        {% if recipient %}→ {{ recipient }}{% endif %}
+                        on day {{ report_day }}
+                    </p>
+                    {% endif %}
+                    <hr>
+                    <p class="small text-muted mb-2">
+                        Last report sent: <strong>{{ last_sent or 'never' }}</strong>
+                    </p>
+                    {% if not is_read_only %}
+                    <form method="POST" action="/admin/billing/send" class="row g-2 align-items-end">
+                        <div class="col-auto">
+                            <label for="period" class="form-label small mb-0">Period (YYYY-MM, blank = last month)</label>
+                            <input type="text" class="form-control form-control-sm" id="period" name="period" placeholder="2026-11">
+                        </div>
+                        <div class="col-auto">
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" id="dry_run" name="dry_run" value="1">
+                                <label class="form-check-label small" for="dry_run">Preview only (don't send)</label>
+                            </div>
+                        </div>
+                        <div class="col-auto">
+                            <button type="submit" class="btn btn-outline-primary btn-sm"><i class="bi bi-send"></i> Send report</button>
+                        </div>
+                    </form>
+                    {% endif %}
+                </div>
+            </div>
+
+            <div class="card">
+                <div class="card-header">
+                    <h5 class="mb-0"><i class="bi bi-info-circle me-1"></i> How paid models work</h5>
+                </div>
+                <div class="card-body small text-muted">
+                    <ul class="mb-0">
+                        <li>Price a model under <a href="/admin/models">Admin → Models</a> (Paid model + prompt/completion $ per 1M tokens).</li>
+                        <li>Users request a paid key from their dashboard with a billing account code; you verify the code under <a href="/admin/requests">Admin → Requests</a> and approve.</li>
+                        <li>Only approved paid keys may call billable models; paid usage is exempt from the token quota but still subject to rate limits and fair share.</li>
+                        <li>Every paid completion is recorded in the usage ledger with its price snapshot — the source of truth for this report.</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

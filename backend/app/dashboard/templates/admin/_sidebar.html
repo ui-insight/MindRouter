@@ -74,6 +74,11 @@
             </a>
         </li>
         <li class="nav-item">
+            <a class="nav-link {% if active == 'billing' %}active{% endif %}" href="/admin/billing" {% if active == 'billing' %}aria-current="page"{% endif %}>
+                <i class="bi bi-credit-card"></i> Billing
+            </a>
+        </li>
+        <li class="nav-item">
             <a class="nav-link {% if active == 'audit' %}active{% endif %}" href="/admin/audit" {% if active == 'audit' %}aria-current="page"{% endif %}>
                 <i class="bi bi-journal-text"></i> Audit Log
             </a>

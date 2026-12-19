@@ -31,7 +31,7 @@ from backend.app.core.translators import OllamaInTranslator
 from backend.app.db.models import ApiKey, User
 from backend.app.db.session import get_async_db
 from backend.app.logging_config import bind_request_context, get_logger
-from backend.app.services.inference import InferenceService
+from backend.app.services.inference import InferenceService, check_paid_model_access
 from backend.app.core.telemetry.registry import get_registry
 
 logger = get_logger(__name__)
@@ -98,6 +98,8 @@ async def ollama_chat(
 
     # Ollama defaults to streaming
     if canonical.stream:
+        # Before the 200 goes out — see v1_openai.chat_completions.
+        await check_paid_model_access(db, canonical.model, api_key)
         return StreamingResponse(
             service.stream_ollama_chat(canonical, user, api_key, request),
             media_type="application/x-ndjson",
@@ -162,6 +164,7 @@ async def ollama_generate(
     service = InferenceService(db)
 
     if canonical.stream:
+        await check_paid_model_access(db, chat_canonical.model, api_key)
         return StreamingResponse(
             service.stream_ollama_generate(chat_canonical, user, api_key, request),
             media_type="application/x-ndjson",

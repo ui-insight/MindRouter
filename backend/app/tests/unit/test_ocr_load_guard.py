@@ -118,6 +118,14 @@ def _restore(saved):
     sys.modules.update(saved)
 
 
+@pytest.fixture(autouse=True)
+def _free_model(monkeypatch):
+    """Every OCR model is free here; the fake sessions have no models table."""
+    from backend.app.api import v1_openai
+
+    monkeypatch.setattr(v1_openai, "check_paid_model_access", AsyncMock(return_value=None))
+
+
 @pytest.fixture
 def ocr():
     mod, saved = _load_ocr(lambda c: None)
@@ -241,7 +249,7 @@ async def test_chat_completion_passes_skip_rpm_check_through(monkeypatch, skip, 
     class _Stop(Exception):
         pass
 
-    async def check(self, user, api_key, check_rpm=True):
+    async def check(self, user, api_key, check_rpm=True, skip_budget=False):
         seen.append(check_rpm)
 
     async def stop(self, *a, **k):
@@ -249,9 +257,11 @@ async def test_chat_completion_passes_skip_rpm_check_through(monkeypatch, skip, 
 
     monkeypatch.setattr(inf.InferenceService, "_check_quota", check)
     monkeypatch.setattr(inf.InferenceService, "_create_request_record", stop)
+    monkeypatch.setattr(inf, "check_paid_model_access", AsyncMock(return_value=None))  # a free model
     svc = inf.InferenceService.__new__(inf.InferenceService)
+    svc.db = None
     with pytest.raises(_Stop):
-        await svc.chat_completion(SimpleNamespace(), SimpleNamespace(id=1), SimpleNamespace(id=2),
+        await svc.chat_completion(SimpleNamespace(model="m"), SimpleNamespace(id=1), SimpleNamespace(id=2),
                                   None, skip_rpm_check=skip)
     assert seen == [expected]
 
@@ -1244,7 +1254,7 @@ def _fake_service(order, quota_error=None):
         def __init__(self, db):
             pass
 
-        async def _check_quota(self, user, api_key, check_rpm=True):
+        async def _check_quota(self, user, api_key, check_rpm=True, skip_budget=False):
             order.append(("quota", check_rpm))
             if quota_error is not None:
                 raise quota_error

@@ -552,6 +552,7 @@ def _make_stream_service(monkeypatch, chunks, error, ollama=False):
         raise error
 
     svc._proxy_stream_with_retry = _proxy
+    monkeypatch.setattr(inf, "check_paid_model_access", AsyncMock(return_value=None))  # a free model
     monkeypatch.setattr(inf, "incr_inflight_tokens", AsyncMock())
     monkeypatch.setattr(inf, "decr_inflight_tokens", AsyncMock())
     return svc, calls

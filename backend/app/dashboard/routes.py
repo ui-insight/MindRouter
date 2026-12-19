@@ -44,7 +44,7 @@ from backend.app.core.quota_budget import (
     parse_budget_override,
 )
 from backend.app.db import crud, chat_crud
-from backend.app.db.models import ApiKeyStatus, BackendEngine, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole
+from backend.app.db.models import ApiKeyStatus, BackendEngine, PaidKeyRequestStatus, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole
 from backend.app.db.session import get_async_db, get_async_db_context
 from backend.app.services.inference import InferenceService
 from backend.app.logging_config import get_logger
@@ -251,7 +251,8 @@ async def _admin_masquerade_context(request: Request, real_user: "User", db: Asy
     try:
         pending_quota = await crud.count_pending_quota_requests(db)
         pending_service = await crud.count_pending_service_key_requests(db)
-        pending_total = pending_quota + pending_service
+        pending_paid = await crud.count_pending_paid_key_requests(db)
+        pending_total = pending_quota + pending_service + pending_paid
     except Exception:
         pass
 
@@ -912,6 +913,8 @@ async def user_dashboard(
 
     # Service key requests for this user (to show pending status)
     service_key_requests = await crud.get_user_service_key_requests(db, effective_id)
+    # Paid key requests for this user (to show pending status)
+    paid_key_requests = await crud.get_user_paid_key_requests(db, effective_id)
 
     return templates.TemplateResponse(
         "user/dashboard.html",
@@ -940,6 +943,7 @@ async def user_dashboard(
             "user_tts_speed": user_tts_speed,
             "email_optout": email_optout,
             "service_key_requests": service_key_requests,
+            "paid_key_requests": paid_key_requests,
         },
     )
 
@@ -1440,6 +1444,59 @@ async def request_service_key_revocation(
     return RedirectResponse(url="/dashboard", status_code=302)
 
 
+@dashboard_router.post("/dashboard/request-paid-key")
+async def submit_paid_key_request(
+    request: Request,
+    api_key_id: int = Form(...),
+    billing_account_code: str = Form(...),
+    notes: str = Form(""),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Request that one of the user's keys become a paid key.
+
+    The user designates an existing active key and supplies the institutional
+    billing account code; an admin verifies the code and approves or denies.
+    Mirrors the service-key request flow: no key is paid until approved.
+    """
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    billing_account_code = (billing_account_code or "").strip()
+    if not billing_account_code:
+        return RedirectResponse(url="/dashboard?key_error=billing_code", status_code=302)
+
+    # Validate the key belongs to the user and is active and not already paid
+    key = await crud.get_api_key_by_id(db, api_key_id)
+    if not key or key.user_id != user_id:
+        return RedirectResponse(url="/dashboard", status_code=302)
+    if key.status != ApiKeyStatus.ACTIVE or key.is_paid:
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    # Refuse a duplicate pending request for the same key
+    user_requests = await crud.get_user_paid_key_requests(db, user_id)
+    for r in user_requests:
+        if r.api_key_id == api_key_id and r.status == PaidKeyRequestStatus.PENDING:
+            return RedirectResponse(url="/dashboard", status_code=302)
+
+    await crud.create_paid_key_request(
+        db=db,
+        api_key_id=api_key_id,
+        user_id=user_id,
+        billing_account_code=billing_account_code,
+        notes=notes.strip() or None,
+    )
+    await crud.log_admin_action(
+        db, user_id=user_id, action="paid_key.request",
+        entity_type="paid_key_request", entity_id=str(api_key_id),
+        ip_address=get_client_ip(request),
+        detail=f"billing_account_code={billing_account_code}",
+    )
+    await db.commit()
+
+    return RedirectResponse(url="/dashboard", status_code=302)
+
+
 # Admin Dashboard
 @dashboard_router.get("/admin", response_class=HTMLResponse)
 async def admin_dashboard(
@@ -1615,6 +1672,7 @@ async def admin_requests(
 
     pending_requests = await crud.get_pending_quota_requests(db)
     pending_service_key_requests = await crud.get_pending_service_key_requests(db)
+    pending_paid_key_requests = await crud.get_pending_paid_key_requests(db)
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
@@ -1625,6 +1683,7 @@ async def admin_requests(
             **masq,
             "requests": pending_requests,
             "service_key_requests": pending_service_key_requests,
+            "paid_key_requests": pending_paid_key_requests,
             "success": success,
             "error": error,
         },
@@ -1794,6 +1853,72 @@ async def deny_service_key_request(
     return RedirectResponse(url="/admin/requests", status_code=302)
 
 
+@dashboard_router.post("/admin/paid-key-requests/{request_id}/approve")
+async def approve_paid_key_request(
+    request: Request,
+    request_id: int,
+    review_notes: str = Form(""),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Approve a paid-key request: the designated key becomes paid."""
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    await crud.review_paid_key_request(
+        db=db,
+        request_id=request_id,
+        reviewer_id=user_id,
+        approved=True,
+        review_notes=review_notes.strip() or None,
+    )
+    await crud.log_admin_action(
+        db, user_id=user_id, action="paid_key.approve",
+        entity_type="paid_key_request", entity_id=str(request_id),
+        ip_address=get_client_ip(request),
+    )
+    await db.commit()
+
+    return RedirectResponse(url="/admin/requests", status_code=302)
+
+
+@dashboard_router.post("/admin/paid-key-requests/{request_id}/deny")
+async def deny_paid_key_request(
+    request: Request,
+    request_id: int,
+    review_notes: str = Form(""),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Deny a paid-key request."""
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    await crud.review_paid_key_request(
+        db=db,
+        request_id=request_id,
+        reviewer_id=user_id,
+        approved=False,
+        review_notes=review_notes.strip() or None,
+    )
+    await crud.log_admin_action(
+        db, user_id=user_id, action="paid_key.deny",
+        entity_type="paid_key_request", entity_id=str(request_id),
+        ip_address=get_client_ip(request),
+    )
+    await db.commit()
+
+    return RedirectResponse(url="/admin/requests", status_code=302)
+
+
 @dashboard_router.post("/admin/service-keys/{key_id}/revoke")
 async def admin_revoke_service_key(
     request: Request,
@@ -1818,6 +1943,145 @@ async def admin_revoke_service_key(
     await db.commit()
 
     return RedirectResponse(url="/admin/api-keys?type_filter=service", status_code=302)
+
+
+@dashboard_router.get("/admin/billing", response_class=HTMLResponse)
+async def admin_billing(
+    request: Request,
+    success: Optional[str] = None,
+    error: Optional[str] = None,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Billing admin: report config, last-sent status, manual send."""
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.has_admin_read):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    from backend.app.services import billing_report as br
+
+    enabled = bool(await crud.get_config_json(db, br.KEY_ENABLED, False))
+    recipient = str(await crud.get_config_json(db, br.KEY_RECIPIENT, "") or "")
+    report_day = await crud.get_config_json(db, br.KEY_REPORT_DAY, 1)
+    last_sent = await crud.get_config_json(db, br.KEY_LAST_SENT, None)
+
+    masq = await _admin_masquerade_context(request, user, db)
+    return templates.TemplateResponse(
+        "admin/billing.html",
+        {
+            "request": request,
+            "user": user,
+            **masq,
+            "enabled": enabled,
+            "recipient": recipient,
+            "report_day": report_day,
+            "last_sent": last_sent,
+            "success": success,
+            "error": error,
+        },
+    )
+
+
+@dashboard_router.post("/admin/billing/config")
+async def update_billing_config(
+    request: Request,
+    enabled: str = Form(""),
+    recipient: str = Form(""),
+    report_day: str = Form("1"),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Save the billing report configuration."""
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    from backend.app.services import billing_report as br
+
+    is_enabled = enabled.strip().lower() in ("1", "true", "on", "yes")
+    recipient = (recipient or "").strip()
+    try:
+        day = int(report_day)
+        if not (1 <= day <= 28):
+            raise ValueError
+    except (TypeError, ValueError):
+        return RedirectResponse(
+            url="/admin/billing?error=Report+day+must+be+1-28", status_code=302
+        )
+
+    await crud.set_config(db, br.KEY_ENABLED, is_enabled)
+    await crud.set_config(db, br.KEY_RECIPIENT, recipient)
+    await crud.set_config(db, br.KEY_REPORT_DAY, day)
+    await crud.log_admin_action(
+        db, user_id=user_id, action="billing.config",
+        entity_type="app_config", entity_id="billing",
+        after_value={"enabled": is_enabled, "recipient": recipient, "report_day": day},
+        ip_address=get_client_ip(request),
+    )
+    await db.commit()
+
+    return RedirectResponse(url="/admin/billing?success=updated", status_code=302)
+
+
+@dashboard_router.post("/admin/billing/send")
+async def send_billing_report_now(
+    request: Request,
+    period: str = Form(""),
+    dry_run: str = Form(""),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Manually send (or preview) the billing report for a month."""
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    from backend.app.services import billing_report as br
+
+    period = (period or "").strip() or None
+    is_dry = dry_run.strip().lower() in ("1", "true", "on", "yes")
+
+    try:
+        summary = await br.send_monthly_billing_report(
+            db, force_period=period, dry_run=is_dry,
+        )
+    except Exception as e:
+        logger.exception("billing_manual_send_failed")
+        return RedirectResponse(
+            url="/admin/billing?error=Send+failed", status_code=302
+        )
+
+    await crud.log_admin_action(
+        db, user_id=user_id, action="billing.send",
+        entity_type="app_config", entity_id="billing",
+        after_value={
+            "period": summary.get("period"),
+            "dry_run": is_dry,
+            "sent": summary.get("sent"),
+            "reason": summary.get("reason"),
+        },
+        ip_address=get_client_ip(request),
+    )
+    await db.commit()
+
+    if summary.get("sent"):
+        return RedirectResponse(
+            url=f"/admin/billing?success=Sent+report+for+{summary.get('period')}",
+            status_code=302,
+        )
+    reason = summary.get("reason") or ("preview" if is_dry else "not sent")
+    return RedirectResponse(
+        url=f"/admin/billing?error=Report+not+sent:+{reason}", status_code=302
+    )
 
 
 @dashboard_router.get("/admin/models", response_class=HTMLResponse)
@@ -2031,6 +2295,83 @@ async def reset_model_multimodal(
 
     return RedirectResponse(
         url="/admin/models?success=reset", status_code=302
+    )
+
+
+@dashboard_router.post("/admin/models/set-pricing")
+async def set_model_pricing(
+    request: Request,
+    model_name: str = Form(...),
+    is_paid: str = Form(""),
+    price_per_million_prompt: str = Form(""),
+    price_per_million_completion: str = Form(""),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Set pricing for all instances of a model (migration 095).
+
+    Prices are USD per 1,000,000 tokens. A model is billable only when is_paid
+    AND both prices are set; otherwise it behaves as free. Blank prices clear
+    them. Validated here so a bad value never reaches the ledger.
+    """
+    import decimal as _decimal
+
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    paid = is_paid.strip().lower() in ("1", "true", "on", "yes")
+
+    def _parse_price(raw: str) -> Optional[_decimal.Decimal]:
+        raw = (raw or "").strip()
+        if not raw:
+            return None
+        try:
+            value = _decimal.Decimal(raw)
+        except _decimal.InvalidOperation:
+            return None
+        if value < 0:
+            return None
+        return value
+
+    p_prompt = _parse_price(price_per_million_prompt)
+    p_completion = _parse_price(price_per_million_completion)
+    if (price_per_million_prompt or "").strip() and p_prompt is None:
+        return RedirectResponse(
+            url="/admin/models?error=Invalid+prompt+price", status_code=302
+        )
+    if (price_per_million_completion or "").strip() and p_completion is None:
+        return RedirectResponse(
+            url="/admin/models?error=Invalid+completion+price", status_code=302
+        )
+
+    from backend.app.db.models import Model
+    from sqlalchemy import select
+    result = await db.execute(select(Model).where(Model.name == model_name).limit(1))
+    model = result.scalar_one_or_none()
+    if not model:
+        return RedirectResponse(
+            url="/admin/models?error=Model+not+found", status_code=302
+        )
+
+    await crud.set_pricing_by_name(db, model_name, paid, p_prompt, p_completion)
+    await crud.log_admin_action(
+        db, user_id=user_id, action="model.set_pricing",
+        entity_type="model", entity_id=model_name,
+        after_value={
+            "is_paid": paid,
+            "price_per_million_prompt": str(p_prompt) if p_prompt is not None else None,
+            "price_per_million_completion": str(p_completion) if p_completion is not None else None,
+        },
+        ip_address=get_client_ip(request),
+    )
+    await db.commit()
+
+    return RedirectResponse(
+        url="/admin/models?success=updated", status_code=302
     )
 
 

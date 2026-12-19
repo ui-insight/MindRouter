@@ -81,6 +81,7 @@ async def _call(handler, upload, perform=None, **form):
         patch.object(api, "get_registry", lambda: registry),
         patch.object(api, "model_availability", AsyncMock(return_value=api.AVAILABLE)),
         patch.object(api, "bind_request_context"),
+        patch.object(api, "check_paid_model_access", AsyncMock(return_value=None)),  # a free model
         patch.object(api, "InferenceService", lambda db: SimpleNamespace(_check_quota=AsyncMock())),
     ):
         result = await handler(request=SimpleNamespace(), file=upload, db=_Db(perform), auth=_auth(), **form)
