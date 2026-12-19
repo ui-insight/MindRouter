@@ -5225,7 +5225,6 @@ async def admin_voice_config_post(
 # ---------------------------------------------------------------------------
 
 
-@dashboard_router.get("/admin/ocr-config")
 def _ocr_model_choices(all_models, aliases):
     """Names offered as the OCR default: every multimodal model, plus each
     alias whose target is one. Returns (sorted names, {alias: target})."""
@@ -5234,6 +5233,10 @@ def _ocr_model_choices(all_models, aliases):
     return sorted(names | set(alias_map)), alias_map
 
 
+# The route decorator belongs here, on the page handler. From 2026-09-23 it
+# sat on _ocr_model_choices above, so GET /admin/ocr-config ran that helper
+# and answered 422 (its arguments are not query parameters).
+@dashboard_router.get("/admin/ocr-config")
 async def admin_ocr_config(
     request: Request,
     success: Optional[str] = None,
