@@ -162,6 +162,9 @@ def _make_mock_service(streaming=False):
     service.chat_completion = AsyncMock(return_value=dict(_CHAT_RESPONSE))
     service.stream_chat_completion = MagicMock(return_value=_fake_stream())
     service._count_input_tokens = AsyncMock(return_value=(123, False))
+    # The handler now calls the inline DLP gate before dispatch (F-56bbaec61c);
+    # the mock must expose it as awaitable or every call fails on the gate.
+    service.enforce_prompt_dlp = AsyncMock()
     return service
 
 

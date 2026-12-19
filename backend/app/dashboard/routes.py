@@ -162,6 +162,7 @@ def _get_session_serializer() -> URLSafeTimedSerializer:
 # Re-exported: this module is where the rest of the dashboard has always
 # imported it from, and the API layer now shares the same definition.
 from backend.app.core.client_ip import get_client_ip  # noqa: E402,F401
+from backend.app.core.sanitize import sanitize_admin_html  # noqa: E402
 
 
 def get_session_user_id(request: Request) -> Optional[int]:
@@ -783,7 +784,10 @@ async def agreement_page(
         {
             "request": request,
             "user": user,
-            "agreement_text": agreement["text"],
+            # Admin-authored HTML rendered with |safe: sanitize so a stored
+            # <script>/on*/javascript: cannot execute in every viewer's session
+            # (F-361b56cc2c).
+            "agreement_text": sanitize_admin_html(agreement["text"]),
             "agreement_version": agreement["version"],
         },
     )
@@ -836,7 +840,8 @@ async def view_agreement(
         {
             "request": request,
             "user": user,
-            "agreement_text": agreement["text"],
+            # Sanitized like the acceptance page (F-361b56cc2c).
+            "agreement_text": sanitize_admin_html(agreement["text"]),
             "agreement_version": agreement["version"],
         },
     )
