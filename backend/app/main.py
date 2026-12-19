@@ -694,19 +694,30 @@ def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
     settings = get_settings()
 
-    # Secret-key startup guard (F07): refuse to boot with the built-in dev
-    # placeholder or a too-short key. The session cookies, CSRF tokens and
-    # JWTs are all only as strong as this value, so an insecure one must never
-    # reach production. Prod already sets a real 64-char key and is unaffected;
-    # this only stops an accidental insecure deploy.
+    # Secret-key startup guard (F07): refuse to boot with a built-in or
+    # example placeholder or a too-short key. The session cookies, CSRF tokens
+    # and JWTs are all only as strong as this value, so an insecure one must
+    # never reach production. Prod already sets a real 64-char key and is
+    # unaffected; this only stops an accidental insecure deploy.
+    #
+    # Every placeholder this repository ships is listed: the settings.py
+    # default, the .env.example value (36 chars, so the length check alone let
+    # it through — F-81b74c999e), and the .env.prod.example value. A deployment
+    # that keeps any of them is refused instead of booting with a publicly
+    # known session-signing key.
+    _INSECURE_SECRET_KEYS = frozenset({
+        "dev-secret-key-change-in-production",
+        "your-secret-key-change-in-production",
+        "CHANGE_THIS_SECRET_KEY",
+    })
     if (
-        settings.secret_key == "dev-secret-key-change-in-production"
+        settings.secret_key in _INSECURE_SECRET_KEYS
         or len(settings.secret_key) < 32
     ):
         raise RuntimeError(
             "Refusing to start: SECRET_KEY is unset/insecure. Set a strong "
-            "SECRET_KEY (>= 32 chars, not the built-in dev placeholder) in the "
-            "environment before starting MindRouter."
+            "SECRET_KEY (>= 32 chars, not a built-in or example placeholder) in "
+            "the environment before starting MindRouter."
         )
 
     # Interactive API docs are gated so an internet-facing deployment can hide
