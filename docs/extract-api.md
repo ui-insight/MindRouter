@@ -205,11 +205,11 @@ Admin → Settings → "Extraction API (System One: Extract)", or `app_config`:
 |---|---|---|
 | `extract.enabled` | `false` | Master switch (404 when off) |
 | `extract.default_model` | `clairic` | What `extract-latest` and a missing `model` resolve to |
-| `extract.upstreams` | `{}` | `{"clairic": {"url": "https://marten.hpc.uidaho.edu:8001", "api_key": "…", "model": "clairic", "timeout": 120, "images": true, "documents": true}}`. `/v1/extract` is appended to `url`; `timeout` ≤ 300 s. Keys are masked as `(stored)` in the form. |
+| `extract.upstreams` | `{}` | `{"clairic": {"url": "https://aspen4.hpc.uidaho.edu:8011", "api_key": "…", "model": "clairic", "timeout": 120, "images": true, "documents": true, "replicas": [{"url": "https://marten.hpc.uidaho.edu:8001", "api_key": "…"}]}}`. `/v1/extract` is appended to `url`; `timeout` ≤ 300 s. `replicas` (up to 16) lists more copies of the same model; the other keys are shared. Keys, replicas' too, are masked as `(stored)` in the form. |
 | `extract.fallbacks` | `{}` | `{"clairic": "clairic-flash"}`: one hop, both names must be servers above |
 | `extract.max_state_chars` | `262144` | Longest state (hard cap 262,144) |
 | `extract.max_fields` | `64` | Most fields per request (hard cap 256) |
-| `extract.backend_concurrency` | `4` | Requests one app worker sends one server at a time |
+| `extract.backend_concurrency` | `4` | Requests one app worker sends one server at a time, for a server that is not scheduled. A scheduled copy uses its backend's `max_concurrent` across all workers instead. |
 | `extract.diagnostics` | `false` | Keep the runtime's diagnostic keys in answers |
 
 ### Monitoring an extraction server
@@ -221,6 +221,32 @@ entry, and its node and GPU. It is then health-polled (`GET /health`, not
 while unhealthy, disabled, draining or circuit-open (the fallback answers, or
 `503`). Live 500/502/504 answers count against its circuit breaker; `503` is
 "busy" and does not.
+
+### Several copies: scheduling and failover
+
+Since 2.9.120 the copies of a model (its `url` and its `replicas`) that are
+registered as healthy `extract` backends go through the same scheduler as LLM
+requests (`core/scheduler/upstream_dispatch.py`), as for decision servers
+(docs/decisions-api.md, "Several copies of a decision server"):
+
+* the request joins the fair-share queue with the caller's group weight, and
+  the tokens charged are charged to the caller's share;
+* the least busy healthy, circuit-closed copy answers;
+* each copy takes at most its backend's `max_concurrent` requests at once,
+  across all app workers. **Set it to what the server runs at once:** the
+  Clairic server runs one request at a time and queues the rest (up to 32,
+  60 s), so `1` keeps requests queued fairly in the gateway, and `2` keeps one
+  waiting on the server so it never idles between requests. While every copy is
+  full a request waits up to the upstream's `timeout`, then is busy (`503` with
+  `Retry-After`, or the fallback answers);
+* a copy that answers 500/502/503 or cannot be reached is left out and the next
+  copy is tried in the same request and audit row; a timeout (504) is not
+  retried on another copy; when every copy has failed the model fallback
+  answers.
+
+An unregistered copy is only used when no registered copy can answer, and is
+dialed directly under `extract.backend_concurrency`, as before. The admin queue
+monitor lists every registered copy under the model's name.
 
 ### The Clairic server
 
