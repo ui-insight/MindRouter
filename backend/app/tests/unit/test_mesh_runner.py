@@ -187,19 +187,19 @@ class FakeWorker:
         self.cancelled = []
         self.fetched = []
 
-    async def submit(self, base_url, payload):
+    async def submit(self, base_url, payload, api_key=None):
         self.submitted.append(payload)
         if self.submit_error:
             raise self.submit_error
         return "w-1"
 
-    async def poll(self, base_url, worker_job_id):
+    async def poll(self, base_url, worker_job_id, api_key=None):
         item = self._polls.pop(0) if self._polls else {"status": "in_progress", "progress": 50}
         if isinstance(item, Exception):
             raise item
         return item
 
-    async def fetch(self, base_url, worker_job_id, variant, dest_path):
+    async def fetch(self, base_url, worker_job_id, variant, dest_path, api_key=None):
         self.fetched.append(variant)
         if variant in self.fetch_errors:
             raise _mwc.WorkerFetchError(f"{variant} too big")
@@ -207,7 +207,7 @@ class FakeWorker:
         Path(dest_path).write_bytes(data)
         return ArtifactResult(sha256="abc", size_bytes=len(data))
 
-    async def cancel(self, base_url, worker_job_id):
+    async def cancel(self, base_url, worker_job_id, api_key=None):
         self.cancelled.append(worker_job_id)
 
 
@@ -560,7 +560,7 @@ def test_jobs_for_different_models_run_side_by_side(tmp_path):
     gate = asyncio.Event()
 
     class SlowWorker(FakeWorker):
-        async def poll(self, base_url, worker_job_id):
+        async def poll(self, base_url, worker_job_id, api_key=None):
             await gate.wait()
             return DONE
 
@@ -755,7 +755,7 @@ def test_concurrent_selection_never_puts_two_jobs_on_one_worker(tmp_path):
     urls = []
 
     class UrlWorker(FakeWorker):
-        async def submit(self, base_url, payload):
+        async def submit(self, base_url, payload, api_key=None):
             urls.append(base_url)
             return await super().submit(base_url, payload)
 
@@ -785,7 +785,7 @@ def test_a_requeued_job_sits_out_its_back_off_and_is_never_run_twice(tmp_path):
     class Worker(FakeWorker):
         first = True
 
-        async def submit(self, base_url, payload):
+        async def submit(self, base_url, payload, api_key=None):
             backend = int(base_url.split("w")[1].split(":")[0])
             if self.first and payload is not None and len(self.submitted) == 0:
                 self.first = False
@@ -798,7 +798,7 @@ def test_a_requeued_job_sits_out_its_back_off_and_is_never_run_twice(tmp_path):
                 overlap.append(backend)
             return worker_job_id
 
-        async def poll(self, base_url, worker_job_id):
+        async def poll(self, base_url, worker_job_id, api_key=None):
             await asyncio.sleep(0)
             running[int(base_url.split("w")[1].split(":")[0])].discard(worker_job_id)
             return DONE

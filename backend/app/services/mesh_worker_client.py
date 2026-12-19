@@ -22,7 +22,7 @@ import hashlib
 import os
 import uuid
 from dataclasses import dataclass
-from typing import Any, Dict, Protocol
+from typing import Any, Dict, Optional, Protocol
 
 import httpx
 
@@ -61,34 +61,38 @@ class ArtifactResult:
 class MeshWorkerClient(Protocol):
     """What the runner needs from a worker (real impl below; fakes in tests)."""
 
-    async def submit(self, base_url: str, payload: Dict[str, Any]) -> str: ...
+    async def submit(self, base_url: str, payload: Dict[str, Any], api_key: Optional[str] = None) -> str: ...
 
-    async def poll(self, base_url: str, worker_job_id: str) -> Dict[str, Any]: ...
+    async def poll(self, base_url: str, worker_job_id: str, api_key: Optional[str] = None) -> Dict[str, Any]: ...
 
     async def fetch(
-        self, base_url: str, worker_job_id: str, variant: str, dest_path: str
+        self, base_url: str, worker_job_id: str, variant: str, dest_path: str, api_key: Optional[str] = None
     ) -> ArtifactResult: ...
 
-    async def cancel(self, base_url: str, worker_job_id: str) -> None: ...
+    async def cancel(self, base_url: str, worker_job_id: str, api_key: Optional[str] = None) -> None: ...
 
 
 class HttpMeshWorkerClient:
     """httpx-backed client; a fresh AsyncClient per call. Sends X-Worker-Key
-    when ``api_key`` is set; downloads are streamed to disk and capped."""
+    when ``api_key`` is set; downloads are streamed to disk and capped.
+
+    A per-call ``api_key`` (the backend row's own key, migration 099) overrides
+    the constructor default when non-empty, mirroring HttpVideoWorkerClient."""
 
     def __init__(self, *, control_timeout: float = 60.0, fetch_timeout: float = 600.0, api_key: str = ""):
         self._control_timeout = control_timeout
         self._fetch_timeout = fetch_timeout
         self._api_key = api_key or ""
 
-    def _headers(self) -> Dict[str, str]:
-        return {"X-Worker-Key": self._api_key} if self._api_key else {}
+    def _headers(self, api_key: Optional[str] = None) -> Dict[str, str]:
+        key = api_key or self._api_key
+        return {"X-Worker-Key": key} if key else {}
 
-    async def submit(self, base_url: str, payload: Dict[str, Any]) -> str:
+    async def submit(self, base_url: str, payload: Dict[str, Any], api_key: Optional[str] = None) -> str:
         url = f"{base_url.rstrip('/')}/v1/meshes"
         try:
             async with httpx.AsyncClient(timeout=self._control_timeout, verify=_tls_verify()) as client:
-                resp = await client.post(url, json=payload, headers=self._headers())
+                resp = await client.post(url, json=payload, headers=self._headers(api_key))
         except httpx.HTTPError as exc:
             raise WorkerSubmitError(f"submit connect error: {type(exc).__name__}", retryable=True) from exc
         # 503 = the worker's queue is full: transient, try again later.
@@ -105,14 +109,14 @@ class HttpMeshWorkerClient:
             raise WorkerSubmitError("submit response missing job id", retryable=False)
         return str(worker_job_id)
 
-    async def poll(self, base_url: str, worker_job_id: str) -> Dict[str, Any]:
+    async def poll(self, base_url: str, worker_job_id: str, api_key: Optional[str] = None) -> Dict[str, Any]:
         url = f"{base_url.rstrip('/')}/v1/meshes/{worker_job_id}"
         async with httpx.AsyncClient(timeout=self._control_timeout, verify=_tls_verify()) as client:
-            resp = await client.get(url, headers=self._headers())
+            resp = await client.get(url, headers=self._headers(api_key))
         resp.raise_for_status()
         return resp.json()
 
-    async def fetch(self, base_url: str, worker_job_id: str, variant: str, dest_path: str) -> ArtifactResult:
+    async def fetch(self, base_url: str, worker_job_id: str, variant: str, dest_path: str, api_key: Optional[str] = None) -> ArtifactResult:
         url = f"{base_url.rstrip('/')}/v1/meshes/{worker_job_id}/content"
         hasher = hashlib.sha256()
         size = 0
@@ -123,7 +127,7 @@ class HttpMeshWorkerClient:
         try:
             async with httpx.AsyncClient(timeout=self._fetch_timeout, verify=_tls_verify()) as client:
                 async with client.stream(
-                    "GET", url, params={"variant": variant}, headers=self._headers()
+                    "GET", url, params={"variant": variant}, headers=self._headers(api_key)
                 ) as resp:
                     resp.raise_for_status()
                     with open(tmp_path, "wb") as fh:
@@ -145,11 +149,11 @@ class HttpMeshWorkerClient:
                     pass
         return ArtifactResult(sha256=hasher.hexdigest(), size_bytes=size)
 
-    async def cancel(self, base_url: str, worker_job_id: str) -> None:
+    async def cancel(self, base_url: str, worker_job_id: str, api_key: Optional[str] = None) -> None:
         url = f"{base_url.rstrip('/')}/v1/meshes/{worker_job_id}"
         try:
             async with httpx.AsyncClient(timeout=self._control_timeout, verify=_tls_verify()) as client:
-                await client.delete(url, headers=self._headers())
+                await client.delete(url, headers=self._headers(api_key))
         except httpx.HTTPError:
             # Best effort: the worker frees the GPU at its own deadline anyway.
             pass

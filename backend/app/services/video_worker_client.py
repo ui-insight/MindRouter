@@ -74,13 +74,13 @@ class FetchResult:
 class VideoWorkerClient(Protocol):
     """Contract the runner depends on (real impl below; fakes in tests)."""
 
-    async def submit(self, base_url: str, payload: Dict[str, Any]) -> str: ...
+    async def submit(self, base_url: str, payload: Dict[str, Any], api_key: Optional[str] = None) -> str: ...
 
-    async def poll(self, base_url: str, worker_job_id: str) -> Dict[str, Any]: ...
+    async def poll(self, base_url: str, worker_job_id: str, api_key: Optional[str] = None) -> Dict[str, Any]: ...
 
-    async def fetch(self, base_url: str, worker_job_id: str, dest_path: str) -> FetchResult: ...
+    async def fetch(self, base_url: str, worker_job_id: str, dest_path: str, api_key: Optional[str] = None) -> FetchResult: ...
 
-    async def cancel(self, base_url: str, worker_job_id: str) -> None: ...
+    async def cancel(self, base_url: str, worker_job_id: str, api_key: Optional[str] = None) -> None: ...
 
 
 class HttpVideoWorkerClient:
@@ -89,7 +89,12 @@ class HttpVideoWorkerClient:
 
     Outbound calls carry the ``X-Worker-Key`` shared secret when ``api_key`` is
     set (empty = no header, legacy/open), verify TLS per ``_tls_verify()``, and
-    the artifact fetch is bounded by ``_fetch_max_bytes()``."""
+    the artifact fetch is bounded by ``_fetch_max_bytes()``.
+
+    A per-call ``api_key`` (the backend row's own key, migration 099) overrides
+    the constructor default when non-empty, so one gateway can talk to several
+    workers with different secrets. The constructor value remains the fallback
+    for the legacy single-worker deployment."""
 
     def __init__(
         self,
@@ -102,14 +107,15 @@ class HttpVideoWorkerClient:
         self._fetch_timeout = fetch_timeout
         self._api_key = api_key or ""
 
-    def _headers(self) -> Dict[str, str]:
-        return {"X-Worker-Key": self._api_key} if self._api_key else {}
+    def _headers(self, api_key: Optional[str] = None) -> Dict[str, str]:
+        key = api_key or self._api_key
+        return {"X-Worker-Key": key} if key else {}
 
-    async def submit(self, base_url: str, payload: Dict[str, Any]) -> str:
+    async def submit(self, base_url: str, payload: Dict[str, Any], api_key: Optional[str] = None) -> str:
         url = f"{base_url.rstrip('/')}/v1/videos"
         try:
             async with httpx.AsyncClient(timeout=self._control_timeout, verify=_tls_verify()) as client:
-                resp = await client.post(url, json=payload, headers=self._headers())
+                resp = await client.post(url, json=payload, headers=self._headers(api_key))
         except httpx.HTTPError as exc:
             raise WorkerSubmitError(f"submit connect error: {exc}", retryable=True) from exc
         if resp.status_code >= 500:
@@ -122,20 +128,20 @@ class HttpVideoWorkerClient:
             raise WorkerSubmitError("submit response missing job id", retryable=False)
         return worker_job_id
 
-    async def poll(self, base_url: str, worker_job_id: str) -> Dict[str, Any]:
+    async def poll(self, base_url: str, worker_job_id: str, api_key: Optional[str] = None) -> Dict[str, Any]:
         url = f"{base_url.rstrip('/')}/v1/videos/{worker_job_id}"
         async with httpx.AsyncClient(timeout=self._control_timeout, verify=_tls_verify()) as client:
-            resp = await client.get(url, headers=self._headers())
+            resp = await client.get(url, headers=self._headers(api_key))
         resp.raise_for_status()
         return resp.json()
 
-    async def fetch(self, base_url: str, worker_job_id: str, dest_path: str) -> FetchResult:
+    async def fetch(self, base_url: str, worker_job_id: str, dest_path: str, api_key: Optional[str] = None) -> FetchResult:
         url = f"{base_url.rstrip('/')}/v1/videos/{worker_job_id}/content"
         hasher = hashlib.sha256()
         size = 0
         max_bytes = _fetch_max_bytes()
         async with httpx.AsyncClient(timeout=self._fetch_timeout, verify=_tls_verify()) as client:
-            async with client.stream("GET", url, headers=self._headers()) as resp:
+            async with client.stream("GET", url, headers=self._headers(api_key)) as resp:
                 resp.raise_for_status()
                 with open(dest_path, "wb") as fh:
                     async for chunk in resp.aiter_bytes():
@@ -154,11 +160,11 @@ class HttpVideoWorkerClient:
                         hasher.update(chunk)
         return FetchResult(sha256=hasher.hexdigest(), size_bytes=size)
 
-    async def cancel(self, base_url: str, worker_job_id: str) -> None:
+    async def cancel(self, base_url: str, worker_job_id: str, api_key: Optional[str] = None) -> None:
         url = f"{base_url.rstrip('/')}/v1/videos/{worker_job_id}"
         try:
             async with httpx.AsyncClient(timeout=self._control_timeout, verify=_tls_verify()) as client:
-                await client.delete(url, headers=self._headers())
+                await client.delete(url, headers=self._headers(api_key))
         except httpx.HTTPError:
             # Best effort — the worker frees the GPU on its own deadline anyway.
             pass

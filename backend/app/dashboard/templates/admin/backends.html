@@ -56,6 +56,11 @@
                                 <select class="form-select" id="reg_engine" name="engine" required>
                                     <option value="ollama">Ollama</option>
                                     <option value="vllm">vLLM</option>
+                                    <option value="diffusion">Diffusion (OpenAI-compatible image gen)</option>
+                                    <option value="video">Video worker (async /v1/videos)</option>
+                                    <option value="tts">TTS server</option>
+                                    <option value="stt">STT server</option>
+                                    <option value="mesh">Mesh worker (image-to-3D)</option>
                                     <option value="dlp">DLP (GLiNER)</option>
                                     <option value="decision">Decision server (System One)</option>
                                     <option value="matting">Matting server (transparent backgrounds)</option>
@@ -97,6 +102,14 @@
                                 <input type="text" class="form-control" id="reg_gpu_indices" name="gpu_indices"
                                        placeholder="e.g., 0,1,2 (blank = all)">
                                 <div class="form-text">Comma-separated GPU indices, or leave blank for all GPUs on the node.</div>
+                            </div>
+                        </div>
+                        <div class="row">
+                            <div class="col-md-4 mb-3">
+                                <label for="reg_api_key" class="form-label">API Key <span class="text-muted small">(optional)</span></label>
+                                <input type="password" class="form-control" id="reg_api_key" name="api_key"
+                                       autocomplete="off" placeholder="External provider key">
+                                <div class="form-text">Sent as <code>Authorization: Bearer</code> on every call to this backend. Leave blank for internal servers.</div>
                             </div>
                         </div>
                         <button type="submit" class="btn btn-primary">
@@ -191,6 +204,11 @@
                                         <select class="form-select" name="engine" required>
                                             <option value="ollama" {% if item.backend.engine.value == 'ollama' %}selected{% endif %}>Ollama</option>
                                             <option value="vllm" {% if item.backend.engine.value == 'vllm' %}selected{% endif %}>vLLM</option>
+                                            <option value="diffusion" {% if item.backend.engine.value == 'diffusion' %}selected{% endif %}>Diffusion (OpenAI-compatible image gen)</option>
+                                            <option value="video" {% if item.backend.engine.value == 'video' %}selected{% endif %}>Video worker (async /v1/videos)</option>
+                                            <option value="tts" {% if item.backend.engine.value == 'tts' %}selected{% endif %}>TTS server</option>
+                                            <option value="stt" {% if item.backend.engine.value == 'stt' %}selected{% endif %}>STT server</option>
+                                            <option value="mesh" {% if item.backend.engine.value == 'mesh' %}selected{% endif %}>Mesh worker (image-to-3D)</option>
                                             <option value="dlp" {% if item.backend.engine.value == 'dlp' %}selected{% endif %}>DLP (GLiNER)</option>
                                             <option value="decision" {% if item.backend.engine.value == 'decision' %}selected{% endif %}>Decision server (System One)</option>
                                             <option value="matting" {% if item.backend.engine.value == 'matting' %}selected{% endif %}>Matting server (transparent backgrounds)</option>
@@ -234,6 +252,15 @@
                                         <input type="text" class="form-control" name="gpu_indices"
                                                value="{{ item.backend.gpu_indices | join(', ') if item.backend.gpu_indices else '' }}"
                                                placeholder="e.g., 0,1,2 (blank = all)">
+                                    </div>
+                                </div>
+                                <div class="row">
+                                    <div class="col-md-4 mb-3">
+                                        <label class="form-label">API Key <span class="text-muted small">(optional)</span></label>
+                                        <input type="password" class="form-control" name="api_key"
+                                               autocomplete="new-password"
+                                               placeholder="{% if item.backend.api_key %}•••••••• (stored — leave blank to keep){% else %}External provider key{% endif %}">
+                                        <div class="form-text">Sent as <code>Authorization: Bearer</code> on every call to this backend. Leave blank to keep the stored key.</div>
                                     </div>
                                 </div>
                                 <button type="submit" class="btn btn-primary btn-sm">

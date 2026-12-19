@@ -44,13 +44,22 @@ CATALOG_MODALITIES = frozenset({
 })
 
 
+def _effective_modality(model):
+    """The modality routing/display should use: an admin override (migration
+    100) wins over the discovery heuristic; NULL falls back to `modality`."""
+    override = getattr(model, "modality_override", None)
+    if override is not None:
+        return override
+    return getattr(model, "modality", None)
+
+
 def is_catalog_model(model) -> bool:
     """True when a model belongs in the general LLM catalog.
 
     Unknown/NULL modality is treated as catalogable so a discovery gap can
     never silently hide a working chat model.
     """
-    modality = getattr(model, "modality", None)
+    modality = _effective_modality(model)
     if modality is None:
         return True
     return modality in CATALOG_MODALITIES
@@ -73,7 +82,7 @@ def is_chat_model(model) -> bool:
     Fails open on unknown/NULL modality, same as is_catalog_model: a
     discovery gap must never hide a working chat model from the picker.
     """
-    modality = getattr(model, "modality", None)
+    modality = _effective_modality(model)
     if modality is None:
         return True
     return modality in CHAT_MODALITIES

@@ -980,7 +980,7 @@ def _service(monkeypatch, stored, backend_reply=None):
     monkeypatch.setattr(image_watermark, "apply_watermark_b64", marked)
     svc = InferenceService.__new__(InferenceService)
     svc._settings = MagicMock(backend_image_request_timeout=600)
-    svc._make_inference_client = lambda read_timeout=None: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    svc._make_inference_client = lambda read_timeout=None, backend=None: httpx.AsyncClient(transport=httpx.MockTransport(handler))
     svc._registry = _registry()
     svc._matting_config = None
     return svc, seen

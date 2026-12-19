@@ -44,7 +44,7 @@ from backend.app.core.quota_budget import (
     parse_budget_override,
 )
 from backend.app.db import crud, chat_crud
-from backend.app.db.models import ApiKeyStatus, BackendEngine, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole
+from backend.app.db.models import ApiKeyStatus, BackendEngine, Modality, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole
 from backend.app.db.session import get_async_db, get_async_db_context
 from backend.app.services.inference import InferenceService
 from backend.app.logging_config import get_logger
@@ -2280,6 +2280,7 @@ async def update_model_metadata(
     description: Optional[str] = Form(None),
     model_url: Optional[str] = Form(None),
     huggingface_url: Optional[str] = Form(None),
+    modality: Optional[str] = Form(None),
     db: AsyncSession = Depends(get_async_db),
 ):
     """Update metadata overrides for all instances of a model."""
@@ -2327,6 +2328,19 @@ async def update_model_metadata(
         overrides["capabilities_override"] = json.dumps(cap_list)
     else:
         overrides["capabilities_override"] = None
+
+    # Modality override (migration 100): an explicit value wins over the
+    # discovery heuristic in routing; empty/None clears back to auto-detect.
+    mod_str = _str_or_none(modality)
+    if mod_str:
+        try:
+            overrides["modality_override"] = Modality(mod_str)
+        except ValueError:
+            return RedirectResponse(
+                url=f"/admin/models?error=Unknown+modality+{mod_str}", status_code=302
+            )
+    else:
+        overrides["modality_override"] = None
 
     await crud.update_model_overrides_by_name(db, model_name, overrides)
     await crud.log_admin_action(
@@ -2775,6 +2789,7 @@ async def register_backend(
     gpu_type: Optional[str] = Form(None),
     node_id: Optional[str] = Form(None),
     gpu_indices: Optional[str] = Form(None),
+    api_key: Optional[str] = Form(None),
     db: AsyncSession = Depends(get_async_db),
 ):
     """Register a new backend."""
@@ -2816,12 +2831,13 @@ async def register_backend(
             gpu_type=gpu_type_val,
             node_id=node_id_val,
             gpu_indices=gpu_indices_val,
+            api_key=api_key.strip() if api_key else None,
         )
         async with get_async_db_context() as audit_db:
             await crud.log_admin_action(
                 audit_db, user_id=user_id, action="backend.register",
                 entity_type="backend", entity_id=name,
-                after_value={"url": url, "engine": engine, "max_concurrent": max_concurrent},
+                after_value={"url": url, "engine": engine, "max_concurrent": max_concurrent, "api_key_set": bool(api_key)},
                 ip_address=get_client_ip(request),
             )
             await audit_db.commit()
@@ -2842,6 +2858,7 @@ async def edit_backend(
     gpu_type: Optional[str] = Form(None),
     node_id: Optional[str] = Form(None),
     gpu_indices: Optional[str] = Form(None),
+    api_key: Optional[str] = Form(None),
     db: AsyncSession = Depends(get_async_db),
 ):
     """Edit an existing backend."""
@@ -2886,6 +2903,10 @@ async def edit_backend(
             kwargs["gpu_indices"] = gpu_indices_val
         else:
             clear_fields.append("gpu_indices")
+        # An empty/blank api_key field means "keep the stored key" — the form
+        # never renders the value back, so a blank submit must not erase it.
+        if api_key and api_key.strip():
+            kwargs["api_key"] = api_key.strip()
         if clear_fields:
             kwargs["_clear_fields"] = clear_fields
 
@@ -2895,7 +2916,7 @@ async def edit_backend(
             await crud.log_admin_action(
                 audit_db, user_id=user_id, action="backend.edit",
                 entity_type="backend", entity_id=str(backend_id),
-                after_value={"name": name, "url": url, "engine": engine, "max_concurrent": max_concurrent},
+                after_value={"name": name, "url": url, "engine": engine, "max_concurrent": max_concurrent, "api_key_set": bool(api_key and api_key.strip())},
                 ip_address=get_client_ip(request),
             )
             await audit_db.commit()
@@ -5398,15 +5419,20 @@ async def admin_images_config(
     if not user or (not user.group or not user.group.has_admin_read):
         return RedirectResponse(url="/dashboard", status_code=302)
 
-    # Model names for dropdowns
+    # Model names for dropdowns. An admin modality override (migration 100)
+    # wins over the discovery heuristic, same as routing does.
     all_models = await crud.get_all_models_with_backends(db)
+
+    def _eff_modality(m):
+        return m.modality_override if m.modality_override is not None else m.modality
+
     diffusion_models = sorted({
         m.name for m in all_models
-        if m.modality == Modality.IMAGE_GENERATION
+        if _eff_modality(m) == Modality.IMAGE_GENERATION
     })
     chat_models = sorted({
         m.name for m in all_models
-        if m.modality in (Modality.CHAT, Modality.MULTIMODAL)
+        if _eff_modality(m) in (Modality.CHAT, Modality.MULTIMODAL)
     })
 
     # Image access is a global default plus per-user exceptions. The list below
@@ -5770,7 +5796,10 @@ async def admin_video_config(
         return RedirectResponse(url="/dashboard", status_code=302)
 
     all_models = await crud.get_all_models_with_backends(db)
-    video_models = sorted({m.name for m in all_models if m.modality == Modality.VIDEO_GENERATION})
+    video_models = sorted({
+        m.name for m in all_models
+        if (m.modality_override if m.modality_override is not None else m.modality) == Modality.VIDEO_GENERATION
+    })
 
     per_page = 50
     users_list, total_count = await crud.get_users(
@@ -5936,7 +5965,10 @@ async def admin_mesh_config(
         return RedirectResponse(url="/dashboard", status_code=302)
 
     all_models = await crud.get_all_models_with_backends(db)
-    mesh_models = sorted({m.name for m in all_models if m.modality == Modality.MESH_GENERATION})
+    mesh_models = sorted({
+        m.name for m in all_models
+        if (m.modality_override if m.modality_override is not None else m.modality) == Modality.MESH_GENERATION
+    })
     aliases = {a.alias_name: a.target_model for a in await crud.get_all_model_aliases(db)}
     default_model = await crud.get_config_json(db, "mesh.default_model", "default-mesh")
     settings = await _mesh_json_config(db, "mesh.model_settings")
