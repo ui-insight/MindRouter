@@ -1,5 +1,7 @@
 # 2.9.97 (telemetry-5m-rollups) Deploy Notes
 
+> **Since 2.9.122 there is no `mcp` service** (MCP is served by the app at `POST /mcp`). Skip any `docker compose restart mcp` step below.
+
 > No `.env` change and no app-DB migration (`alembic upgrade head` is a no-op).
 > The three new archive tables are created at startup. What changes on prod is
 > **how much raw telemetry the app DB keeps**: read "Disk" before deploying.

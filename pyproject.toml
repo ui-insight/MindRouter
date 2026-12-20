@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mindrouter"
-version = "2.9.116"
+version = "2.9.122"
 description = "Production-ready LLM inference load balancer for Ollama and vLLM backends"
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -74,7 +74,7 @@ dependencies = [
     "pdf2image>=1.17.0",
     "Pillow>=10.0.0",
     "python-pptx>=0.6.23",
-    # MCP (Model Context Protocol) server-side SSE support.
+    # MCP (Model Context Protocol) server: the Streamable HTTP transport.
     # <2: mcp 2.0.0 (2026-07-28) removed mcp.server.fastmcp, which both MCP
     # servers import; 1.x is the officially security-maintained line. Lift
     # the cap only together with the in-SDK migration to MCPServer
