@@ -2,6 +2,8 @@
 
 This guide installs the production stack, `docker-compose.prod.yml`, on one gateway host: nginx terminating TLS in front of the app, with MariaDB, an archive MariaDB and Redis on a private Docker network. The commands are for Rocky Linux 8. On another distribution, install Docker Engine and the Compose plugin from Docker's own repository and adapt the package and firewall commands.
 
+> **The installer does Steps 3, 5, 7, 8 and 10 for you.** Do Step 1 (Docker and Git) and, if they apply, Step 4 (the firewall) and Step 6 (SELinux) yourself; the installer reports on both and prints the SELinux commands. Then clone the repository (Step 2) and run `./install.sh`. It asks for the hostname, a certificate (or makes a self-signed one), the data directory, the admin password and whether to include LibreOffice, then writes `.env`, builds, migrates, creates the first admin and checks the result. Running it again upgrades to a newer release, and on a host installed by hand from this guide it offers to take the install over. See [docs/installer.md](../docs/installer.md). This guide remains the reference for what each step does, and the way to install if you want to do each step yourself. The Apache variant at the end of this guide is manual only.
+
 ## Prerequisites
 
 - A Rocky Linux 8 host with sudo access, and a DNS name pointing at it
@@ -116,6 +118,8 @@ It is a **build** setting: every later build keeps LibreOffice out. To add it ba
 ## Step 4: Configure Firewall
 
 Open HTTP and HTTPS now: a Let's Encrypt certificate (Step 5) needs port 80 to be reachable.
+
+These rules matter for programs running on the host itself, such as certbot in standalone mode or the Apache variant below. Ports Docker publishes, nginx's 80 and 443 among them, go around firewalld (Docker adds a `docker-forwarding` policy), so the rules neither open nor close the stack's nginx. To limit who reaches MindRouter, use the network's firewall.
 
 ```bash
 sudo firewall-cmd --permanent --add-service=http
@@ -656,6 +660,8 @@ docker compose -f docker-compose.prod.yml restart
 ```
 
 ### Update Application
+
+If the installer set up this host, `./install.sh` does all of this, including the database backups, and prints how to go back ([docs/installer.md, Upgrading](../docs/installer.md#upgrading)). By hand:
 
 Build the new image while the old one keeps serving, back up, migrate the schema, and only then recreate the app:
 

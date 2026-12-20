@@ -163,3 +163,10 @@ MindRouter-DLP-Fleet-Throughput.pdf
 # TLS certificate and key for the production nginx (nginx/ssl/fullchain.crt,
 # nginx/ssl/server.key)
 nginx/ssl/
+# Written by install.sh: its state, the first admin's API key (mode 600), the
+# settings it replaced when taking over an install, and its log
+/.install-state
+/.install-state.tmp
+/.admin_api_key
+/.install-backups/
+/.install.log

@@ -42,6 +42,7 @@ the in-app [`/documentation`](#api-reference) page):
 
 ### Operator / admin guides
 
+- [Installer](installer.md): `./install.sh` installs the production stack, upgrades it to new releases, takes over an install made by hand, changes the hostname, certificate or LibreOffice later, and runs unattended; what it asks, the files it writes, exit codes and troubleshooting
 - [UI branding & theming](branding.md) — rebrand a deployment for one institution: organization name, logos (navbar / footer / login), favicon, and accessible light/dark accent colors, from Admin → Branding
 - [Single sign-on configuration](sso-configuration.md) — step-by-step IdP setup for the four SSO providers (Azure AD / Entra ID, Google, generic OIDC including InCommon via CILogon, and native SAML 2.0), plus JIT provisioning and security notes
 - [Registered applications](registered-apps.md) — let a first-party app (e.g. VandalChat) exchange its users' Entra `id_token`s for their own MindRouter keys, so its users get per-user quota, telemetry and fair share without ever signing in here. No Entra administrator involvement required
@@ -113,10 +114,21 @@ For a deep dive into component interactions, data flow, and design decisions, se
 
 ### Prerequisites
 
-- Docker and Docker Compose
-- Python 3.11+ (for local development)
+- **A server install:** a Linux host (Rocky Linux 8 or 10, or Ubuntu 24.04) with Docker Engine and the Compose plugin 2.24 or later, plus git, openssl and curl. Ports 80 and 443 free, and ideally a DNS name and a TLS certificate for the host.
+- **Local development:** Docker with Compose, and Python 3.11+.
 
-### Quickstart with Docker Compose
+### Installing on a server
+
+The production stack (`docker-compose.prod.yml`: nginx with TLS, the app, MariaDB, an archive MariaDB and Redis) can be installed two ways:
+
+- **With the installer (recommended):** `git clone https://github.com/ui-insight/MindRouter.git && cd MindRouter && ./install.sh`. It asks for the hostname, a certificate (or makes a self-signed one), the data directory, the admin password and whether to include LibreOffice, then writes `.env` with new secrets, builds, migrates, creates the first admin and checks the result. Running it again upgrades to a newer release; `--status`, `--reconfigure` and unattended installs (`--non-interactive --answers`) are described in the [installer guide](installer.md).
+- **By hand:** [deploy/DEPLOYMENT.md](../deploy/DEPLOYMENT.md) does the same steps one command at a time, for operators who want to see or change each step, lay out data and secrets their own way, or use a host Apache instead of the stack's nginx. The installer can take over a hand-made install that uses the stack's own nginx, keeping its passwords, settings and directories; the Apache variant edits `docker-compose.prod.yml` and stays manual.
+
+Either way, installing Docker (DEPLOYMENT.md, Step 1) and registering GPU nodes and inference backends afterwards ([Backend Management](#backend-management), DEPLOYMENT.md Step 9) are done by hand. See [Deployment](#deployment) for more.
+
+### Quickstart with Docker Compose (development)
+
+For working on MindRouter itself, `docker-compose.yml` runs the app with development defaults:
 
 ```bash
 # 1. Clone and configure
@@ -153,7 +165,9 @@ an existing admin).
 
 !!! warning "Development credentials: not for production"
     `admin123` is a documented default and must never be left in place on a
-    reachable deployment. In production, create the first admin with
+    reachable deployment. In production, `./install.sh` creates the first
+    admin (it asks for the password or generates one, and keeps the API key in
+    a private file). Installing by hand, create it with
     `python -m backend.app.bootstrap admin`, which asks for the password and
     prints only the new API key (see [Install-time commands](#install-time-commands)
     and `deploy/DEPLOYMENT.md`, Step 8). This first admin is what lets you
@@ -2477,9 +2491,9 @@ Blog posts use soft deletion -- a `deleted_at` timestamp is set rather than remo
 
 ## Deployment
 
-MindRouter is designed for deployment on Linux servers with NVIDIA GPUs. The full deployment guide covers:
+MindRouter is designed for deployment on Linux servers with NVIDIA GPUs: one gateway host runs the production stack, and GPU nodes run the inference engines and a sidecar agent. Install the gateway with the installer ([installer guide](installer.md)) or by hand ([deploy/DEPLOYMENT.md](../deploy/DEPLOYMENT.md)); [Installing on a server](#installing-on-a-server) compares the two. The installer does the guide's Steps 3, 5, 7, 8 and 10 (settings, certificate, build and start, first admin, verification) and its upgrades. The full deployment guide covers:
 
-- Rocky Linux 8 prerequisites and dependency installation
+- Docker and Git prerequisites (commands for Rocky Linux 8)
 - SSL/TLS configuration (self-signed and Let's Encrypt)
 - Reverse proxy: the production stack ships its own **nginx** container for TLS termination on ports 80/443, so no host web server is required. An external Apache reverse proxy is documented as an alternative
 - Firewall and SELinux configuration
