@@ -157,6 +157,12 @@ die() {
 }
 log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG_FILE_PATH"; }
 
+# `cmd | grep -q x` is unreliable under pipefail: grep stops at the first
+# match, the writer dies on the closed pipe, and the pipeline fails although
+# x was there (docker compose logs did, every time, on a real host). This
+# reads all of stdin first, then matches. Takes grep's options (-x, -E).
+has_line() { local all; all=$(cat); grep -q "$@" <<<"$all"; }
+
 # Runs a command with its output in the log. On failure: the last lines of
 # the log, then exit.
 run_step() {  # description command...
@@ -585,10 +591,10 @@ check_firewall() {
     [ -z "$iface" ] || zone=$(firewall-cmd --get-zone-of-interface="$iface" 2>/dev/null || true)
     [ -n "$zone" ] || zone=$(firewall-cmd --get-default-zone 2>/dev/null || echo public)
     open=$(firewall-cmd --zone="$zone" --list-services 2>/dev/null; firewall-cmd --zone="$zone" --list-ports 2>/dev/null)
-    if printf ' %s ' "$open" | tr '\n' ' ' | grep -qE ' (https|443/tcp) '; then ok "firewalld allows HTTPS (zone $zone)"
+    if printf ' %s ' "$open" | tr '\n' ' ' | has_line -E ' (https|443/tcp) '; then ok "firewalld allows HTTPS (zone $zone)"
     else ok "firewalld zone $zone does not list HTTPS, but $around"; fi
-  elif command -v ufw >/dev/null 2>&1 && as_root_quiet ufw status 2>/dev/null | grep -q 'Status: active'; then
-    if as_root_quiet ufw status 2>/dev/null | grep -qE '^(443|443/tcp|Nginx Full|Nginx HTTPS)'; then ok "ufw allows HTTPS"
+  elif command -v ufw >/dev/null 2>&1 && as_root_quiet ufw status 2>/dev/null | has_line 'Status: active'; then
+    if as_root_quiet ufw status 2>/dev/null | has_line -E '^(443|443/tcp|Nginx Full|Nginx HTTPS)'; then ok "ufw allows HTTPS"
     else ok "ufw does not list HTTPS, but $around"; fi
   fi
 }
@@ -596,7 +602,7 @@ check_firewall() {
 check_selinux() {
   command -v getenforce >/dev/null 2>&1 || return 0
   [ "$(getenforce 2>/dev/null)" = "Enforcing" ] || return 0
-  if $DOCKER info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q selinux; then
+  if $DOCKER info --format '{{.SecurityOptions}}' 2>/dev/null | has_line selinux; then
     warn "SELinux is enforcing and Docker labels containers: label the data directory and this checkout first: sudo chcon -Rt container_file_t <data directory> $REPO_DIR"
   else
     ok "SELinux enforcing; Docker does not label containers, so nothing to do"
@@ -677,7 +683,7 @@ detect_existing() {
   fi
   [ -n "$p" ] || p=$(default_project)
   EXISTING_PROJECT=$p
-  if $DOCKER volume ls -q 2>/dev/null | grep -qx "${p}_mariadb_data"; then EXISTING_WHY="$EXISTING_WHY database volume ${p}_mariadb_data;"; fi
+  if $DOCKER volume ls -q 2>/dev/null | has_line -x "${p}_mariadb_data"; then EXISTING_WHY="$EXISTING_WHY database volume ${p}_mariadb_data;"; fi
   EXISTING_FILES=$($DOCKER ps -a --filter "label=com.docker.compose.project=$p" \
     --format '{{.Label "com.docker.compose.project.config_files"}}' 2>/dev/null | sort -u | tr '\n' ' ' || true)
   [ -z "$EXISTING_FILES" ] || EXISTING_WHY="$EXISTING_WHY containers of project $p;"
@@ -849,7 +855,7 @@ install_certificate() {  # cert key (both blank: self-signed)
   openssl x509 -in "$1" -noout -checkend 2592000 >/dev/null 2>&1 || warn "the certificate expires within 30 days"
   local check=-checkhost
   is_ip "$HOST" && check=-checkip
-  if ! openssl x509 -in "$1" -noout "$check" "$HOST" 2>/dev/null | grep -q 'does match'; then
+  if ! openssl x509 -in "$1" -noout "$check" "$HOST" 2>/dev/null | has_line 'does match'; then
     warn "the certificate does not name $HOST; browsers will reject it"
   fi
   cp "$1" "$SSL_DIR/fullchain.crt.tmp" && mv "$SSL_DIR/fullchain.crt.tmp" "$SSL_DIR/fullchain.crt"
@@ -913,7 +919,7 @@ start_databases() {
   wait_healthy mariadb mariadb-archive redis
   if [ -n "$changing" ]; then
     for svc in mariadb mariadb-archive; do
-      if compose logs --no-log-prefix "$svc" 2>/dev/null | grep -q 'Finished mariadb-upgrade'; then ok "$svc upgraded"
+      if compose logs --no-log-prefix "$svc" 2>/dev/null | has_line 'Finished mariadb-upgrade'; then ok "$svc upgraded"
       else warn "$svc: no \"Finished mariadb-upgrade\" in its log; check: docker compose logs $svc"; fi
     done
   fi
@@ -1033,8 +1039,8 @@ verify() {
   ready=$(compose exec -T app curl -s http://localhost:8000/readyz 2>/dev/null || true)
   case "$ready" in *'"database":true'*'"schema":true'*|*'"schema":true'*'"database":true'*) ok "database connected, schema current" ;;
     *) vfail "readiness: ${ready:-no answer}" ;; esac
-  if compose logs --no-log-prefix app 2>/dev/null | grep -q archive_db_init_failed; then vfail "the archive database did not connect (docker compose logs app | grep archive_db)"
-  elif compose logs --no-log-prefix app 2>/dev/null | grep -q archive_db_initialized; then ok "the archive database is connected"
+  if compose logs --no-log-prefix app 2>/dev/null | has_line archive_db_init_failed; then vfail "the archive database did not connect (docker compose logs app | grep archive_db)"
+  elif compose logs --no-log-prefix app 2>/dev/null | has_line archive_db_initialized; then ok "the archive database is connected"
   else warn "no archive_db_initialized in the app's log yet"; fi
 }
 
@@ -1098,7 +1104,7 @@ rollback_note() {  # from-version backup-dir old-commit
 # --- backups ----------------------------------------------------------------------------
 
 dump_complete() {  # file: a gzip mariadb-dump that ran to the end
-  gzip -t "$1" 2>/dev/null && gzip -dc "$1" | tail -n 1 | grep -q '^-- Dump completed'
+  gzip -t "$1" 2>/dev/null && gzip -dc "$1" | tail -n 1 | has_line '^-- Dump completed'
 }
 
 backup_databases() {  # directory
@@ -1286,7 +1292,7 @@ $COMPOSE_NAME, so it leaves this install alone. Nothing was changed." ;;
       if [ "$svc" = app ]; then
         [ -z "$app_cid" ] || copy="$copy $target=$expected"
         hasv MRO "$var" || { setv MRO "$var" "$expected"; OLD_KEYS="$OLD_KEYS $var"; }
-      elif [ "${expected#volume:}" = "$expected" ] && $DOCKER volume ls -q 2>/dev/null | grep -qx "${PROJECT}_${def#volume:}"; then
+      elif [ "${expected#volume:}" = "$expected" ] && $DOCKER volume ls -q 2>/dev/null | has_line -x "${PROJECT}_${def#volume:}"; then
         problems="$problems\n  $svc would use $expected, but its data is in the volume ${PROJECT}_${def#volume:}"
       fi
     elif [ "$cur" = "$expected" ]; then

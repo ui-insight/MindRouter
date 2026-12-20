@@ -100,6 +100,22 @@ def mounts_for(service, env, project):
     return []
 
 
+def emit(text):
+    """Writes lines like docker does. With slow_pipe, one at a time with a
+    pause, and dying on a closed pipe: so a reader that stops at its first
+    match (grep -q) makes the writer fail, as docker compose logs did."""
+    import time
+    for line in text.split("\n"):
+        try:
+            print(line, flush=True)
+        except BrokenPipeError:
+            with open(os.environ["FAKE_LOG"], "a") as f:
+                f.write(json.dumps(entry) + "\n")
+            os._exit(141)
+        if st.get("slow_pipe"):
+            time.sleep(0.05)
+
+
 def by_id(cid):
     for svc, c in st["containers"].items():
         if c["id"] == cid:
@@ -229,7 +245,7 @@ if argv[:1] == ["compose"]:
         default = {"app": "archive_db_initialized"}.get(svc, "")
         if svc.startswith("mariadb") and svc in st.get("db_upgraded", []):
             default = "Finished mariadb-upgrade"
-        print(st.get("logs", {}).get(svc, default))
+        emit(st.get("logs", {}).get(svc, default))
         finish(0)
     finish(0)
 
@@ -246,8 +262,7 @@ if argv[:1] == ["ps"]:
     finish(0)
 
 if argv[:2] == ["volume", "ls"]:
-    for v in st.get("volumes", []):
-        print(v)
+    emit("\n".join(st.get("volumes", [])))
     finish(0)
 
 if argv[:1] == ["inspect"]:
@@ -856,6 +871,39 @@ def test_composes_progress_lines_are_not_shown_with_the_configuration_check(host
     assert "      warning: SSO is not configured" in result.stdout
     for noise in ("mindrouter_mindrouter_network", "mindrouter_redis_data", "mindrouter-app-run-"):
         assert noise not in result.stdout
+
+
+FILLER = "\n".join(f"INFO: request {i}" for i in range(20))
+
+
+@pytest.mark.parametrize("line,code,said", [
+    ("archive_db_initialized", 0, "ok  the archive database is connected"),
+    ("archive_db_init_failed", 5, "XX  the archive database did not connect"),
+])
+def test_log_checks_hold_when_docker_dies_on_the_closed_pipe(host, line, code, said):
+    """On the Rocky host, `compose logs app | grep -q archive_db_initialized` failed
+    12 times in 12 under pipefail: grep stopped at line 95 of 168 and Compose died
+    writing the rest. The upgrade's check then said the line was missing."""
+    host.state.update(slow_pipe=True, logs={"app": f"INFO: started\n{line}\n{FILLER}"})
+    host.save()
+    result = host.run()
+    assert result.returncode == code, result.stdout + result.stderr
+    assert said in result.stdout
+
+
+def test_an_existing_database_volume_is_found_among_many(host):
+    """Takeover detection read `docker volume ls -q | grep -qx`: an early match
+    among many volumes could make it miss an existing database."""
+    host.state.update(slow_pipe=True, volumes=["mindrouter_mariadb_data"] + [f"other_{i}" for i in range(20)])
+    host.save()
+    result = _shell(host, "detect_existing; echo \"[$EXISTING_WHY]\"")
+    assert "database volume mindrouter_mariadb_data" in result.stdout
+
+
+def test_no_pipeline_ends_in_grep_q():
+    """The fix is has_line everywhere; a new `| grep -q` would bring the bug back."""
+    code = [line for line in INSTALLER.read_text().splitlines() if not line.lstrip().startswith("#")]
+    assert not [line for line in code if re.search(r"\|\s*grep\s+-[a-zA-Z]*q", line)]
 
 
 def test_too_little_disk_for_images_is_refused(host):
