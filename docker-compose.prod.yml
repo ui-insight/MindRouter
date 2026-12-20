@@ -118,8 +118,16 @@ services:
       - mindrouter_network
 
   mariadb:
-    image: mariadb:11.2
+    # MariaDB 12.3, the current long-term release (supported until June
+    # 2029). Both databases use the same version. When the version changes,
+    # the image upgrades the system tables on the first start (backing them
+    # up first) and leaves the data alone: back up both databases before
+    # updating (deploy/DEPLOYMENT.md, "Upgrading MariaDB"). MARIADB_IMAGE_TAG
+    # in .env overrides the tag, for example to postpone an upgrade.
+    image: mariadb:${MARIADB_IMAGE_TAG:-12.3}
     env_file: *env-files
+    environment:
+      MARIADB_AUTO_UPGRADE: "1"
     volumes:
       # A Docker volume by default. Set MARIADB_HOST_PATH in .env to keep the
       # database in a host directory instead; only on a new install, since an
@@ -133,6 +141,10 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
+    # Time for a clean InnoDB shutdown (Docker's default is 10 s, then kill):
+    # a large buffer pool can take minutes to flush, and a new MariaDB version
+    # should start from a clean shutdown.
+    stop_grace_period: 5m
     restart: unless-stopped
     logging: *default-logging
     networks:
@@ -140,8 +152,10 @@ services:
     # No external port exposure in production
 
   mariadb-archive:
-    image: mariadb:11.2
+    image: mariadb:${MARIADB_IMAGE_TAG:-12.3}
     env_file: *env-files
+    environment:
+      MARIADB_AUTO_UPGRADE: "1"
     volumes:
       # Same as MARIADB_HOST_PATH, for the archive database (port 3307, see
       # mariadb/archive.cnf). The app uses it once ARCHIVE_DATABASE_URL is set.
@@ -153,6 +167,7 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
+    stop_grace_period: 5m
     restart: unless-stopped
     logging: *default-logging
     networks:

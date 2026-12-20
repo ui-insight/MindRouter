@@ -588,6 +588,8 @@ The file `mariadb/custom.cnf` contains production tuning parameters that are mou
 
 Operators should adjust `innodb_buffer_pool_size` based on available RAM on the database host. On a dedicated MariaDB server, 50-70% of total RAM is a reasonable target.
 
+Keep `character_set_server = utf8mb4` and `collation_server = utf8mb4_unicode_ci` in both `custom.cnf` and `archive.cnf`. Tables take their database's default collation, which comes from that setting. Without it, MariaDB 11.5 and later create new tables as `utf8mb4_uca1400_ai_ci`, and queries that join them with existing tables fail with error 1267 ("Illegal mix of collations").
+
 ## Nginx Configuration
 
 Key nginx parameters in the production config that operators may need to adjust:
@@ -625,8 +627,8 @@ Changing the subnet of an existing network requires removing it, which means sto
 | `nginx` | TLS termination and reverse proxy on ports 80 and 443. Restarted automatically whenever compose recreates the app |
 | `storage-init` | Runs once before the app and hands the host data directories to uid 1000, then exits |
 | `app` | The MindRouter gateway (uvicorn, `UVICORN_WORKERS` processes). No host port: nginx reaches it on the internal network |
-| `mariadb` | The main database |
-| `mariadb-archive` | The archive database (port 3307), used when `ARCHIVE_DATABASE_URL` is set |
+| `mariadb` | The main database (MariaDB 12.3, see [Upgrading MariaDB](#upgrading-mariadb)) |
+| `mariadb-archive` | The archive database (port 3307, same version), used when `ARCHIVE_DATABASE_URL` is set |
 | `redis` | Rate limits, queues and shared state, password-protected |
 
 GPU sidecar agents do not run here: they run on each GPU node (Step 9). Container output is rotated by Docker (50 MB per file, 5 files per container).
@@ -686,13 +688,13 @@ docker compose -f docker-compose.prod.yml ps
 
 The schema command exits with status 0 when the database matches the new image, 1 when migrations are still pending (or there is no schema), 5 when a newer release migrated the database, and 6 when it cannot reach the database. The app runs the same check at startup and logs `schema_current`, or an error (`schema_behind`, `schema_missing`, `schema_ahead`) that names the revisions and the fix; `/readyz` reports it as `"schema": false`.
 
-Read the release notes before upgrading, and see [Upgrading an install from before 2.9.124](#upgrading-an-install-from-before-29124) when crossing that version.
+Read the release notes before upgrading, and see [Upgrading an install from before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
 
 To roll back, check out the previous commit and run the previous image: `git checkout "$(cat ../mindrouter-rollback-commit)"`, `docker tag mindrouter-app:rollback <project>-app` (the image name `docker compose -f docker-compose.prod.yml images app` shows), then `docker compose -f docker-compose.prod.yml up -d`. A rollback does not undo migrations; if the new release changed the schema in a way the old code cannot use, restore the backup from step 4.
 
 ### Backup and Restore
 
-Dump each database with `mariadb-dump --single-transaction --quick`, which takes a consistent snapshot without locking tables, so the app keeps serving. (The MariaDB 11 image has no `mysqldump` or `mysql` commands.) The commands run inside the database containers, which already have the root password in their environment:
+Dump each database with `mariadb-dump --single-transaction --quick`, which takes a consistent snapshot without locking tables, so the app keeps serving. (MariaDB images since 11.0 have no `mysqldump` or `mysql` commands.) The commands run inside the database containers, which already have the root password in their environment:
 
 ```bash
 cd /opt/mindrouter
@@ -732,6 +734,50 @@ gunzip -c /srv/mindrouter/backups/mindrouter-<timestamp>.sql.gz \
     'exec mariadb -uroot -p"$MYSQL_ROOT_PASSWORD" mindrouter'
 docker compose -f docker-compose.prod.yml start app
 ```
+
+### Upgrading MariaDB
+
+The production stack pins one tested MariaDB version for both databases: 12.3, the current long-term release, supported until June 2029. A release that moves the pin says so in its notes. `MARIADB_IMAGE_TAG` in `.env` overrides the pin, for example to stay on the current version until you have a backup.
+
+The image finishes an upgrade by itself (`MARIADB_AUTO_UPGRADE=1` in the stack). On the first start with a newer version, it backs up the system tables to `system_mysql_backup_<old version>.sql.zst` in the data directory, runs `mariadb-upgrade` on them, and leaves MindRouter's tables untouched. MindRouter's schema is identical on 11.x and 12.3, so no migration is involved.
+
+Upgrade during a quiet period: the app is down while the databases restart.
+
+```bash
+cd /opt/mindrouter
+
+# 1. Back up both databases (see Backup and Restore above)
+
+# 2. Stop the app, then the databases. Give MariaDB time to shut down cleanly:
+#    a new major version should start from a clean shutdown, not a crash
+docker compose -f docker-compose.prod.yml stop app
+docker compose -f docker-compose.prod.yml stop -t 300 mariadb mariadb-archive
+
+# 3. Start the databases on the new version and wait until both are healthy
+docker compose -f docker-compose.prod.yml up -d mariadb mariadb-archive
+docker compose -f docker-compose.prod.yml ps mariadb mariadb-archive
+
+# 4. Each log should end the upgrade with "Finished mariadb-upgrade"
+docker compose -f docker-compose.prod.yml logs mariadb | grep -i -E 'upgrade|error'
+docker compose -f docker-compose.prod.yml logs mariadb-archive | grep -i -E 'upgrade|error'
+
+# 5. The schema should still be current, then start everything
+docker compose -f docker-compose.prod.yml run --rm app python -m backend.app.bootstrap schema
+docker compose -f docker-compose.prod.yml up -d
+```
+
+Optionally, check every table afterwards (it reads each table, so it takes a while on a large database, but changes nothing):
+
+```bash
+docker compose -f docker-compose.prod.yml exec mariadb sh -c \
+  'exec mariadb-check --check-upgrade -uroot -p"$MYSQL_ROOT_PASSWORD" --databases mindrouter'
+```
+
+**Going back.** MariaDB cannot run an upgraded data directory on an older version, so going back means restoring the backup from step 1 into an empty data directory. Leave the upgraded one where it is: set `MARIADB_IMAGE_TAG` to the old version and `MARIADB_HOST_PATH` (and `ARCHIVE_DB_HOST_PATH`) to new, empty directories in `.env`, start the databases, restore the dumps as in Backup and Restore, then start the app.
+
+## Upgrading an install from before 2.9.127
+
+2.9.127 moves both databases from MariaDB 11.2, which has had no security fixes since November 2024, to 12.3. The [Update Application](#update-application) procedure upgrades them at its last step (`up -d`), so run that step as described in [Upgrading MariaDB](#upgrading-mariadb), after the backup in step 4. To update MindRouter first and the databases later, add `MARIADB_IMAGE_TAG=11.2` to `.env` before step 6, and remove it when you upgrade.
 
 ## Upgrading an install from before 2.9.124
 
