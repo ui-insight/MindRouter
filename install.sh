@@ -1,0 +1,1539 @@
+#!/usr/bin/env bash
+# MindRouter installer: installs, adopts or upgrades the production stack
+# (docker-compose.prod.yml) on one gateway host.
+#
+#   ./install.sh                  install; adopt a manual install; or upgrade
+#   ./install.sh --reconfigure    change the hostname, certificate or LibreOffice
+#   ./install.sh --status         show what is installed and whether it is healthy
+#   ./install.sh --help           all options
+#
+# Reference: docs/installer.md. Works with bash 3.2 and later.
+
+set -euo pipefail
+
+MR_SCRIPT="${BASH_SOURCE[0]}"
+START_DIR="$PWD"
+REPO_DIR="$(cd "$(dirname "$MR_SCRIPT")" && pwd)"
+COMPOSE_NAME="docker-compose.prod.yml"
+ENV_FILE="$REPO_DIR/.env"
+LEGACY_ENV_FILE="$REPO_DIR/.env.prod"
+EXAMPLE_FILE="$REPO_DIR/.env.prod.example"
+STATE_FILE="$REPO_DIR/.install-state"
+KEY_FILE="$REPO_DIR/.admin_api_key"
+LOG_FILE_PATH="$REPO_DIR/.install.log"
+CONFIG_BACKUPS="$REPO_DIR/.install-backups"
+SSL_DIR="$REPO_DIR/nginx/ssl"
+DEFAULT_DATA_DIR="/srv/mindrouter"
+DEFAULT_ADMIN_EMAIL="admin@mindrouter.local"
+WAIT_SECONDS="${MR_INSTALL_WAIT_SECONDS:-600}"
+
+# Exit statuses
+EXIT_FAILED=1      # a step failed
+EXIT_USAGE=2       # bad option or missing answer
+EXIT_PREFLIGHT=3   # this host is not ready
+EXIT_REFUSED=4     # refused: would lose data, downgrade, or overwrite changes
+EXIT_VERIFY=5      # installed, but the checks afterwards failed
+
+# --- the settings table ---------------------------------------------------------
+#
+# Every key in .env.prod.example and every ${VARIABLE} in
+# docker-compose.prod.yml is listed once (a test enforces this):
+#   fixed      always this value
+#   asked      from a question
+#   generated  a new random secret on install; kept on every later run
+#   derived    computed from the answers (rule in the third column)
+#   default    the example's value, unless an existing install set one
+#   project    the Compose project name
+#   never      the installer does not write it (an existing value is kept)
+# An existing value always wins, except for fixed keys.
+
+settings_table() {
+  cat <<'EOF'
+# BEGIN SETTINGS TABLE
+COMPOSE_FILE                     fixed      docker-compose.prod.yml
+COMPOSE_PROJECT_NAME             project
+APP_BASE_URL                     derived    url
+UVICORN_WORKERS                  default
+INSTALL_LIBREOFFICE              asked      libreoffice
+DATABASE_URL                     derived    db_url
+DATABASE_POOL_SIZE               default
+DATABASE_MAX_OVERFLOW            default
+RUN_MIGRATIONS                   never
+ARCHIVE_DATABASE_URL             derived    archive_db_url
+MYSQL_ROOT_PASSWORD              generated
+MYSQL_DATABASE                   default
+MYSQL_USER                       default
+MYSQL_PASSWORD                   generated
+MARIADB_IMAGE_TAG                default
+REDIS_PASSWORD                   generated
+RATE_LIMIT_LOCAL_FALLBACK        default
+SECRET_KEY                       generated
+SESSION_COOKIE_SECURE            default
+SESSION_COOKIE_HTTPONLY          default
+SESSION_COOKIE_SAMESITE          default
+ENABLE_API_DOCS                  default
+CORS_ORIGINS                     derived    cors
+CSRF_TRUSTED_ORIGINS             default
+IMAGE_URL_BLOCK_PRIVATE          default
+IMAGE_URL_ALLOWED_SCHEMES        default
+OCR_MAX_FRAMES                   default
+CHAT_UPLOAD_MAX_UNCOMPRESSED_MB  default
+MAX_COMPLETIONS_N                default
+LOGIN_MAX_ATTEMPTS_PER_WINDOW    default
+LOGIN_ATTEMPT_WINDOW_SECONDS     default
+TOKENIZE_MAX_INPUT_CHARS         default
+AZURE_AD_CLIENT_ID               default
+AZURE_AD_CLIENT_SECRET           default
+AZURE_AD_TENANT_ID               default
+AZURE_AD_REDIRECT_URI            derived    azure_redirect
+AZURE_AD_DEFAULT_GROUP           default
+SAML_SP_ENTITY_ID                default
+SAML_IDP_METADATA_URL            default
+SAML_DISPLAY_NAME                default
+SAML_DEFAULT_GROUP               default
+OIDC_SSO_ISSUER                  default
+OIDC_SSO_CLIENT_ID               default
+OIDC_SSO_CLIENT_SECRET           default
+OIDC_SSO_DISPLAY_NAME            default
+OIDC_SSO_DEFAULT_GROUP           default
+GOOGLE_SSO_CLIENT_ID             default
+GOOGLE_SSO_CLIENT_SECRET         default
+GOOGLE_SSO_HOSTED_DOMAIN         default
+GOOGLE_SSO_DEFAULT_GROUP         default
+ARTIFACT_HOST_PATH               derived    path:artifacts
+CHAT_FILES_HOST_PATH             derived    path:chat_files
+VIDEO_HOST_PATH                  derived    path:video
+MESH_HOST_PATH                   derived    path:mesh
+LOG_HOST_PATH                    derived    path:logs
+MARIADB_HOST_PATH                derived    path:mariadb
+ARCHIVE_DB_HOST_PATH             derived    path:archive-db
+SCHEDULER_FAIRNESS_WINDOW        default
+SCHEDULER_DEPRIORITIZE_THRESHOLD default
+BACKEND_POLL_INTERVAL            default
+BACKEND_HEALTH_TIMEOUT           default
+BACKEND_UNHEALTHY_THRESHOLD      default
+BACKEND_REQUEST_TIMEOUT          default
+LOG_LEVEL                        default
+LOG_FORMAT                       default
+LOG_FILE                         default
+AUDIT_LOG_ENABLED                default
+AUDIT_LOG_PROMPTS                default
+AUDIT_LOG_RESPONSES              default
+DEBUG                            default
+RELOAD                           default
+# END SETTINGS TABLE
+EOF
+}
+
+# Where each host directory is mounted (service, target, variable, default),
+# as in docker-compose.prod.yml (a test checks they agree). "volume:" means a
+# named Docker volume.
+mount_table() {
+  cat <<'EOF'
+app /data/artifacts ARTIFACT_HOST_PATH /opt/mindrouter/artifacts
+app /data/chat_files CHAT_FILES_HOST_PATH /opt/mindrouter/chat_files
+app /data/video VIDEO_HOST_PATH /opt/mindrouter/video
+app /data/mesh MESH_HOST_PATH /opt/mindrouter/mesh
+app /var/log/mindrouter LOG_HOST_PATH /opt/mindrouter/logs
+mariadb /var/lib/mysql MARIADB_HOST_PATH volume:mariadb_data
+mariadb-archive /var/lib/mysql ARCHIVE_DB_HOST_PATH volume:mariadb_archive_data
+EOF
+}
+
+# --- output ---------------------------------------------------------------------
+
+JSON=0
+exec 3>&1
+say() { printf '%s\n' "$*" >&3; }
+ok() { printf '  ok  %s\n' "$*" >&3; }
+warn() { printf '  !!  %s\n' "$*" >&3; }
+bad() { printf '  XX  %s\n' "$*" >&3; }
+die() {
+  local code=$1
+  shift
+  printf '\nError: %s\n' "$*" >&2
+  [ ! -s "$LOG_FILE_PATH" ] || printf 'Details: %s\n' "$LOG_FILE_PATH" >&2
+  exit "$code"
+}
+log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG_FILE_PATH"; }
+
+# Runs a command with its output in the log. On failure: the last lines of
+# the log, then exit.
+run_step() {  # description command...
+  local desc=$1
+  shift
+  printf '%s... ' "$desc" >&3
+  log "--- $desc: $*"
+  if "$@" >>"$LOG_FILE_PATH" 2>&1; then
+    say "done"
+    return 0
+  fi
+  say "failed"
+  tail -n 25 "$LOG_FILE_PATH" | sed 's/^/    /' >&2
+  die "$EXIT_FAILED" "$desc failed."
+}
+
+# --- small helpers --------------------------------------------------------------
+
+valid_key() { [[ $1 =~ ^[A-Z][A-Z0-9_]*$ ]]; }
+setv() { valid_key "$2" || return 1; printf -v "$1_$2" '%s' "$3"; }  # prefix key value
+getv() { valid_key "$2" || return 1; eval "printf '%s' \"\${$1_$2-}\""; }
+hasv() { valid_key "$2" || return 1; eval "[ -n \"\${$1_$2+x}\" ]"; }
+
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+# A value as Compose reads it: surrounding quotes removed.
+unquote() {
+  local v=$1
+  case "$v" in \"*\") v=${v#\"}; v=${v%\"} ;; \'*\') v=${v#\'}; v=${v%\'} ;; esac
+  printf '%s' "$v"
+}
+
+abspath() {  # path relative to where the installer was started
+  case "$1" in ''|/*) printf '%s' "$1" ;; *) printf '%s/%s' "$START_DIR" "$1" ;; esac
+}
+is_yes() { case "$(lower "${1:-}")" in y|yes|true|1|on) return 0 ;; esac; return 1; }
+
+# The value of KEY in an env file (the last line that sets it), as written.
+env_get() {  # file key
+  [ -f "$1" ] || return 1
+  local line found=1 value=
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in "$2="*) value=${line#*=}; found=0 ;; esac
+  done <"$1"
+  [ "$found" -eq 0 ] || return 1
+  printf '%s' "$value"
+}
+
+# Sets KEY in an env file in place: replaces the last line that sets it, or
+# uncomments a "#KEY=" line, or appends. Keeps the file's mode.
+# shellcheck disable=SC2094  # reads $file, writes a temporary file
+env_set() {  # file key value
+  local file=$1 key=$2 value=$3 tmp line n=0 last=0 lastc=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    case "$line" in "$key="*) last=$n ;; "#$key="*) lastc=$n ;; esac
+  done <"$file"
+  [ "$last" -gt 0 ] || last=$lastc
+  tmp=$(mktemp "$file.XXXXXX")
+  n=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    if [ "$n" -eq "$last" ]; then printf '%s=%s\n' "$key" "$value"; else printf '%s\n' "$line"; fi
+  done <"$file" >"$tmp"
+  [ "$last" -gt 0 ] || printf '%s=%s\n' "$key" "$value" >>"$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$file"
+}
+
+gen_secret() {  # 256 bits as 64 hex characters (safe inside URLs)
+  openssl rand -hex 32
+}
+
+gen_password() {  # 20 letters and digits
+  local p=
+  while [ ${#p} -lt 20 ]; do p="$p$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9')"; done
+  printf '%s' "${p:0:20}"
+}
+
+# Version comparison: 0 when $1 >= $2 (numeric, dot-separated).
+ver_ge() {
+  local a=$1 b=$2 x y
+  while [ -n "$a$b" ]; do
+    x=${a%%.*}; y=${b%%.*}
+    [ "$a" = "${a#*.}" ] && a= || a=${a#*.}
+    [ "$b" = "${b#*.}" ] && b= || b=${b#*.}
+    x=${x:-0}; y=${y:-0}
+    [ "$x" -gt "$y" ] && return 0
+    [ "$x" -lt "$y" ] && return 1
+  done
+  return 0
+}
+
+repo_version() {  # the version in pyproject.toml (of a git ref, if given)
+  local text
+  if [ -n "${1:-}" ]; then text=$(git -C "$REPO_DIR" show "$1:pyproject.toml" 2>/dev/null) || return 1
+  else text=$(cat "$REPO_DIR/pyproject.toml"); fi
+  printf '%s\n' "$text" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1
+}
+
+as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }
+as_root_quiet() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo -n "$@"; fi; }  # never prompts
+
+DOCKER="docker"
+compose() { $DOCKER compose -f "$REPO_DIR/$COMPOSE_NAME" --project-directory "$REPO_DIR" "$@"; }
+
+# Variables docker-compose.prod.yml interpolates (Compose reads them from .env
+# only, never from .env.prod).
+compose_vars() {
+  # shellcheck disable=SC2016  # a literal ${ to match
+  grep -v '^[[:space:]]*#' "$REPO_DIR/$COMPOSE_NAME" | grep -o '\${[A-Z][A-Z0-9_]*' | sed 's/^\${//' | sort -u
+}
+
+valid_hostname() {
+  local h=$1
+  [[ $h =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && return 0
+  [[ $h =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || return 1
+  case "$(lower "$h")" in localhost|localhost.*|*.localdomain|*.local) return 1 ;; esac
+  case "$(lower "$h")" in example.com|*.example.com|example.edu|*.example.edu|example.org|*.example.org|example.net|*.example.net) return 1 ;; esac
+  return 0
+}
+is_ip() { [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
+
+# --- options and answers --------------------------------------------------------
+
+MODE=auto
+REF=
+NONINTERACTIVE=0
+ANSWERS_FILE=
+NO_BANNER=0
+ASSUME_YES=0
+SKIP_BACKUP=0
+UPGRADE_CONTINUE=0
+FROM_VERSION=
+BACKUP_DIR=
+RESUME=
+RESUME_COMMIT=
+
+usage() {
+  cat <<EOF
+Usage: ./install.sh [options]
+
+Installs MindRouter's production stack on this host, adopts an install made
+by hand from deploy/DEPLOYMENT.md, or upgrades an earlier install.
+
+Options:
+  --reconfigure          change the hostname, certificate or LibreOffice
+  --status               show the installed version, settings and health
+  --ref REF              upgrade to this release tag, branch or commit
+                         (default: the newest vX.Y.Z tag, when it is newer)
+  --non-interactive      ask nothing: answers come from --answers or
+                         MR_INSTALL_* variables, missing ones take defaults
+  --answers FILE         answers file (KEY=value lines, see docs/installer.md)
+  --json                 print a JSON summary on stdout (progress on stderr)
+  --yes                  confirm adopting an existing install without asking
+  --skip-backup          upgrade without dumping the databases first
+  --no-banner            do not show the banner
+  -h, --help             this help
+
+Answers (--answers file or environment):
+  MR_INSTALL_HOSTNAME        public hostname, e.g. mindrouter.your-site.edu
+  MR_INSTALL_TLS_CERT        full-chain certificate (blank: self-signed)
+  MR_INSTALL_TLS_KEY         its private key
+  MR_INSTALL_DATA_DIR        data directory (default $DEFAULT_DATA_DIR)
+  MR_INSTALL_ADMIN_PASSWORD  first admin's password (blank: generated)
+  MR_INSTALL_ADMIN_EMAIL     first admin's email (default $DEFAULT_ADMIN_EMAIL)
+  MR_INSTALL_LIBREOFFICE     yes or no (default yes)
+  MR_INSTALL_ADOPT           yes: take over a manual install (same as --yes)
+
+Exit status: 0 done; 1 a step failed (run again to carry on); 2 a bad option
+or answer;
+3 this host is not ready; 4 refused, to avoid losing data or work;
+5 installed but the checks afterwards failed.
+EOF
+}
+
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --reconfigure) MODE=reconfigure ;;
+      --status) MODE=status ;;
+      --ref) [ $# -ge 2 ] || die "$EXIT_USAGE" "--ref needs a value"; REF=$2; shift ;;
+      --ref=*) REF=${1#--ref=} ;;
+      --non-interactive) NONINTERACTIVE=1 ;;
+      --answers) [ $# -ge 2 ] || die "$EXIT_USAGE" "--answers needs a file"; ANSWERS_FILE=$(abspath "$2"); shift ;;
+      --answers=*) ANSWERS_FILE=$(abspath "${1#--answers=}") ;;
+      --json) JSON=1 ;;
+      --yes) ASSUME_YES=1 ;;
+      --skip-backup) SKIP_BACKUP=1 ;;
+      --no-banner) NO_BANNER=1 ;;
+      --upgrade-continue) UPGRADE_CONTINUE=1 ;;      # internal: the new release finishes an upgrade
+      --from) [ $# -ge 2 ] || die "$EXIT_USAGE" "--from needs a value"; FROM_VERSION=$2; shift ;;
+      --backup-dir) [ $# -ge 2 ] || die "$EXIT_USAGE" "--backup-dir needs a value"; BACKUP_DIR=$2; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "$EXIT_USAGE" "unknown option: $1 (see --help)" ;;
+    esac
+    shift
+  done
+  [ "$JSON" -eq 0 ] || exec 3>&2
+}
+
+# Answers come from MR_INSTALL_* variables, then the answers file. The file
+# is read as KEY=value lines, never executed.
+answer() {  # name -> value, status 1 when not given
+  local name="MR_INSTALL_$1" line
+  if eval "[ -n \"\${$name+x}\" ]"; then eval "printf '%s' \"\${$name}\""; return 0; fi
+  [ -n "$ANSWERS_FILE" ] || return 1
+  [ -r "$ANSWERS_FILE" ] || die "$EXIT_USAGE" "cannot read the answers file $ANSWERS_FILE"
+  local v
+  v=$(env_get "$ANSWERS_FILE" "$name") || return 1
+  unquote "$v"
+}
+
+interactive() { [ "$NONINTERACTIVE" -eq 0 ]; }
+
+ask() {  # answer-name prompt default -> value
+  local value
+  if value=$(answer "$1"); then printf '%s' "${value:-$3}"; return 0; fi
+  if ! interactive; then printf '%s' "$3"; return 0; fi
+  [ -t 0 ] || die "$EXIT_USAGE" "no terminal to ask on; use --non-interactive with --answers"
+  if [ -n "$3" ]; then printf '%s [%s]: ' "$2" "$3" >&3; else printf '%s: ' "$2" >&3; fi
+  IFS= read -r value || value=
+  printf '%s' "${value:-$3}"
+}
+
+ask_secret() {  # answer-name prompt -> value (blank allowed)
+  local value
+  if value=$(answer "$1"); then printf '%s' "$value"; return 0; fi
+  interactive || return 0
+  [ -t 0 ] || die "$EXIT_USAGE" "no terminal to ask on; use --non-interactive with --answers"
+  # read prints the prompt itself, after turning echo off, so keys typed or
+  # pasted the moment the prompt appears are not shown.
+  IFS= read -r -s -p "$2: " value || value=
+  printf '\n' >&2
+  printf '%s' "$value"
+}
+
+confirm() {  # prompt -> 0 for yes
+  is_yes "$ASSUME_YES" && return 0
+  is_yes "$(answer ADOPT 2>/dev/null || true)" && return 0
+  interactive || return 1
+  [ -t 0 ] || return 1
+  local reply
+  printf '%s [y/N]: ' "$1" >&3
+  IFS= read -r reply || reply=
+  is_yes "$reply"
+}
+
+# --- state ------------------------------------------------------------------------
+
+state_get() { env_get "$STATE_FILE" "$1" 2>/dev/null || true; }
+
+write_state() {  # last-run version
+  local now installed_at
+  now=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+  installed_at=$(state_get INSTALLED_AT)
+  {
+    echo "# Written by install.sh. No secrets: those are in .env."
+    echo "STATE_VERSION=1"
+    echo "INSTALLED_VERSION=$2"
+    echo "INSTALLED_AT=${installed_at:-$now}"
+    echo "UPDATED_AT=$now"
+    echo "LAST_RUN=$1"
+    echo "HOSTNAME=$HOST"
+    echo "DATA_DIR=$DATA_DIR"
+    echo "CERTIFICATE=$CERT_KIND"
+    echo "LIBREOFFICE=$LIBREOFFICE"
+    echo "COMPOSE_PROJECT_NAME=$PROJECT"
+    echo "ADOPTED=${ADOPTED:-no}"
+    # Set while a run is unfinished; the next run carries on from it.
+    echo "RESUME=$RESUME"
+    echo "RESUME_FROM=$FROM_VERSION"
+    echo "RESUME_COMMIT=$RESUME_COMMIT"
+    echo "RESUME_BACKUP_DIR=$BACKUP_DIR"
+  } >"$STATE_FILE.tmp"
+  chmod 644 "$STATE_FILE.tmp"
+  mv "$STATE_FILE.tmp" "$STATE_FILE"
+}
+
+# --- preflight ------------------------------------------------------------------
+
+PREFLIGHT_FAILED=0
+pf_fail() { bad "$*"; PREFLIGHT_FAILED=1; }
+
+check_os() {
+  local name=unknown
+  # shellcheck disable=SC1091
+  if [ -r /etc/os-release ]; then name=$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-$NAME}"); fi
+  case "$name" in
+    "Rocky Linux 8"*|"Ubuntu 24.04"*) ok "$name" ;;
+    *) warn "$name: not a tested system (Rocky Linux 8 and Ubuntu 24.04 are); continuing" ;;
+  esac
+}
+
+check_tools() {
+  local t
+  for t in git openssl curl; do
+    command -v "$t" >/dev/null 2>&1 || pf_fail "$t is not installed"
+  done
+}
+
+# How to run docker here: directly, or through sudo (asking for the password
+# only when there is a terminal). Status 1 when neither works.
+pick_docker() {
+  if docker info >/dev/null 2>&1; then DOCKER="docker"; return 0; fi
+  [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 || return 1
+  if sudo -n docker info >/dev/null 2>&1 || { [ -t 0 ] && sudo docker info >/dev/null 2>&1; }; then
+    DOCKER="sudo docker"; return 0
+  fi
+  return 1
+}
+
+check_docker() {
+  if ! command -v docker >/dev/null 2>&1; then
+    pf_fail "Docker is not installed (deploy/DEPLOYMENT.md, Step 1)"
+    return
+  fi
+  if ! pick_docker; then
+    pf_fail "cannot run docker as $(id -un): start Docker, or add the user to the docker group"
+    return
+  fi
+  local server cv
+  server=$($DOCKER version --format '{{.Server.Version}}' 2>/dev/null || echo unknown)
+  cv=$($DOCKER compose version --short 2>/dev/null || true)
+  cv=${cv#v}
+  if [ -z "$cv" ]; then pf_fail "the Docker Compose plugin is not installed"; return; fi
+  if ! ver_ge "$cv" 2.24; then pf_fail "Docker Compose $cv is too old: 2.24 or later is needed"; return; fi
+  ok "Docker $server, Compose $cv${DOCKER#docker}"
+}
+
+stack_running() { [ -n "$(compose ps -q nginx 2>/dev/null)" ]; }
+
+check_ports() {
+  if stack_running; then ok "ports 80 and 443 are served by this stack"; return; fi
+  if ! command -v ss >/dev/null 2>&1; then warn "cannot check ports 80 and 443 (no ss command)"; return; fi
+  local busy
+  busy=$(ss -ltnH 2>/dev/null | awk '{print $4}' | grep -E '[:.](80|443)$' || true)
+  if [ -n "$busy" ]; then pf_fail "ports 80 or 443 are in use: $(printf '%s' "$busy" | tr '\n' ' ')"; else ok "ports 80 and 443 are free"; fi
+}
+
+free_gb() {  # directory (or its nearest existing parent)
+  local d=$1
+  while [ ! -d "$d" ]; do d=$(dirname "$d"); done
+  df -Pk "$d" | awk 'NR==2 {printf "%d", $4/1048576}'
+}
+
+check_disk() {  # data directory
+  local root gb
+  root=$($DOCKER info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
+  gb=$(free_gb "$root")
+  if [ "$gb" -lt 10 ]; then pf_fail "only $gb GB free for Docker images in $root (10 GB needed)"
+  else ok "$gb GB free for images in $root"; fi
+  gb=$(free_gb "$1")
+  if [ "$gb" -lt 20 ]; then warn "only $gb GB free for data under $1; the databases grow with use"
+  else ok "$gb GB free for data under $1"; fi
+}
+
+check_memory() {
+  [ -r /proc/meminfo ] || return 0
+  local mb
+  mb=$(awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo)
+  if [ "$mb" -lt 4000 ]; then warn "$mb MB of memory; 4 GB or more is recommended"; else ok "$((mb / 1024)) GB of memory"; fi
+}
+
+check_dns() {  # host
+  is_ip "$1" && return 0
+  if getent hosts "$1" >/dev/null 2>&1; then ok "$1 resolves"
+  else warn "$1 does not resolve yet (continuing; browsers will need it)"; fi
+}
+
+check_firewall() {
+  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    local open
+    open=$(firewall-cmd --list-services 2>/dev/null; firewall-cmd --list-ports 2>/dev/null)
+    if printf '%s' "$open" | grep -q 'https\|443/tcp'; then ok "firewalld allows HTTPS"
+    else warn "firewalld does not allow HTTPS yet: sudo firewall-cmd --permanent --add-service=http --add-service=https && sudo firewall-cmd --reload"; fi
+  elif command -v ufw >/dev/null 2>&1 && as_root_quiet ufw status 2>/dev/null | grep -q 'Status: active'; then
+    if as_root_quiet ufw status 2>/dev/null | grep -qE '^(443|443/tcp|Nginx Full|Nginx HTTPS)'; then ok "ufw allows HTTPS"
+    else warn "ufw does not allow HTTPS yet: sudo ufw allow 80/tcp && sudo ufw allow 443/tcp"; fi
+  fi
+}
+
+check_selinux() {
+  command -v getenforce >/dev/null 2>&1 || return 0
+  [ "$(getenforce 2>/dev/null)" = "Enforcing" ] || return 0
+  if $DOCKER info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q selinux; then
+    warn "SELinux is enforcing and Docker labels containers: label the data directory and this checkout first: sudo chcon -Rt container_file_t <data directory> $REPO_DIR"
+  else
+    ok "SELinux enforcing; Docker does not label containers, so nothing to do"
+  fi
+}
+
+check_network() {
+  local url failed=
+  for url in https://registry-1.docker.io/v2/ https://pypi.org/simple/ http://archive.ubuntu.com/ubuntu/; do
+    curl -s -o /dev/null --max-time 10 "$url" || failed="$failed ${url#*//}"
+  done
+  if [ -n "$failed" ]; then warn "cannot reach${failed%/}: the image build downloads from there"
+  else ok "the build's download sites are reachable"; fi
+  say "      (browsers load the dashboard's scripts and styles from cdn.jsdelivr.net)"
+}
+
+check_checkout() {  # strict: 1 to refuse local changes
+  local changes
+  changes=$(git -C "$REPO_DIR" status --porcelain --untracked-files=no 2>/dev/null || true)
+  if [ -z "$changes" ]; then ok "the checkout has no local changes"; return; fi
+  if [ "$1" -eq 1 ]; then
+    bad "files in this checkout were changed locally:"
+    printf '%s\n' "$changes" | sed 's/^/        /' >&3
+    die "$EXIT_REFUSED" "an upgrade would overwrite them; commit, stash or undo them first"
+  fi
+  warn "files in this checkout were changed locally; an upgrade will stop until they are committed or undone"
+}
+
+# The checks without which nothing else can run: done first, before any
+# question is asked.
+BASICS_DONE=0
+preflight_basics() {
+  [ "$BASICS_DONE" -eq 0 ] || return 0
+  say ""
+  say "Checking this host..."
+  check_os
+  check_tools
+  check_docker
+  [ "$PREFLIGHT_FAILED" -eq 0 ] || die "$EXIT_PREFLIGHT" "fix the problems above and run the installer again"
+  BASICS_DONE=1
+}
+
+preflight() {  # data-dir host strict-checkout
+  preflight_basics
+  say ""
+  say "Checking ports, disk and network..."
+  check_ports
+  check_disk "$1"
+  check_memory
+  [ -z "$2" ] || check_dns "$2"
+  check_firewall
+  check_selinux
+  check_network
+  check_checkout "$3"
+  [ "$PREFLIGHT_FAILED" -eq 0 ] || die "$EXIT_PREFLIGHT" "fix the problems above and run the installer again"
+}
+
+# --- detecting an existing install --------------------------------------------------
+
+EXISTING_PROJECT=
+EXISTING_WHY=
+EXISTING_FILES=
+
+# Signs of an install made without this installer: settings files, this
+# checkout's containers, or the database volume Compose would use here.
+detect_existing() {
+  local p v
+  EXISTING_WHY=
+  EXISTING_FILES=
+  if [ -f "$LEGACY_ENV_FILE" ]; then EXISTING_WHY="$EXISTING_WHY .env.prod;"; fi
+  if [ -f "$ENV_FILE" ] && v=$(env_get "$ENV_FILE" REDIS_PASSWORD) && [ -n "$v" ] && [ "${v#CHANGE_THIS}" = "$v" ]; then
+    EXISTING_WHY="$EXISTING_WHY .env with settings;"
+  fi
+  p=$(unquote "$(env_get "$ENV_FILE" COMPOSE_PROJECT_NAME 2>/dev/null || true)")
+  if [ -z "$p" ]; then
+    p=$($DOCKER ps -a --filter "label=com.docker.compose.project.working_dir=$REPO_DIR" \
+      --format '{{.Label "com.docker.compose.project"}}' 2>/dev/null | head -n 1 || true)
+  fi
+  [ -n "$p" ] || p=$(default_project)
+  EXISTING_PROJECT=$p
+  if $DOCKER volume ls -q 2>/dev/null | grep -qx "${p}_mariadb_data"; then EXISTING_WHY="$EXISTING_WHY database volume ${p}_mariadb_data;"; fi
+  EXISTING_FILES=$($DOCKER ps -a --filter "label=com.docker.compose.project=$p" \
+    --format '{{.Label "com.docker.compose.project.config_files"}}' 2>/dev/null | sort -u | tr '\n' ' ' || true)
+  [ -z "$EXISTING_FILES" ] || EXISTING_WHY="$EXISTING_WHY containers of project $p;"
+  [ -n "$EXISTING_WHY" ]
+}
+
+default_project() { lower "$(basename "$REPO_DIR")" | tr -cd 'a-z0-9_-'; }
+
+# --- writing .env -----------------------------------------------------------------
+
+HOST=
+DATA_DIR=
+CERT_KIND=
+LIBREOFFICE=true
+PROJECT=
+ADOPTED=no
+
+derive() {  # rule -> value
+  case "$1" in
+    url) printf 'https://%s' "$HOST" ;;
+    cors) printf '["https://%s"]' "$HOST" ;;
+    azure_redirect) printf 'https://%s/login/azure/authorized' "$HOST" ;;
+    db_url) printf 'mysql+pymysql://%s:%s@mariadb:3306/%s' "$(getv MRV MYSQL_USER)" "$(getv MRV MYSQL_PASSWORD)" "$(getv MRV MYSQL_DATABASE)" ;;
+    archive_db_url) printf 'mysql+pymysql://%s:%s@mariadb-archive:3307/%s' "$(getv MRV MYSQL_USER)" "$(getv MRV MYSQL_PASSWORD)" "$(getv MRV MYSQL_DATABASE)" ;;
+    path:*) printf '%s/%s' "$DATA_DIR" "${1#path:}" ;;
+    *) die "$EXIT_FAILED" "unknown rule $1 in the settings table" ;;
+  esac
+}
+
+# Fills MRV_<KEY> for every key the installer writes. Existing values
+# (MRO_<KEY>) win, except for fixed keys; on adopt, paths come from the mounts.
+resolve_settings() {
+  local key class rule ex
+  while read -r key class rule; do
+    case "$key" in ''|\#*) continue ;; esac
+    if [ "$class" != fixed ] && hasv MRO "$key"; then setv MRV "$key" "$(getv MRO "$key")"; continue; fi
+    case "$class" in
+      fixed) setv MRV "$key" "$rule" ;;
+      project) setv MRV "$key" "$PROJECT" ;;
+      asked) setv MRV "$key" "$LIBREOFFICE" ;;
+      generated) setv MRV "$key" "$(gen_secret)" ;;
+      default)
+        # Only MYSQL_USER and MYSQL_DATABASE are needed (for the URLs); others
+        # keep the example line as it is.
+        case "$key" in MYSQL_USER|MYSQL_DATABASE)
+          ex=$(env_get "$EXAMPLE_FILE" "$key" || echo mindrouter); setv MRV "$key" "$ex" ;;
+        esac ;;
+    esac
+  done <<EOF
+$(settings_table)
+EOF
+  while read -r key class rule; do
+    case "$key" in ''|\#*) continue ;; esac
+    [ "$class" = derived ] || continue
+    hasv MRV "$key" && continue
+    if [ "$ADOPTED" = yes ] && [ "${rule#path:}" != "$rule" ]; then continue; fi  # adopt: paths from the mounts
+    setv MRV "$key" "$(derive "$rule")"
+  done <<EOF
+$(settings_table)
+EOF
+}
+
+# Writes .env from .env.prod.example: the example's comments and order, with
+# the resolved values; keys an existing install set that the example does not
+# have are kept at the end.
+write_env() {
+  local tmp line key written=" " extra=
+  tmp=$(mktemp "$REPO_DIR/.env.XXXXXX")
+  chmod 600 "$tmp"
+  {
+    echo "# Written by install.sh $(repo_version) on $(date -u '+%Y-%m-%d'). Settings for"
+    echo "# docker-compose.prod.yml; see .env.prod.example for what each one does."
+    echo "# Keep this file private and backed up: it holds the database passwords."
+    echo
+    while IFS= read -r line || [ -n "$line" ]; do
+      if [[ $line =~ ^#?([A-Z][A-Z0-9_]*)=(.*)$ ]]; then
+        key=${BASH_REMATCH[1]}
+        case "$written" in *" $key "*) continue ;; esac
+        if hasv MRV "$key"; then
+          printf '%s=%s\n' "$key" "$(getv MRV "$key")"
+          written="$written$key "
+          continue
+        fi
+      fi
+      printf '%s\n' "$line"
+    done <"$EXAMPLE_FILE"
+    if hasv MRV COMPOSE_PROJECT_NAME && [ "${written#* COMPOSE_PROJECT_NAME }" = "$written" ]; then
+      printf '\n# The Compose project name, which names the containers and volumes.\n'
+      printf 'COMPOSE_PROJECT_NAME=%s\n' "$(getv MRV COMPOSE_PROJECT_NAME)"
+      written="${written}COMPOSE_PROJECT_NAME "
+    fi
+    for key in $OLD_KEYS; do
+      case "$written" in *" $key "*) continue ;; esac
+      [ -n "$extra" ] || { printf '\n# Kept from the previous configuration (not in .env.prod.example)\n'; extra=1; }
+      printf '%s=%s\n' "$key" "$(getv MRO "$key")"
+    done
+  } >"$tmp"
+  mv "$tmp" "$ENV_FILE"
+}
+
+# Reads the existing settings into MRO_<KEY>. Container settings come from
+# .env.prod and then .env (.env wins, as in the stack); the values Compose
+# interpolates come from .env only, since Compose never read them from
+# .env.prod (copying those would point the stack at other directories).
+OLD_KEYS=
+# shellcheck disable=SC2094  # only reads
+load_existing() {
+  local file line key value cvars
+  cvars=" $(compose_vars | tr '\n' ' ') "
+  OLD_KEYS=
+  for file in "$LEGACY_ENV_FILE" "$ENV_FILE"; do
+    [ -f "$file" ] || continue
+    while IFS= read -r line || [ -n "$line" ]; do
+      [[ $line =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]] || continue
+      key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+      if [ "$file" = "$LEGACY_ENV_FILE" ]; then
+        case "$cvars" in *" $key "*) continue ;; esac
+      fi
+      hasv MRO "$key" || OLD_KEYS="$OLD_KEYS $key"
+      setv MRO "$key" "$value"
+    done <"$file"
+  done
+}
+
+# Adds keys a new release introduced to an existing .env (upgrade).
+add_new_settings() {
+  local key class rule added=
+  OLD_KEYS=
+  load_existing
+  while read -r key class rule; do
+    case "$key" in ''|\#*) continue ;; esac
+    hasv MRO "$key" && continue
+    case "$class" in
+      generated) env_set "$ENV_FILE" "$key" "$(gen_secret)"; added="$added $key" ;;
+      fixed) env_set "$ENV_FILE" "$key" "$rule"; added="$added $key" ;;
+      derived)
+        case "$rule" in path:*|db_url|archive_db_url) continue ;; esac  # never move data or change credentials
+        env_set "$ENV_FILE" "$key" "$(derive "$rule")"; added="$added $key" ;;
+      *) : ;;  # defaults apply without a line in .env
+    esac
+  done <<EOF
+$(settings_table)
+EOF
+  [ -z "$added" ] || ok "new settings added to .env:$added"
+}
+
+# --- certificate --------------------------------------------------------------------
+
+install_certificate() {  # cert key (both blank: self-signed)
+  mkdir -p "$SSL_DIR"
+  if [ -z "$1" ]; then
+    local san="DNS:$HOST"
+    is_ip "$HOST" && san="IP:$HOST"
+    run_step "Creating a self-signed certificate for $HOST" \
+      openssl req -x509 -newkey rsa:2048 -sha256 -days 825 -nodes \
+        -keyout "$SSL_DIR/server.key" -out "$SSL_DIR/fullchain.crt" \
+        -subj "/CN=$HOST" -addext "subjectAltName=$san"
+    chmod 600 "$SSL_DIR/server.key"
+    CERT_KIND=self-signed
+    return
+  fi
+  [ -r "$1" ] || die "$EXIT_USAGE" "cannot read the certificate $1"
+  [ -r "$2" ] || die "$EXIT_USAGE" "cannot read the key ${2:-(none given)}"
+  openssl x509 -in "$1" -noout 2>/dev/null || die "$EXIT_USAGE" "$1 is not a PEM certificate"
+  local a b
+  a=$(openssl x509 -in "$1" -noout -pubkey 2>/dev/null | openssl sha256)
+  b=$(openssl pkey -in "$2" -pubout 2>/dev/null | openssl sha256) || die "$EXIT_USAGE" "$2 is not a private key"
+  [ "$a" = "$b" ] || die "$EXIT_USAGE" "the key $2 does not belong to the certificate $1"
+  openssl x509 -in "$1" -noout -checkend 2592000 >/dev/null 2>&1 || warn "the certificate expires within 30 days"
+  local check=-checkhost
+  is_ip "$HOST" && check=-checkip
+  if ! openssl x509 -in "$1" -noout "$check" "$HOST" 2>/dev/null | grep -q 'does match'; then
+    warn "the certificate does not name $HOST; browsers will reject it"
+  fi
+  cp "$1" "$SSL_DIR/fullchain.crt.tmp" && mv "$SSL_DIR/fullchain.crt.tmp" "$SSL_DIR/fullchain.crt"
+  (umask 077 && cp "$2" "$SSL_DIR/server.key.tmp") && mv "$SSL_DIR/server.key.tmp" "$SSL_DIR/server.key"
+  chmod 600 "$SSL_DIR/server.key"
+  CERT_KIND=provided
+  ok "certificate installed"
+}
+
+# --- running the stack ----------------------------------------------------------------
+
+health() {  # service -> healthy, starting, running, exited, missing...
+  local cid
+  cid=$(compose ps -a -q "$1" 2>/dev/null | head -n 1)
+  [ -n "$cid" ] || { echo missing; return; }
+  $DOCKER inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid" 2>/dev/null || echo missing
+}
+
+wait_healthy() {  # service...
+  local svc start state
+  for svc in "$@"; do
+    printf 'Waiting for %s... ' "$svc" >&3
+    start=$(date +%s)
+    while :; do
+      state=$(health "$svc")
+      [ "$state" = healthy ] && { say "healthy"; break; }
+      if [ "$state" = exited ] || [ "$state" = unhealthy ] || [ $(($(date +%s) - start)) -ge "$WAIT_SECONDS" ]; then
+        say "$state"
+        compose logs --tail 30 "$svc" 2>&1 | sed 's/^/    /' >&2 || true
+        die "$EXIT_FAILED" "$svc did not become healthy"
+      fi
+      sleep 3
+    done
+  done
+}
+
+image_of_running() {  # service -> image of its container, if any
+  local cid
+  cid=$(compose ps -a -q "$1" 2>/dev/null | head -n 1)
+  [ -n "$cid" ] || return 1
+  $DOCKER inspect --format '{{.Config.Image}}' "$cid" 2>/dev/null
+}
+
+# Starts the databases and Redis. When the MariaDB version changes, stops the
+# app first and gives MariaDB time for a clean shutdown (the image then
+# upgrades its system tables on start; deploy/DEPLOYMENT.md, "Upgrading MariaDB").
+start_databases() {
+  local svc old new changing=
+  for svc in mariadb mariadb-archive; do
+    old=$(image_of_running "$svc" || true)
+    new=$(compose config --images "$svc" 2>/dev/null | head -n 1)
+    if [ -n "$old" ] && [ -n "$new" ] && [ "$old" != "$new" ]; then changing="$old -> $new"; fi
+  done
+  if [ -n "$changing" ]; then
+    say "MariaDB changes version ($changing): the app stops while both databases restart."
+    run_step "Stopping the app" compose stop app nginx
+    run_step "Stopping the databases cleanly" compose stop -t 300 mariadb mariadb-archive
+  fi
+  run_step "Preparing the data directories" compose run --rm --no-deps storage-init
+  run_step "Starting the databases and Redis" compose up -d mariadb mariadb-archive redis
+  wait_healthy mariadb mariadb-archive redis
+  if [ -n "$changing" ]; then
+    for svc in mariadb mariadb-archive; do
+      if compose logs --no-log-prefix "$svc" 2>/dev/null | grep -q 'Finished mariadb-upgrade'; then ok "$svc upgraded"
+      else warn "$svc: no \"Finished mariadb-upgrade\" in its log; check: docker compose logs $svc"; fi
+    done
+  fi
+}
+
+migrate() {
+  run_step "Migrating the database" compose run --rm --no-deps -T app alembic upgrade head
+  run_step "Checking the schema" compose run --rm --no-deps -T app python -m backend.app.bootstrap schema
+}
+
+check_config() {
+  printf 'Checking the configuration... ' >&3
+  local out
+  # The check names settings but never prints their values.
+  if out=$(compose run --rm --no-deps -T app python -m backend.app.bootstrap check 2>&1); then
+    say "ok"
+    log "configuration check: ok"
+    [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/      /' >&3
+    return 0
+  fi
+  say "problems found"
+  printf '%s\n' "$out" | sed 's/^/    /' >&2
+  die "$EXIT_FAILED" "fix the settings above in .env, then run the installer again"
+}
+
+build_app() {
+  run_step "Building the app image (LibreOffice: $LIBREOFFICE; the first build takes a while; progress in .install.log)" compose build app
+}
+
+pull_images() {
+  run_step "Pulling the database, Redis and nginx images" compose pull --quiet mariadb mariadb-archive redis nginx storage-init
+}
+
+start_all() {
+  run_step "Starting MindRouter" compose up -d
+  wait_healthy app
+}
+
+ADMIN_PASSWORD=
+ADMIN_PASSWORD_GENERATED=0
+create_admin() {
+  local email key err
+  email=$(answer ADMIN_EMAIL || true)
+  email=${email:-$DEFAULT_ADMIN_EMAIL}
+  printf 'Creating the first admin... ' >&3
+  local code=0
+  err=$(mktemp)
+  # The password goes in on stdin and the key comes out on stdout: neither
+  # appears on a command line or in a file inside the container.
+  key=$(printf '%s\n' "$ADMIN_PASSWORD" | compose run --rm --no-deps -T app \
+    python -m backend.app.bootstrap admin --username admin --email "$email" 2>"$err") || code=$?
+  if [ "$code" -eq 0 ] && [ -n "$key" ]; then
+    (umask 077 && printf '%s\n' "$key" >"$KEY_FILE")
+    chmod 600 "$KEY_FILE"
+    rm -f "$err"
+    say "done"
+    # Shown now as well as at the end, so a later failure cannot lose it.
+    if [ "$ADMIN_PASSWORD_GENERATED" -eq 1 ] && [ "$JSON" -eq 0 ]; then
+      say "  Admin login admin, password $ADMIN_PASSWORD (shown once more at the end; store it)"
+    fi
+    return 0
+  fi
+  say "failed"
+  sed 's/^/    /' "$err" >&2
+  rm -f "$err"
+  if [ "$code" -eq 3 ]; then warn "an admin already exists; no new admin was created"; ADMIN_PASSWORD=; return 0; fi
+  die "$EXIT_FAILED" "the first admin was not created"
+}
+
+# --- verification -------------------------------------------------------------------
+
+VERIFY_FAILED=0
+vfail() { bad "$*"; VERIFY_FAILED=1; }
+
+# GET through nginx on this host, by the public name (DNS not needed), with
+# extra curl options (such as a header) read from stdin so that secrets stay
+# off the command line. Prints the HTTP status (000: no answer).
+https_get() {  # path
+  local args
+  args=(-s -o /dev/null -w '%{http_code}' --max-time 15)
+  is_ip "$HOST" || args+=(--resolve "$HOST:443:127.0.0.1")
+  if [ "$CERT_KIND" = self-signed ]; then
+    args+=(--cacert "$SSL_DIR/fullchain.crt")
+  elif ! curl "${args[@]}" "https://$HOST/healthz" >/dev/null 2>&1; then
+    args+=(-k)  # a certificate this host does not trust; verify() warns about it
+  fi
+  curl "${args[@]}" --config - "https://$HOST$1" || true
+}
+
+verify() {
+  local code version expected
+  say ""
+  say "Checking the install..."
+  code=$(https_get /healthz </dev/null)
+  if [ "$code" = 200 ]; then ok "https://$HOST answers"; else vfail "https://$HOST/healthz answered ${code:-nothing} (expected 200)"; fi
+  if [ "$CERT_KIND" != self-signed ] && ! curl -s -o /dev/null --max-time 15 --resolve "$HOST:443:127.0.0.1" "https://$HOST/healthz"; then
+    warn "this host does not trust the certificate (a private CA?); browsers may not either"
+  fi
+  if [ -s "$KEY_FILE" ]; then
+    code=$(printf 'header = "Authorization: Bearer %s"\n' "$(cat "$KEY_FILE")" | https_get /api/admin/nodes)
+    if [ "$code" = 200 ]; then ok "the admin API key works"; else vfail "the admin API key was refused (${code:-no answer})"; fi
+  fi
+  expected=$(repo_version)
+  version=$(compose exec -T app python -c 'from backend.app.settings import get_settings; print(get_settings().app_version)' 2>/dev/null | tr -d '\r' | tail -n 1 || true)
+  if [ "$version" = "$expected" ]; then ok "the app runs version $version"; else vfail "the app reports version ${version:-unknown}, not $expected"; fi
+  local ready
+  ready=$(compose exec -T app curl -s http://localhost:8000/readyz 2>/dev/null || true)
+  case "$ready" in *'"database":true'*'"schema":true'*|*'"schema":true'*'"database":true'*) ok "database connected, schema current" ;;
+    *) vfail "readiness: ${ready:-no answer}" ;; esac
+  if compose logs --no-log-prefix app 2>/dev/null | grep -q archive_db_init_failed; then vfail "the archive database did not connect (docker compose logs app | grep archive_db)"
+  elif compose logs --no-log-prefix app 2>/dev/null | grep -q archive_db_initialized; then ok "the archive database is connected"
+  else warn "no archive_db_initialized in the app's log yet"; fi
+}
+
+# --- summary --------------------------------------------------------------------------
+
+json_str() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
+
+summary() {  # mode
+  local version
+  version=$(repo_version)
+  if [ "$JSON" -eq 1 ]; then
+    {
+      printf '{"status": %s, "mode": %s, "version": %s, "url": %s' \
+        "$(json_str "$([ "$VERIFY_FAILED" -eq 0 ] && echo ok || echo verify_failed)")" "$(json_str "$1")" \
+        "$(json_str "$version")" "$(json_str "https://$HOST")"
+      printf ', "certificate": %s, "libreoffice": %s, "data_dir": %s' "$(json_str "$CERT_KIND")" \
+        "$([ "$LIBREOFFICE" = true ] && echo true || echo false)" "$(json_str "$DATA_DIR")"
+      [ ! -s "$KEY_FILE" ] || printf ', "admin_api_key_file": %s' "$(json_str "$KEY_FILE")"
+      [ "$1" != install ] || printf ', "admin_username": "admin"'
+      [ "$ADMIN_PASSWORD_GENERATED" -ne 1 ] || [ -z "$ADMIN_PASSWORD" ] || printf ', "admin_password": %s' "$(json_str "$ADMIN_PASSWORD")"
+      [ -z "$BACKUP_DIR" ] || printf ', "backup_dir": %s' "$(json_str "$BACKUP_DIR")"
+      printf '}\n'
+    }
+    return
+  fi
+  say ""
+  say "MindRouter $version is running at https://$HOST"
+  if [ "$CERT_KIND" = self-signed ]; then
+    say "  Certificate:    self-signed, for testing only: replace nginx/ssl/fullchain.crt"
+    say "                  and nginx/ssl/server.key, or run ./install.sh --reconfigure"
+  fi
+  if [ "$1" = install ] && [ -n "$ADMIN_PASSWORD" ]; then
+    say "  Admin login:    admin"
+    if [ "$ADMIN_PASSWORD_GENERATED" -eq 1 ]; then say "  Admin password: $ADMIN_PASSWORD   (not shown again; store it now)"
+    else say "  Admin password: the one you entered"; fi
+  elif [ "$1" = install ]; then
+    say "  Admin login:    admin (created by the earlier run, which showed its password)"
+  fi
+  [ ! -s "$KEY_FILE" ] || say "  Admin API key:  $KEY_FILE"
+  say "  Settings:       $ENV_FILE (back it up: it holds the database passwords)"
+  say "  Data:           $DATA_DIR"
+  [ -z "$BACKUP_DIR" ] || say "  Backup:         $BACKUP_DIR"
+  say "  Next:           register your inference backends (deploy/DEPLOYMENT.md, Step 9);"
+  say "                  single sign-on: docs/sso-configuration.md"
+}
+
+rollback_note() {  # from-version backup-dir old-commit
+  say ""
+  say "To go back to $1:"
+  say "  git checkout $3"
+  say "  cp $2/env .env"
+  say "  cp $2/install-state .install-state"
+  say "  docker image tag $PROJECT-app:$1-rollback $PROJECT-app:latest"
+  say "  docker compose up -d"
+  say "This restores the previous image and settings only. Releases do not yet say"
+  say "whether their migrations work with the previous code; if the old version"
+  say "fails against the migrated database, restore $2/mindrouter.sql.gz"
+  say "(deploy/DEPLOYMENT.md, \"Backup and Restore\")."
+}
+
+# --- backups ----------------------------------------------------------------------------
+
+dump_complete() {  # file: a gzip mariadb-dump that ran to the end
+  gzip -t "$1" 2>/dev/null && gzip -dc "$1" | tail -n 1 | grep -q '^-- Dump completed'
+}
+
+backup_databases() {  # directory
+  local svc file
+  if [ "$SKIP_BACKUP" -eq 1 ]; then warn "no database backup (--skip-backup)"; return; fi
+  if [ -s "$1/mindrouter.sql.gz" ] && [ -s "$1/mindrouter-archive.sql.gz" ] \
+      && dump_complete "$1/mindrouter.sql.gz" && dump_complete "$1/mindrouter-archive.sql.gz"; then
+    ok "keeping the database backups the earlier attempt took, in $1"
+    return
+  fi
+  for svc in mariadb mariadb-archive; do
+    if [ "$(health "$svc")" != healthy ]; then
+      local cid
+      cid=$(compose ps -a -q "$svc" 2>/dev/null | head -n 1)
+      [ -n "$cid" ] || die "$EXIT_REFUSED" "$svc is not running, so it cannot be backed up; start the current stack first (docker compose up -d), or use --skip-backup"
+      # shellcheck disable=SC2086  # $DOCKER may be "sudo docker"
+      run_step "Starting $svc with its current version, for the backup" $DOCKER start "$cid"
+      wait_healthy "$svc"
+    fi
+  done
+  local need have
+  # shellcheck disable=SC2016  # expanded inside the container
+  need=$(compose exec -T mariadb sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mariadb -N -uroot -e "SELECT COALESCE(SUM(data_length+index_length),0) DIV 1073741824 FROM information_schema.TABLES"' 2>/dev/null | tail -n 1 || echo 0)
+  have=$(free_gb "$1")
+  if [ "${need:-0}" -gt 0 ] && [ "$have" -lt $(( (need + 1) / 2 )) ]; then
+    die "$EXIT_REFUSED" "the main database holds about $need GB and only $have GB is free in $1; free space, or use --skip-backup after taking your own backup"
+  fi
+  for svc in mariadb mariadb-archive; do
+    file="$1/mindrouter.sql.gz"
+    [ "$svc" = mariadb ] || file="$1/mindrouter-archive.sql.gz"
+    printf 'Backing up %s... ' "$svc" >&3
+    # shellcheck disable=SC2016  # expanded inside the container
+    # The password reaches mariadb-dump through MYSQL_PWD, not its command line.
+    if compose exec -T "$svc" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mariadb-dump --single-transaction --quick --routines --events -uroot "$MYSQL_DATABASE"' 2>>"$LOG_FILE_PATH" | gzip >"$file" \
+        && dump_complete "$file"; then
+      say "done ($(du -h "$file" | cut -f1))"
+    else
+      say "failed"
+      die "$EXIT_FAILED" "the backup of $svc failed, so nothing was changed; see $LOG_FILE_PATH"
+    fi
+  done
+}
+
+ensure_backups_dir() {  # owned by the user running the installer, private
+  as_root mkdir -p "$DATA_DIR/backups"
+  as_root chown "$(id -u):$(id -g)" "$DATA_DIR/backups"
+  chmod 700 "$DATA_DIR/backups"
+}
+
+new_backup_dir() {  # label -> path
+  local dir
+  dir="$DATA_DIR/backups/$(date '+%Y%m%d-%H%M%S')-$1"
+  ensure_backups_dir
+  mkdir -m 700 "$dir"
+  printf '%s' "$dir"
+}
+
+# --- install ----------------------------------------------------------------------------
+
+do_install() {  # [resume]
+  local cert='' key='' pw='' lo resuming=0
+  [ "${1:-}" != resume ] || resuming=1
+  if [ "$resuming" -eq 1 ]; then
+    load_state_answers
+    say "Carrying on with the install that stopped before it finished ($HOST)."
+  else
+    say "This installs MindRouter on this host. Press Enter to accept a [default]."
+    say ""
+    HOST=$(ask HOSTNAME "Public hostname" "$(hostname -f 2>/dev/null || hostname)")
+    valid_hostname "$HOST" || die "$EXIT_USAGE" "'$HOST' is not a usable public hostname (a full DNS name or an IPv4 address; not localhost or an example.* domain)"
+    cert=$(abspath "$(ask TLS_CERT "TLS certificate (full-chain PEM file; blank = self-signed, for testing)" "")")
+    [ -z "$cert" ] || key=$(abspath "$(ask TLS_KEY "Its private key" "")")
+    DATA_DIR=$(ask DATA_DIR "Data directory (databases, files, logs, backups)" "$DEFAULT_DATA_DIR")
+    DATA_DIR=${DATA_DIR%/}
+    case "$DATA_DIR" in /?*) ;; *) die "$EXIT_USAGE" "the data directory must be an absolute path" ;; esac
+    case "$DATA_DIR/" in "$REPO_DIR"/*) die "$EXIT_USAGE" "keep the data directory outside the checkout, so git cannot touch it" ;; esac
+  fi
+  if [ ! -s "$KEY_FILE" ]; then
+    pw=$(ask_secret ADMIN_PASSWORD "Admin password (blank = generate one)")
+    if [ -z "$pw" ]; then pw=$(gen_password); ADMIN_PASSWORD_GENERATED=1
+    elif [ ${#pw} -lt 12 ]; then die "$EXIT_USAGE" "the admin password must have at least 12 characters"; fi
+    ADMIN_PASSWORD=$pw
+  fi
+  if [ "$resuming" -eq 0 ]; then
+    if ! answer LIBREOFFICE >/dev/null && interactive; then
+      say ""
+      say "LibreOffice lets the OCR endpoints read Office documents (DOCX, PPTX, XLSX,"
+      say "DOC, PPT, XLS) by laying them out into pages. Without it the image is much"
+      say "smaller, and Office uploads are refused with a request for a PDF."
+    fi
+    lo=$(ask LIBREOFFICE "Include LibreOffice? (yes/no)" yes)
+    if is_yes "$lo"; then LIBREOFFICE=true; else LIBREOFFICE=false; fi
+    PROJECT=$(default_project)
+  fi
+
+  preflight "$DATA_DIR" "$HOST" 0
+
+  say ""
+  if [ "$resuming" -eq 0 ] && [ -f "$ENV_FILE" ]; then
+    # A .env no stack has used (detection found none): kept, not merged, since
+    # copied example values would win over the answers.
+    local saved
+    saved="$CONFIG_BACKUPS/$(date '+%Y%m%d-%H%M%S')-install"
+    mkdir -p "$CONFIG_BACKUPS" && chmod 700 "$CONFIG_BACKUPS"
+    mkdir -m 700 "$saved"
+    cp -p "$ENV_FILE" "$saved/env"
+    warn "the existing .env was saved as $saved/env; a new one replaces it"
+  fi
+  printf 'Writing .env... ' >&3
+  OLD_KEYS=
+  [ "$resuming" -eq 0 ] || load_existing   # keeps the passwords the databases were created with
+  resolve_settings
+  write_env
+  say "done"
+  if [ "$resuming" -eq 0 ] || [ ! -s "$SSL_DIR/fullchain.crt" ] || [ ! -s "$SSL_DIR/server.key" ]; then
+    install_certificate "$cert" "$key"
+  fi
+  RESUME=install
+  write_state install "$(repo_version)"
+  run_step "Creating the data directories under $DATA_DIR" as_root mkdir -p \
+    "$DATA_DIR/artifacts" "$DATA_DIR/chat_files" "$DATA_DIR/video" "$DATA_DIR/mesh" "$DATA_DIR/logs" \
+    "$DATA_DIR/mariadb" "$DATA_DIR/archive-db"
+  ensure_backups_dir
+  build_app
+  check_config
+  pull_images
+  start_databases
+  migrate
+  [ -s "$KEY_FILE" ] || create_admin
+  start_all
+  RESUME=
+  write_state install "$(repo_version)"
+  verify
+  summary install
+}
+
+# --- adopt ------------------------------------------------------------------------------
+
+mount_source() {  # service target -> "volume:<name>", a path, or nothing
+  local cid
+  cid=$(compose ps -a -q "$1" 2>/dev/null | head -n 1)
+  [ -n "$cid" ] || return 1
+  $DOCKER inspect --format '{{range .Mounts}}{{.Destination}}|{{if eq .Type "volume"}}volume:{{.Name}}{{else}}{{.Source}}{{end}}{{"\n"}}{{end}}' "$cid" 2>/dev/null \
+    | awk -F'|' -v t="$2" '$1 == t {print $2}'
+}
+
+do_adopt() {
+  case "$EXISTING_FILES" in
+    ''|*"$COMPOSE_NAME"*) ;;
+    *) die "$EXIT_REFUSED" "the MindRouter containers here were started from $EXISTING_FILES
+not from $COMPOSE_NAME. The installer manages only the production stack in
+$COMPOSE_NAME, so it leaves this install alone. Nothing was changed." ;;
+  esac
+  PROJECT=$EXISTING_PROJECT
+  OLD_KEYS=
+  load_existing
+  hasv MRO MYSQL_PASSWORD || die "$EXIT_REFUSED" "no MYSQL_PASSWORD in .env or .env.prod; the databases already have one, so it cannot be generated"
+  hasv MRO REDIS_PASSWORD || die "$EXIT_REFUSED" "no REDIS_PASSWORD in .env; add the one the stack uses"
+  local url art
+  url=$(unquote "$(getv MRO APP_BASE_URL)")
+  HOST=${url#https://}; HOST=${HOST#http://}; HOST=${HOST%%/*}; HOST=${HOST%%:*}
+  valid_hostname "$HOST" || HOST=$(ask HOSTNAME "Public hostname" "$(hostname -f 2>/dev/null || hostname)")
+  valid_hostname "$HOST" || die "$EXIT_USAGE" "'$HOST' is not a usable public hostname"
+  if ! hasv MRO INSTALL_LIBREOFFICE || is_yes "$(unquote "$(getv MRO INSTALL_LIBREOFFICE)")"; then LIBREOFFICE=true; else LIBREOFFICE=false; fi
+  [ -s "$SSL_DIR/fullchain.crt" ] && [ -s "$SSL_DIR/server.key" ] || die "$EXIT_REFUSED" "no certificate in nginx/ssl/ (fullchain.crt and server.key)"
+  local issuer subject
+  issuer=$(openssl x509 -in "$SSL_DIR/fullchain.crt" -noout -issuer 2>/dev/null | sed 's/^issuer=//')
+  subject=$(openssl x509 -in "$SSL_DIR/fullchain.crt" -noout -subject 2>/dev/null | sed 's/^subject=//')
+  if [ -n "$issuer" ] && [ "$issuer" = "$subject" ]; then CERT_KIND=self-signed; else CERT_KIND=provided; fi
+  art=$(unquote "$(getv MRO ARTIFACT_HOST_PATH)")
+  DATA_DIR=$(dirname "${art:-/opt/mindrouter/artifacts}")
+
+  preflight "$DATA_DIR" "$HOST" 0
+
+  # Where the data is mounted today. Settings that were never written down
+  # are recorded as the directories in use, so nothing moves.
+  local svc target var def cur expected problems='' copy='' app_cid
+  app_cid=$(compose ps -a -q app 2>/dev/null | head -n 1)
+  while read -r svc target var def; do
+    cur=$(mount_source "$svc" "$target" || true)
+    if hasv MRO "$var"; then expected=$(unquote "$(getv MRO "$var")"); else expected=$def; fi
+    [ "${expected#volume:}" = "$expected" ] || expected="volume:${PROJECT}_${expected#volume:}"
+    if [ -z "$cur" ]; then
+      if [ "$svc" = app ]; then
+        [ -z "$app_cid" ] || copy="$copy $target=$expected"
+        hasv MRO "$var" || { setv MRO "$var" "$expected"; OLD_KEYS="$OLD_KEYS $var"; }
+      elif [ "${expected#volume:}" = "$expected" ] && $DOCKER volume ls -q 2>/dev/null | grep -qx "${PROJECT}_${def#volume:}"; then
+        problems="$problems\n  $svc would use $expected, but its data is in the volume ${PROJECT}_${def#volume:}"
+      fi
+    elif [ "$cur" = "$expected" ]; then
+      if [ "${cur#volume:}" = "$cur" ] && ! hasv MRO "$var"; then setv MRO "$var" "$cur"; OLD_KEYS="$OLD_KEYS $var"; fi
+    elif [ "${cur#volume:}" = "$cur" ] && ! hasv MRO "$var"; then
+      setv MRO "$var" "$cur"; OLD_KEYS="$OLD_KEYS $var"
+    else
+      problems="$problems\n  $svc $target is ${cur#volume:} today, but the settings would make it ${expected#volume:}"
+    fi
+  done <<EOF
+$(mount_table)
+EOF
+  [ -z "$problems" ] || die "$EXIT_REFUSED" "taking over would move data:$(printf '%b' "$problems")
+Fix .env first (deploy/DEPLOYMENT.md, \"Upgrading an install from before 2.9.124\"). Nothing was changed."
+  art=$(getv MRO ARTIFACT_HOST_PATH)
+  DATA_DIR=$(dirname "$art")
+
+  local old_db new_db
+  old_db=$(image_of_running mariadb || true)
+  new_db=$(compose config --images mariadb 2>/dev/null | head -n 1 || true)
+
+  say ""
+  say "Found a MindRouter install made without this installer:$(printf '%s' "$EXISTING_WHY" | tr ';' ',' | sed 's/,$//')."
+  say "Taking it over keeps every password, setting and file where it is. It backs up"
+  say "the settings files and both databases, then upgrades in place to the code"
+  say "checked out here ($(repo_version)). The app is down for a few minutes."
+  if [ -n "$old_db" ] && [ -n "$new_db" ] && [ "$old_db" != "$new_db" ]; then
+    say "MariaDB is upgraded too, $old_db -> $new_db. To keep $old_db for now, stop"
+    say "here and add MARIADB_IMAGE_TAG=${old_db#*:} to .env (deploy/DEPLOYMENT.md, \"Upgrading MariaDB\")."
+  fi
+  [ -z "$copy" ] || say "Videos and meshes inside the app container are copied out to the data directory."
+  confirm "Take over this install?" || die "$EXIT_REFUSED" "not taken over. Nothing was changed. (Non-interactive: pass --yes.)"
+
+  # Back up the settings files, then write the merged .env.
+  local cfg
+  cfg="$CONFIG_BACKUPS/$(date '+%Y%m%d-%H%M%S')-adopt"
+  mkdir -p "$CONFIG_BACKUPS" && chmod 700 "$CONFIG_BACKUPS"
+  mkdir -m 700 "$cfg"
+  [ ! -f "$ENV_FILE" ] || cp -p "$ENV_FILE" "$cfg/env"
+  [ ! -f "$LEGACY_ENV_FILE" ] || cp -p "$LEGACY_ENV_FILE" "$cfg/env.prod"
+  ok "settings files backed up to $cfg"
+  ADOPTED=yes
+  resolve_settings
+  write_env
+  [ ! -f "$LEGACY_ENV_FILE" ] || mv "$LEGACY_ENV_FILE" "$cfg/env.prod.merged"
+  ok ".env written$([ ! -f "$cfg/env.prod" ] || echo ", with the settings from .env.prod (moved to $cfg)")"
+
+  # Videos and meshes lived inside the app container before 2.9.124.
+  local item path
+  for item in $copy; do
+    target=${item%%=*}; path=${item#*=}
+    as_root mkdir -p "$path"
+    # shellcheck disable=SC2086  # $DOCKER may be "sudo docker"
+    run_step "Copying $target out of the app container to $path" as_root $DOCKER cp "$app_cid:$target/." "$path/"
+    as_root chown -R 1000:1000 "$path"
+  done
+
+  BACKUP_DIR=$(new_backup_dir adopt)
+  cp -p "$ENV_FILE" "$BACKUP_DIR/env"
+  [ ! -f "$cfg/env.prod" ] || cp -p "$cfg/env.prod" "$BACKUP_DIR/env.prod"
+  git -C "$REPO_DIR" rev-parse HEAD >"$BACKUP_DIR/commit" 2>/dev/null || true
+  RESUME=adopt
+  write_state adopt "$(repo_version)"
+  apply_upgrade adopt
+}
+
+# --- upgrade ----------------------------------------------------------------------------
+
+load_state_answers() {
+  HOST=$(state_get HOSTNAME)
+  DATA_DIR=$(state_get DATA_DIR)
+  CERT_KIND=$(state_get CERTIFICATE)
+  LIBREOFFICE=$(unquote "$(env_get "$ENV_FILE" INSTALL_LIBREOFFICE 2>/dev/null || state_get LIBREOFFICE)")
+  if is_yes "$LIBREOFFICE"; then LIBREOFFICE=true; else LIBREOFFICE=false; fi
+  PROJECT=$(unquote "$(env_get "$ENV_FILE" COMPOSE_PROJECT_NAME 2>/dev/null || state_get COMPOSE_PROJECT_NAME)")
+  [ -n "$PROJECT" ] || PROJECT=$(default_project)
+  ADOPTED=$(state_get ADOPTED)
+  [ -f "$ENV_FILE" ] || die "$EXIT_REFUSED" ".install-state exists but .env does not; restore .env from your backup"
+}
+
+newest_tag() {
+  local t best=
+  for t in $(git -C "$REPO_DIR" tag -l 'v[0-9]*'); do
+    [[ $t =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+    if [ -z "$best" ] || ver_ge "${t#v}" "${best#v}"; then best=$t; fi
+  done
+  printf '%s' "$best"
+}
+
+# The git ref to upgrade to: a tag, else a branch on origin, else a commit.
+resolve_ref() {  # ref -> full ref
+  if git -C "$REPO_DIR" rev-parse -q --verify "refs/tags/$1^{commit}" >/dev/null; then printf 'refs/tags/%s' "$1"
+  elif git -C "$REPO_DIR" rev-parse -q --verify "refs/remotes/origin/$1^{commit}" >/dev/null; then printf 'refs/remotes/origin/%s' "$1"
+  elif git -C "$REPO_DIR" rev-parse -q --verify "$1^{commit}" >/dev/null; then printf '%s' "$1"
+  else return 1; fi
+}
+
+do_upgrade() {
+  load_state_answers
+  local current target ref full old_commit new_commit
+  current=$(repo_version)
+  preflight "$DATA_DIR" "" 1
+  say ""
+  run_step "Fetching releases" git -C "$REPO_DIR" fetch --tags --force origin
+  ref=${REF:-$(newest_tag)}
+  if [ -z "$REF" ] && { [ -z "$ref" ] || ver_ge "$current" "${ref#v}"; }; then
+    # A plain run moves only forward, to a release newer than this one.
+    say "No release newer than $current (newest: ${ref:-none}). Checking the install."
+    verify
+    summary status
+    return
+  fi
+  full=$(resolve_ref "$ref") || die "$EXIT_USAGE" "no such release, branch or commit: $ref"
+  target=$(repo_version "$full")
+  old_commit=$(git -C "$REPO_DIR" rev-parse HEAD)
+  new_commit=$(git -C "$REPO_DIR" rev-parse "$full^{commit}")
+  if [ "$old_commit" = "$new_commit" ]; then
+    say "Already at $current ($ref). Checking the install."
+    verify
+    summary status
+    return
+  fi
+  ver_ge "$target" "$current" || die "$EXIT_REFUSED" "$ref is $target, older than the installed $current; the installer does not downgrade"
+  git -C "$REPO_DIR" cat-file -e "$new_commit:install.sh" 2>/dev/null || die "$EXIT_REFUSED" "$ref has no install.sh"
+  say "Upgrading $current -> $target ($ref)."
+
+  BACKUP_DIR=$(new_backup_dir "upgrade-from-$current")
+  cp -p "$ENV_FILE" "$BACKUP_DIR/env"
+  [ ! -f "$LEGACY_ENV_FILE" ] || cp -p "$LEGACY_ENV_FILE" "$BACKUP_DIR/env.prod"
+  cp -p "$STATE_FILE" "$BACKUP_DIR/install-state"
+  printf '%s\n' "$old_commit" >"$BACKUP_DIR/commit"
+  if $DOCKER image inspect "$PROJECT-app" >/dev/null 2>&1; then
+    # shellcheck disable=SC2086  # $DOCKER may be "sudo docker"
+    run_step "Keeping the current image as $PROJECT-app:$current-rollback" $DOCKER image tag "$PROJECT-app" "$PROJECT-app:$current-rollback"
+  fi
+  RESUME=upgrade FROM_VERSION=$current RESUME_COMMIT=$new_commit
+  write_state upgrade "$current"
+  run_step "Checking out $ref" git -C "$REPO_DIR" checkout --quiet "$new_commit"
+
+  # The new release finishes with its own installer, which knows the
+  # settings that release added.
+  local next
+  next=(--upgrade-continue --from "$current" --backup-dir "$BACKUP_DIR" --no-banner)
+  [ "$NONINTERACTIVE" -eq 0 ] || next+=(--non-interactive)
+  [ -z "$ANSWERS_FILE" ] || next+=(--answers "$ANSWERS_FILE")
+  [ "$JSON" -eq 0 ] || next+=(--json)
+  [ "$ASSUME_YES" -eq 0 ] || next+=(--yes)
+  [ "$SKIP_BACKUP" -eq 0 ] || next+=(--skip-backup)
+  exec "$REPO_DIR/install.sh" "${next[@]}"
+}
+
+continue_upgrade() {
+  load_state_answers
+  RESUME=upgrade
+  RESUME_COMMIT=$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true)
+  [ -n "$FROM_VERSION" ] || FROM_VERSION=$(state_get RESUME_FROM)
+  [ -n "$BACKUP_DIR" ] || BACKUP_DIR=$(state_get RESUME_BACKUP_DIR)
+  [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ] || die "$EXIT_FAILED" "the upgrade's backup directory ${BACKUP_DIR:-(none)} is missing"
+  add_new_settings
+  apply_upgrade upgrade
+}
+
+# Carries on with a run that stopped before it finished (the state says which).
+resume_run() {
+  local what
+  what=$(state_get RESUME)
+  FROM_VERSION=$(state_get RESUME_FROM)
+  BACKUP_DIR=$(state_get RESUME_BACKUP_DIR)
+  case "$what" in
+    install) do_install resume ;;
+    adopt)
+      load_state_answers
+      say "Carrying on with taking over this install, which stopped before it finished."
+      preflight "$DATA_DIR" "$HOST" 0
+      RESUME=adopt
+      apply_upgrade adopt ;;
+    upgrade)
+      local head
+      head=$(git -C "$REPO_DIR" rev-parse HEAD)
+      [ "$head" = "$(state_get RESUME_COMMIT)" ] || die "$EXIT_REFUSED" "an upgrade from $FROM_VERSION stopped before it finished, and the checkout has moved since. Check out $(state_get RESUME_COMMIT) to finish it, or put back the previous release ($BACKUP_DIR has its commit and settings)."
+      say "Carrying on with the upgrade from $FROM_VERSION, which stopped before it finished."
+      preflight "$DATA_DIR" "" 0
+      continue_upgrade ;;
+    *) die "$EXIT_FAILED" ".install-state has RESUME=$what, which this installer does not know" ;;
+  esac
+}
+
+apply_upgrade() {  # mode
+  build_app
+  check_config
+  backup_databases "$BACKUP_DIR"
+  pull_images
+  start_databases
+  migrate
+  start_all
+  RESUME=
+  write_state "$1" "$(repo_version)"
+  verify
+  summary "$1"
+  if [ "$JSON" -eq 0 ] && [ -n "$FROM_VERSION" ]; then
+    rollback_note "$FROM_VERSION" "$BACKUP_DIR" "$(cat "$BACKUP_DIR/commit" 2>/dev/null || echo '<previous commit>')"
+  fi
+}
+
+# --- reconfigure and status -------------------------------------------------------------
+
+do_reconfigure() {
+  load_state_answers
+  local cert='' key='' lo old_lo=$LIBREOFFICE new_host
+  say "Reconfigure: press Enter to keep the current value."
+  new_host=$(ask HOSTNAME "Public hostname" "$HOST")
+  valid_hostname "$new_host" || die "$EXIT_USAGE" "'$new_host' is not a usable public hostname"
+  cert=$(abspath "$(ask TLS_CERT "New TLS certificate (blank = keep the current one$([ "$new_host" = "$HOST" ] || [ "$CERT_KIND" != self-signed ] || echo '; a new self-signed one is made for the new name'))" "")")
+  [ -z "$cert" ] || key=$(abspath "$(ask TLS_KEY "Its private key" "")")
+  lo=$(ask LIBREOFFICE "Include LibreOffice? (yes/no)" "$([ "$LIBREOFFICE" = true ] && echo yes || echo no)")
+  if is_yes "$lo"; then LIBREOFFICE=true; else LIBREOFFICE=false; fi
+  preflight "$DATA_DIR" "$new_host" 0
+  say ""
+  if [ "$new_host" != "$HOST" ]; then
+    HOST=$new_host
+    env_set "$ENV_FILE" APP_BASE_URL "$(derive url)"
+    env_set "$ENV_FILE" CORS_ORIGINS "$(derive cors)"
+    env_set "$ENV_FILE" AZURE_AD_REDIRECT_URI "$(derive azure_redirect)"
+    ok "hostname set to $HOST (update single sign-on redirect URIs at your identity provider, if you use it)"
+    if [ -z "$cert" ] && [ "$CERT_KIND" = self-signed ]; then install_certificate "" ""; fi
+    if [ -z "$cert" ] && [ "$CERT_KIND" != self-signed ]; then warn "the current certificate may not name $HOST; give a new one with --reconfigure"; fi
+  fi
+  [ -z "$cert" ] || install_certificate "$cert" "$key"
+  env_set "$ENV_FILE" INSTALL_LIBREOFFICE "$LIBREOFFICE"
+  [ "$LIBREOFFICE" = "$old_lo" ] || build_app
+  check_config
+  start_all
+  run_step "Restarting nginx" compose restart nginx
+  RESUME=
+  write_state reconfigure "$(repo_version)"
+  verify
+  summary reconfigure
+}
+
+do_status() {
+  [ -f "$STATE_FILE" ] || die "$EXIT_USAGE" "MindRouter was not installed with this installer here (no .install-state)"
+  load_state_answers
+  local svc states='' version
+  for svc in nginx app mariadb mariadb-archive redis; do states="$states $svc=$(health "$svc")"; done
+  version=$(compose exec -T app python -c 'from backend.app.settings import get_settings; print(get_settings().app_version)' 2>/dev/null | tr -d '\r' | tail -n 1 || true)
+  if [ "$JSON" -eq 1 ]; then
+    printf '{"installed_version": %s, "running_version": %s, "url": %s, "libreoffice": %s, "certificate": %s, "data_dir": %s, "updated_at": %s, "services": {' \
+      "$(json_str "$(state_get INSTALLED_VERSION)")" "$(json_str "${version:-unknown}")" "$(json_str "https://$HOST")" \
+      "$([ "$LIBREOFFICE" = true ] && echo true || echo false)" "$(json_str "$CERT_KIND")" "$(json_str "$DATA_DIR")" "$(json_str "$(state_get UPDATED_AT)")"
+    local first=1 kv
+    for kv in $states; do
+      [ $first -eq 1 ] || printf ', '
+      printf '%s: %s' "$(json_str "${kv%%=*}")" "$(json_str "${kv#*=}")"
+      first=0
+    done
+    printf '}}\n'
+    return
+  fi
+  say "MindRouter at https://$HOST"
+  say "  Installed:    $(state_get INSTALLED_VERSION) (last run: $(state_get LAST_RUN), $(state_get UPDATED_AT))"
+  say "  Running:      ${version:-not running}"
+  say "  LibreOffice:  $([ "$LIBREOFFICE" = true ] && echo included || echo 'not included')"
+  say "  Certificate:  $CERT_KIND"
+  say "  Data:         $DATA_DIR"
+  say "  Services:    $states"
+}
+
+# --- main -------------------------------------------------------------------------------
+
+show_banner() {
+  [ "$NO_BANNER" -eq 0 ] && [ "$JSON" -eq 0 ] && [ -t 1 ] || { say "MindRouter installer $(repo_version)"; return 0; }
+  [ -r "$REPO_DIR/deploy/install/banner.sh" ] || { say "MindRouter installer $(repo_version)"; return 0; }
+  ( set +eu; MR_VERSION=$(repo_version); . "$REPO_DIR/deploy/install/banner.sh"; mr_banner ) || true
+}
+
+main() {
+  parse_args "$@"
+  cd "$REPO_DIR"
+  [ -f "$EXAMPLE_FILE" ] && [ -f "$REPO_DIR/$COMPOSE_NAME" ] || die "$EXIT_USAGE" "run this from a MindRouter checkout"
+  if [ "$NONINTERACTIVE" -eq 0 ] && [ ! -t 0 ] && [ "$MODE" != status ] && [ "$UPGRADE_CONTINUE" -eq 0 ]; then
+    die "$EXIT_USAGE" "no terminal to ask on; use --non-interactive with --answers (docs/installer.md)"
+  fi
+  (umask 077 && : >>"$LOG_FILE_PATH")
+  log "=== install.sh $(repo_version) $*"
+  trap 'printf "\nInterrupted. Run ./install.sh again to carry on; details in %s\n" "$LOG_FILE_PATH" >&2; exit 130' INT TERM
+  command -v docker >/dev/null 2>&1 && pick_docker || true
+
+  if [ "$UPGRADE_CONTINUE" -eq 1 ]; then
+    continue_upgrade
+  else
+    case "$MODE" in
+      status) do_status ;;
+      reconfigure)
+        [ -f "$STATE_FILE" ] || die "$EXIT_USAGE" "nothing to reconfigure: MindRouter was not installed with this installer here"
+        [ -z "$(state_get RESUME)" ] || die "$EXIT_REFUSED" "the last run did not finish; run ./install.sh to carry on with it first"
+        show_banner; do_reconfigure ;;
+      auto)
+        show_banner
+        if [ -f "$STATE_FILE" ] && [ -n "$(state_get RESUME)" ]; then resume_run
+        elif [ -f "$STATE_FILE" ]; then do_upgrade
+        else
+          preflight_basics
+          if detect_existing; then do_adopt; else do_install; fi
+        fi ;;
+    esac
+  fi
+  [ "$VERIFY_FAILED" -eq 0 ] || exit "$EXIT_VERIFY"
+}
+
+# Everything above is only definitions, so a checkout that replaces this
+# file during an upgrade cannot change what is running.
+if [ "${MR_INSTALL_SOURCED:-0}" != 1 ]; then
+  main "$@"
+  exit 0
+fi

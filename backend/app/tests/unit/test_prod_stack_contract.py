@@ -110,7 +110,8 @@ def test_every_example_key_is_read_by_something():
     keys = re.findall(r"^#?([A-Z][A-Z0-9_]*)=", EXAMPLE, re.M)
     unread = [
         k for k in keys
-        if k not in fields and k not in COMPOSE_VARS and k not in image_vars and k != "COMPOSE_FILE"
+        if k not in fields and k not in COMPOSE_VARS and k not in image_vars
+        and k not in {"COMPOSE_FILE", "COMPOSE_PROJECT_NAME"}
     ]
     assert not unread, f"keys nothing reads: {unread}"
 

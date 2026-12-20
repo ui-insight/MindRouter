@@ -59,7 +59,19 @@ Interactive API docs are also available at `/docs` (Swagger UI) and `/redoc` (Re
 - Docker and Docker Compose
 - Python 3.11+ (for local development)
 
-### Running with Docker Compose
+### Installing on a server
+
+On a Linux host with Docker, the installer sets up the production stack (TLS, MariaDB, Redis), creates the first admin and checks the result. It asks five questions: the hostname, a certificate (or a self-signed one), the data directory, the admin password, and whether to include LibreOffice:
+
+```bash
+git clone https://github.com/ui-insight/MindRouter.git
+cd MindRouter
+./install.sh
+```
+
+Run it again later to upgrade to a newer release. [docs/installer.md](docs/installer.md) covers what it does, unattended installs and taking over an existing install; [deploy/DEPLOYMENT.md](deploy/DEPLOYMENT.md) has the same steps by hand.
+
+### Running with Docker Compose (development)
 
 ```bash
 # Copy environment template
@@ -108,7 +120,7 @@ What changes without LibreOffice:
 | Everything else | Yes | Yes |
 | Image size | Larger | Smaller (LibreOffice is the largest optional part) |
 
-For many installations this is a worthwhile trade: users can still OCR an Office document by exporting it to PDF first. The admin OCR page (`/admin/ocr-config`) and the app's startup log (`ocr_office_documents`) show whether the running image has LibreOffice. The value must be `true` or `false`; anything else fails the build. Switching later only takes a rebuild.
+For many installations this is a worthwhile trade: users can still OCR an Office document by exporting it to PDF first. The installer asks about it, and `./install.sh --reconfigure` changes the answer later. The admin OCR page (`/admin/ocr-config`) and the app's startup log (`ocr_office_documents`) show whether the running image has LibreOffice. The value must be `true` or `false`; anything else fails the build. Switching later only takes a rebuild.
 
 ### API Access
 
