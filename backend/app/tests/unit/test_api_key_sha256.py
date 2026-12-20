@@ -487,6 +487,7 @@ class TestSourceContracts:
             "api/admin_api.py",
             "api/apps_api.py",
             "dashboard/apps_routes.py",
+            "bootstrap/first_admin.py",
         ],
     )
     def test_callers_store_both_columns(self, rel_path):
@@ -505,7 +506,7 @@ class TestSourceContracts:
         callers.discard("scripts/seed_dev_data.py")
         assert callers == {
             "dashboard/routes.py", "api/admin_api.py", "api/apps_api.py",
-            "dashboard/apps_routes.py",
+            "dashboard/apps_routes.py", "bootstrap/first_admin.py",
         }, (
             f"generate_api_key() callers changed: {sorted(callers)} — update the "
             "parametrize list above so each new caller is checked."

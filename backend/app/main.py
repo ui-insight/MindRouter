@@ -435,6 +435,25 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     if get_settings().run_migrations:
         await _run_migrations()
 
+    # Say whether the schema matches this release before anything queries it:
+    # an unmigrated database otherwise fails later with an unrelated-looking
+    # error ("Table 'backends' doesn't exist", an unknown column). Logged, not
+    # fatal: /readyz reports it too.
+    from backend.app.db.schema_version import check_schema
+    _schema = await check_schema()
+    _schema_fields = {
+        "state": _schema.state,
+        "database": list(_schema.database),
+        "expected": list(_schema.expected),
+        "note": _schema.message(),
+    }
+    if _schema.ok:
+        logger.info("schema_current", revision=",".join(_schema.expected))
+    elif _schema.state == "unknown":
+        logger.warning("schema_check_failed", error=_schema.error, **_schema_fields)
+    else:
+        logger.error(f"schema_{_schema.state}", pending=_schema.pending, **_schema_fields)
+
     # Initialize components
     await init_registry()
     await init_scheduler()

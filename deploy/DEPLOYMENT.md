@@ -189,13 +189,17 @@ cd /opt/mindrouter
 # 1. Build the app image (with or without LibreOffice, as chosen in Step 3)
 docker compose -f docker-compose.prod.yml build
 
-# 2. Start the databases and Redis, and wait until they are healthy
+# 2. Check the configuration, before anything starts (--no-deps: no database
+#    needed). Fix every ERROR it lists and run it again.
+docker compose -f docker-compose.prod.yml run --rm --no-deps app python -m backend.app.bootstrap check
+
+# 3. Start the databases and Redis, and wait until they are healthy
 docker compose -f docker-compose.prod.yml up -d --wait mariadb mariadb-archive redis
 
-# 3. Create the schema (a one-off app container, removed afterwards)
+# 4. Create the schema (a one-off app container, removed afterwards)
 docker compose -f docker-compose.prod.yml run --rm app alembic upgrade head
 
-# 4. Start everything else
+# 5. Start everything else
 docker compose -f docker-compose.prod.yml up -d
 
 # Check status: every service should be running and healthy, except
@@ -206,7 +210,9 @@ docker compose -f docker-compose.prod.yml ps
 docker compose -f docker-compose.prod.yml logs -f app
 ```
 
-**Alternative to step 3:** let the app migrate itself on first boot, with `RUN_MIGRATIONS=1 docker compose -f docker-compose.prod.yml up -d` in place of steps 3 and 4. It runs `alembic upgrade head` inside the app before anything reads the schema, and concurrent workers wait on a database lock so only one applies it. The one-off container remains the recommendation, because a failed migration there is a plain command failure instead of an app that will not start. `RUN_MIGRATIONS` is read from the shell or `.env` (blank means `false`), never from `.env.prod`; if you put it in `.env`, remove it once the schema is at head.
+The configuration check (step 2) reads `.env` the way the app does and reports, without printing any values: example secrets still in place, a `SECRET_KEY` the app would refuse, an `APP_BASE_URL` that is empty, has a path or still names the example host, database URLs whose user, password or database disagree with `MYSQL_*`, a Redis URL whose password differs from `REDIS_PASSWORD`, SSO redirect URIs on another origin, `SESSION_COOKIE_SAMESITE=strict` with SSO, values that are not valid at all (such as a boolean set to `maybe`), and as warnings, a missing `ARCHIVE_DATABASE_URL` or `DEBUG=true`. It exits with status 1 when it finds an error. Run it again after any change to `.env`.
+
+**Alternative to step 4:** let the app migrate itself on first boot, with `RUN_MIGRATIONS=1 docker compose -f docker-compose.prod.yml up -d` in place of steps 4 and 5. It runs `alembic upgrade head` inside the app before anything reads the schema, and concurrent workers wait on a database lock so only one applies it. The one-off container remains the recommendation, because a failed migration there is a plain command failure instead of an app that will not start. `RUN_MIGRATIONS` is read from the shell or `.env` (blank means `false`), never from `.env.prod`; if you put it in `.env`, remove it once the schema is at head.
 
 ### Check: with or without LibreOffice
 
@@ -226,43 +232,53 @@ institution name used as the SSO button label, and **Admin → Groups**, which
 must contain any group you name in an SSO `*_DEFAULT_GROUP` variable. Treat this
 step as required, not optional.
 
-The bootstrap tool is `scripts/seed_dev_data.py`. Its banner says
-"MindRouter Development Data Seeder", but it is the only first-admin path
-shipped, and it is safe to run in production **provided you set a password**.
-Read the password into the shell's environment first, so it never appears on a
-command line (where `ps` and your shell history would show it):
+Create it with the bootstrap command. At a terminal it asks for the password
+twice (at least 12 characters) and prints the new admin's API key:
 
 ```bash
-read -rs -p 'Admin password: ' ADMIN_PASSWORD; echo; export ADMIN_PASSWORD
-docker compose -f docker-compose.prod.yml exec -e ADMIN_PASSWORD \
-  app python scripts/seed_dev_data.py
+docker compose -f docker-compose.prod.yml exec app python -m backend.app.bootstrap admin
+```
+
+The key is printed once and cannot be shown again: put it in your password
+manager now. It starts with `mr2_` and authenticates the admin API
+(`Authorization: Bearer mr2_...`), which Step 9 uses to register nodes.
+
+To script it, pipe the password in and capture the key. Only the key goes to
+standard output; every message goes to standard error:
+
+```bash
+read -rs -p 'Admin password: ' ADMIN_PASSWORD; echo
+( umask 077
+  printf '%s\n' "$ADMIN_PASSWORD" | docker compose -f docker-compose.prod.yml exec -T app \
+    python -m backend.app.bootstrap admin > ~/mindrouter-admin-api-key )
 unset ADMIN_PASSWORD
 ```
 
+(`printf` is a shell builtin, so the password never appears on a command line,
+where `ps` and the shell history would show it.)
+
 What it creates:
 
-- The default groups if the migrations have not already created them.
-- Exactly **one** user: `admin` / `admin@mindrouter.local`, role `ADMIN`, in the `admin` group, with a quota row. It creates no other accounts.
-- One API key for that user, printed once as a single parseable line, `ADMIN_API_KEY=mr2_...`. Capture it now: it cannot be redisplayed.
+- One user, `admin` with the email `admin@mindrouter.local`, in the `admin`
+  group, with a quota. Choose others with `--username` and `--email`: use your
+  institutional email if you will later sign in with SSO as this account (see
+  below).
+- One API key for that user, named "Bootstrap key".
+- An entry in the admin audit log.
 
-Environment overrides it honors:
+It creates only the **first** admin. If any admin account already exists, or
+the name or email is taken, it changes nothing and exits with status 3, so it
+is safe to run twice; it never resets a password. It refuses to run (status 4)
+until the schema exists and is current (Step 7). `python -m
+backend.app.bootstrap --help` lists every exit status.
 
-| Variable | Effect |
-|----------|--------|
-| `ADMIN_PASSWORD` | Password for the admin account. **Defaults to `admin123` if unset**: never accept that default on an internet-reachable host. |
-| `ADMIN_API_KEY` | Use this exact key instead of minting a random one. **Must start with `mr2_`**: authentication rejects any other prefix before it even looks the key up, so a key without it would silently 401 forever. Since 2.9.8 the script refuses to run rather than store an unusable key. |
-| `MINT_ADMIN_KEY=1` | Issue an additional API key for an admin that already exists. |
-
-Two behaviors worth knowing before you run it:
-
-- **It is idempotent, and that cuts both ways.** If `admin` already exists the script leaves it untouched and exits without minting a key (unless `ADMIN_API_KEY` or `MINT_ADMIN_KEY` is set). `ADMIN_PASSWORD` therefore applies **only at creation**: it will not reset a forgotten password.
-- **The closing banner always prints `admin / admin123` verbatim**, even when you supplied `ADMIN_PASSWORD`. It is a hardcoded string, not a readback of what was set. Ignore it and use the password you passed.
+`scripts/seed_dev_data.py` is for development stacks only: it defaults to the
+password `admin123`.
 
 Then, immediately:
 
 1. Log in at `https://your-domain/login` as `admin`.
-2. Change the password from the account page.
-3. Set **Admin → Branding → Institution / organization name** if you plan to enable SSO: it is what the primary SSO button is labeled with.
+2. Set **Admin → Branding → Institution / organization name** if you plan to enable SSO: it is what the primary SSO button is labeled with.
 
 ### Making an SSO identity the admin
 
@@ -528,6 +544,10 @@ curl -fsS https://mindrouter.example.com/healthz
 # not archive_db_init_failed
 docker compose -f docker-compose.prod.yml logs app | grep archive_db_
 
+# Readiness: database and schema true (backends turns true once Step 9
+# registers a healthy backend)
+docker compose -f docker-compose.prod.yml exec app curl -fsS http://localhost:8000/readyz
+
 # Test OpenAI-compatible endpoint
 curl -X POST https://mindrouter.example.com/v1/chat/completions \
   -H "Authorization: Bearer your-api-key" \
@@ -648,18 +668,23 @@ git rev-parse HEAD > ../mindrouter-rollback-commit
 git fetch origin
 git checkout v2.9.124          # or: git checkout main && git pull --ff-only
 
-# 3. Build the new image (the running app is not touched)
+# 3. Build the new image (the running app is not touched), and check the
+#    configuration against it: a new release may check more
 docker compose -f docker-compose.prod.yml build app
+docker compose -f docker-compose.prod.yml run --rm --no-deps app python -m backend.app.bootstrap check
 
 # 4. Back up both databases (see Backup and Restore below)
 
-# 5. Migrate the schema in a one-off container
+# 5. Migrate the schema in a one-off container, and confirm it is current
 docker compose -f docker-compose.prod.yml run --rm app alembic upgrade head
+docker compose -f docker-compose.prod.yml run --rm app python -m backend.app.bootstrap schema
 
 # 6. Recreate what changed (nginx restarts with the app)
 docker compose -f docker-compose.prod.yml up -d
 docker compose -f docker-compose.prod.yml ps
 ```
+
+The schema command exits with status 0 when the database matches the new image, 1 when migrations are still pending (or there is no schema), 5 when a newer release migrated the database, and 6 when it cannot reach the database. The app runs the same check at startup and logs `schema_current`, or an error (`schema_behind`, `schema_missing`, `schema_ahead`) that names the revisions and the fix; `/readyz` reports it as `"schema": false`.
 
 Read the release notes before upgrading, and see [Upgrading an install from before 2.9.124](#upgrading-an-install-from-before-29124) when crossing that version.
 
@@ -751,7 +776,15 @@ docker compose -f docker-compose.prod.yml ps -a
 
 # Something else holding the ports nginx needs
 sudo ss -tlnp | grep -E ':(80|443)\b'
+
+# Is the database schema at this release's revision? (prints the fix if not)
+docker compose -f docker-compose.prod.yml run --rm app python -m backend.app.bootstrap schema
+
+# Is the configuration valid?
+docker compose -f docker-compose.prod.yml run --rm --no-deps app python -m backend.app.bootstrap check
 ```
+
+An app that logs `schema_missing` or `schema_behind` at startup, and then fails with an error such as "Table 'backends' doesn't exist" or "Unknown column", needs `alembic upgrade head` (Step 7, or step 5 of Update Application).
 
 ### Nginx 502 Bad Gateway
 ```bash
@@ -783,8 +816,9 @@ with create_engine(get_settings().database_url).connect() as c:
 
 - [ ] Changed every `CHANGE_THIS` value in `.env`, and `chmod 600 .env`
 - [ ] Generated unique SECRET_KEY
-- [ ] First admin seeded with a strong `ADMIN_PASSWORD` (**not** the built-in `admin123` default) and its password changed after first login
-- [ ] Admin API key printed by the seeder stored in a secret manager, not left in shell history or deploy logs
+- [ ] Configuration check (`python -m backend.app.bootstrap check`) reports no errors
+- [ ] First admin created with `python -m backend.app.bootstrap admin` and a strong password
+- [ ] Admin API key it printed stored in a secret manager, not left in shell history, deploy logs or a file on the server
 - [ ] `APP_BASE_URL` points at this deployment's own hostname (wrong values fail silently and break SSO)
 - [ ] SSL certificate installed and working, and renewing (Let's Encrypt)
 - [ ] Firewall configured (only 80/443 open)

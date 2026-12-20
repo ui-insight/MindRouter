@@ -151,11 +151,12 @@ env overrides: `ADMIN_PASSWORD` (admin password), `ADMIN_API_KEY` (use a
 supplied key instead of minting one), `MINT_ADMIN_KEY=1` (mint another key for
 an existing admin).
 
-!!! warning "Development credentials — not for production"
+!!! warning "Development credentials: not for production"
     `admin123` is a documented default and must never be left in place on a
-    reachable deployment. Seed production with
-    `ADMIN_PASSWORD='<strong secret>' python scripts/seed_dev_data.py`, then
-    change the password from the dashboard. This first admin is what lets you
+    reachable deployment. In production, create the first admin with
+    `python -m backend.app.bootstrap admin`, which asks for the password and
+    prints only the new API key (see [Install-time commands](#install-time-commands)
+    and `deploy/DEPLOYMENT.md`, Step 8). This first admin is what lets you
     reach Admin → Branding, SSO configuration, and node registration.
 
 ### Accessing the Application
@@ -947,7 +948,7 @@ These endpoints are unauthenticated and intended for monitoring infrastructure.
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | GET | `/healthz` | None | Liveness probe (always 200 if app is running) |
-| GET | `/readyz` | None | Readiness probe (checks DB + healthy backends) |
+| GET | `/readyz` | None | Readiness probe (checks the database, that its schema is at this release's revision, and healthy backends) |
 | GET | `/metrics` | None | Prometheus metrics (text format) |
 | GET | `/status` | None | Cluster status summary (JSON) |
 | GET | `/api/cluster/throughput` | None | Token throughput (last 10 seconds) |
@@ -965,7 +966,7 @@ These endpoints are unauthenticated and intended for monitoring infrastructure.
 ```json
 {
   "status": "ready",
-  "checks": {"database": true, "backends": true},
+  "checks": {"database": true, "schema": true, "backends": true},
   "timestamp": "2026-03-01T12:00:00+00:00"
 }
 ```
@@ -2508,6 +2509,18 @@ Consequences worth knowing:
 - Secrets belong only in the host `.env` (or a legacy `.env.prod`). Never commit them.
 
 > **Database migrations:** MindRouter uses Alembic for schema migrations. Run `alembic upgrade head` in a one-off app container before the new app starts (`docker compose run --rm app alembic upgrade head`; see `deploy/DEPLOYMENT.md`), or set `RUN_MIGRATIONS=1` to have the app apply them at startup before serving (concurrent workers wait on a database lock, so one applies them). When writing new migrations, note that MariaDB DDL is non-transactional -- a failed migration leaves partial state requiring manual cleanup. Always drop foreign key constraints before dropping their backing indexes (MariaDB error 1553).
+
+### Install-time commands
+
+`python -m backend.app.bootstrap` (2.9.125) has three commands, run in a one-off app container. Each exits non-zero on a problem, and `--help` lists the exit statuses.
+
+| Command | What it does |
+|---------|--------------|
+| `check` | Checks the configuration without a database (`run --rm --no-deps`): example secrets, a `SECRET_KEY` the app would refuse, the shape of `APP_BASE_URL`, database and Redis URLs that disagree with `MYSQL_*` / `REDIS_PASSWORD`, SSO redirect URIs on another origin, `SameSite=strict` with SSO, invalid values. Prints setting names, never values. `--json` for scripts |
+| `schema` | Says whether the database schema matches this release: `current` (exit 0), `behind` or `missing` (1, run `alembic upgrade head`), `ahead` (5, a newer release migrated it), unreachable (6). `--json` for scripts |
+| `admin` | Creates the first admin account (password read from the terminal or the first line of stdin, at least 12 characters), its quota and an API key, and prints only the key on stdout. Changes nothing and exits 3 if any admin exists. Replaces `scripts/seed_dev_data.py` for production |
+
+The app runs the schema check at startup (`schema_current`, or `schema_behind` / `schema_missing` / `schema_ahead` with the revisions and the fix) and in `/readyz`.
 
 ---
 
