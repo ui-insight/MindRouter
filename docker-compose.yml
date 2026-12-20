@@ -200,7 +200,13 @@ services:
     restart: unless-stopped
 
   mariadb:
-    image: mariadb:11.2
+    # Stays on 11.2 (end of life) by default because the maintainers'
+    # production runs this stack: changing the tag here would upgrade its
+    # databases at the next `up -d app`, which also recreates changed
+    # dependencies. That upgrade is a planned maintenance (deploy/DEPLOYMENT.md,
+    # "Upgrading MariaDB"). For a new development stack, set
+    # MARIADB_IMAGE_TAG=12.3 in .env, the version docker-compose.prod.yml uses.
+    image: mariadb:${MARIADB_IMAGE_TAG:-11.2}
     network_mode: host
     environment:
       - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:-root_password}
@@ -221,7 +227,7 @@ services:
     restart: unless-stopped
 
   mariadb-archive:
-    image: mariadb:11.2
+    image: mariadb:${MARIADB_IMAGE_TAG:-11.2}
     network_mode: host
     environment:
       - MYSQL_ROOT_PASSWORD=${MYSQL_ARCHIVE_ROOT_PASSWORD:-archive_root_password}

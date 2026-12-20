@@ -77,5 +77,5 @@ def downgrade() -> None:
             CONSTRAINT usage_ledger_ibfk_2 FOREIGN KEY (api_key_id) REFERENCES api_keys(id),
             CONSTRAINT usage_ledger_ibfk_3 FOREIGN KEY (request_id) REFERENCES requests(id),
             CONSTRAINT usage_ledger_ibfk_4 FOREIGN KEY (backend_id) REFERENCES backends(id)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """)
