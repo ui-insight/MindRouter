@@ -154,3 +154,12 @@ MindRouter-DLP-Effectiveness-and-Scalability.pdf
 MindRouter-DLP-Evaluation-2026-08-19.pdf
 MindRouter-DLP-OffHost-GPU-Architecture.pdf
 MindRouter-DLP-Fleet-Throughput.pdf
+
+# Production data directories, if kept inside the checkout (the stack
+# defaults to /opt/mindrouter/<name>, the reference checkout path)
+/chat_files/
+/video/
+/mesh/
+# TLS certificate and key for the production nginx (nginx/ssl/fullchain.crt,
+# nginx/ssl/server.key)
+nginx/ssl/

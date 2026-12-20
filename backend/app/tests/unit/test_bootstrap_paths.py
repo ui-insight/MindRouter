@@ -87,12 +87,11 @@ class TestRunMigrations:
         assert any(str(e).split("=")[0] == "RUN_MIGRATIONS" for e in entries), (
             "docker-compose.prod.yml must pass RUN_MIGRATIONS through"
         )
-        # Bare form: `environment:` beats `env_file:`, so a `${VAR:-false}`
-        # default here would clobber a value set in .env.prod.
-        assert "RUN_MIGRATIONS" in entries, (
-            "use the bare `- RUN_MIGRATIONS` form on the prod stack so it does "
-            "not override .env.prod"
-        )
+        # Interpolated from .env or the shell, as DEPLOYMENT.md documents
+        # (`RUN_MIGRATIONS=1 docker compose -f docker-compose.prod.yml up -d`).
+        # The bare `- RUN_MIGRATIONS` form read only the shell, so a value in
+        # .env never arrived; blank must mean false, not an empty string.
+        assert "RUN_MIGRATIONS=${RUN_MIGRATIONS:-false}" in entries
 
     def test_in_process_upgrade_does_not_reconfigure_logging(self):
         """alembic's env.py calls fileConfig(), which disables existing

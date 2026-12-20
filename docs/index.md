@@ -1339,7 +1339,7 @@ These names are only a starting point -- they are ordinary rows, and a deploymen
 
 Seeded groups get `api_key_expiry_days = 45` and `max_api_keys = 8` (the column defaults added by migration `020`); groups created afterwards through the admin UI or API get `max_api_keys = 16` from the model default.
 
-Group settings are editable through the admin UI or API. The per-role environment variables (e.g., `DEFAULT_TOKEN_BUDGET_STUDENT`, `SCHEDULER_WEIGHT_STAFF`) are **deprecated** and serve only as fallbacks for environments that have not migrated to database-driven groups.
+Group settings are editable through the admin UI or API. The per-role environment variables are **deprecated**: nothing reads `DEFAULT_TOKEN_BUDGET_*` or `DEFAULT_RPM_*` any more, and `SCHEDULER_WEIGHT_*` applies only to a user whose group has a scheduler weight of 0.
 
 > **Per-user weight override:** Admins can override an individual user's scheduler weight via the user detail page (`/admin/users/{id}`). When set, the user's `weight_override` takes precedence over their group's `scheduler_weight`. An empty or null `weight_override` means the user inherits the group default. This allows fine-grained fair-share tuning for specific users without changing group-wide settings.
 
@@ -1966,7 +1966,7 @@ The blog editor includes:
 
 ## Configuration Reference
 
-All settings are loaded from environment variables or `.env` / `.env.prod` files. Variable names are case-insensitive. Inside Docker, whether a variable actually reaches the process depends on which Compose file you run -- see [Docker Compose env var passthrough](#docker-compose-env-var-passthrough).
+All settings are loaded from environment variables (and from `.env` / `.env.prod` files in the working directory when run outside Docker). Variable names are case-insensitive. Under Docker Compose they come from the host `.env` next to the compose file, and whether a variable actually reaches the process depends on which Compose file you run -- see [Docker Compose env var passthrough](#docker-compose-env-var-passthrough).
 
 Per-model and per-feature runtime tunables (chat defaults, voice, video presets and quotas, branding, retention windows) are **not** environment variables -- they live as rows in the `app_config` table and are edited from the Admin Dashboard. See [Runtime AppConfig](#runtime-appconfig-database-driven).
 
@@ -1976,10 +1976,10 @@ Per-model and per-feature runtime tunables (chat defaults, voice, video presets 
 |----------|------|---------|-------------|
 | `APP_NAME` | str | `MindRouter` | Application name |
 | `APP_VERSION` | str | (from `pyproject.toml`) | Application version |
-| `APP_BASE_URL` | str | `https://your-domain.example.com` (placeholder -- **no usable default**) | Public HTTPS origin of *this* deployment, scheme + host, no trailing path. **Must be set per deployment.** SSO redirect URIs (Azure/Google/OIDC) and SAML `Destination`/`Recipient` validation are derived from it rather than from request headers, so a wrong value sends users to another host and fails as `redirect_uri_mismatch`. `docker-compose.yml` passes it through with an *empty* default (`${APP_BASE_URL:-}`), so leaving it out of `.env` reaches the app as an empty string and the code falls back to the request's own scheme and `Host` header |
+| `APP_BASE_URL` | str | `https://your-domain.example.com` (placeholder -- **no usable default**) | Public HTTPS origin of *this* deployment, scheme + host, no trailing path. **Must be set per deployment.** SSO redirect URIs (Azure/Google/OIDC) and SAML `Destination`/`Recipient` validation are derived from it rather than from request headers, so a wrong value sends users to another host and fails as `redirect_uri_mismatch`. `docker-compose.yml` passes it through with an *empty* default (`${APP_BASE_URL:-}`), so leaving it out of `.env` reaches the app as an empty string, and every SSO login is then refused with an error banner (`sso_app_base_url_missing` in the log); nothing is derived from request headers. Under `docker-compose.prod.yml` a key missing from `.env` means the placeholder above |
 | `MCP_STREAMABLE_ENABLED` | bool | `true` | Serve MCP (the Streamable HTTP transport) at `POST /mcp` from the main app. `false` turns MCP off entirely. The legacy HTTP+SSE transport (`/mcp/sse`) and its separate single-worker service were removed in 2.9.122; those paths answer `410 Gone` with directions to `POST /mcp`, and `MCP_SERVER_URL` is no longer read |
 | `MCP_STREAMABLE_JSON_RESPONSE` | bool | `false` | `false` returns each MCP reply SSE-framed inside the POST response (the spec default); `true` returns a single `application/json` body. Set `true` if a fronting proxy buffers the streamed reply |
-| `RUN_MIGRATIONS` | bool | `false` | When true, the app runs `alembic upgrade head` at startup before serving, so a fresh or unmigrated database does not crash-loop. Opt-in; run single-worker on first boot |
+| `RUN_MIGRATIONS` | bool | `false` | When true, the app runs `alembic upgrade head` at startup before serving, so a fresh or unmigrated database does not crash-loop. Opt-in; concurrent workers wait on a database lock, so one applies it. Under `docker-compose.prod.yml` it is read from `.env` or the shell (blank means `false`), never from `.env.prod` |
 | `DEBUG` | bool | `false` | Enable debug mode |
 | `RELOAD` | bool | `false` | Auto-reload on code changes (development) |
 | `MALLOC_ARENA_MAX` | int | `2` | glibc malloc arenas per process, read at process start (set in the image; compose passes it through to the app so `.env` can change it). glibc's default is 8 per CPU, and memory freed in a thread's arena is seldom returned to the OS; 2 limits how many copies of a busy moment's memory a worker can keep. `0` restores glibc's default. See docs/malloc-arena-deploy-notes.md |
@@ -2005,9 +2005,9 @@ Per-model and per-feature runtime tunables (chat defaults, voice, video presets 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `SECRET_KEY` | str | `dev-secret-key-...` | JWT/session signing key (**change in production**) |
-| `JWT_ALGORITHM` | str | `HS256` | JWT signing algorithm |
-| `JWT_EXPIRATION_HOURS` | int | `24` | JWT token lifetime |
-| `SESSION_COOKIE_NAME` | str | `mindrouter_session` | Session cookie name |
+| `JWT_ALGORITHM` | str | `HS256` | Not used: nothing reads it |
+| `JWT_EXPIRATION_HOURS` | int | `24` | Not used: nothing reads it |
+| `SESSION_COOKIE_NAME` | str | `mindrouter_session` | Not used: nothing reads it |
 | `SESSION_COOKIE_SECURE` | bool | `false` | HTTPS-only cookies |
 | `SESSION_COOKIE_HTTPONLY` | bool | `true` | JavaScript-inaccessible cookies |
 | `SESSION_COOKIE_SAMESITE` | str | `lax` | SameSite cookie policy |
@@ -2021,8 +2021,8 @@ MindRouter supports four SSO providers: **Azure AD / Entra ID**, **Google**, **g
 - **Any subset can be enabled simultaneously.** The login page renders **one button per enabled provider**, in this fixed order: Azure AD, SAML, generic OIDC, Google.
 - **Local username/password accounts are always available.** SSO never disables the local login form (it is collapsed behind a "Sign in with a local account" toggle when SSO buttons are present). With no provider configured, `/login` is just the local login form.
 - **Restart after any change.** Settings are process-level and `lru_cache`d per worker; OIDC discovery documents and SAML IdP metadata are cached in-process for 1 hour. Recreate the container (`docker compose up -d`) after editing any SSO variable.
-- **`APP_BASE_URL` must be your public HTTPS origin.** OIDC redirect URIs and the SAML `Destination`/`Recipient` checks are derived from it rather than from request headers; if it is left blank the code falls back to the request's own scheme and `Host` header -- and the two paths differ, since the OIDC driver honors `X-Forwarded-Proto` while the SAML adapter does not, so behind a TLS-terminating proxy a blank value yields `http://` SAML URLs. Keep it set.
-- **SSO variables must actually reach the container**, and how that works differs between the two shipped stacks: `docker-compose.yml` forwards only the variables named in its `environment:` block (all SSO variables are already listed there), while `docker-compose.prod.yml` uses `env_file: .env.prod` and forwards every key in that file. See [Docker Compose env var passthrough](#docker-compose-env-var-passthrough). Secrets belong in the host `.env` / `.env.prod`, never in the repository.
+- **`APP_BASE_URL` must be your public HTTPS origin.** OIDC redirect URIs and the SAML `Destination`/`Recipient` checks are built from it, never from request headers (which a client controls). If it is blank, every SSO login is refused with an error banner and `sso_app_base_url_missing` in the log. Keep it set.
+- **SSO variables must actually reach the container**, and how that works differs between the two shipped stacks: `docker-compose.yml` forwards only the variables named in its `environment:` block (all SSO variables are already listed there), while `docker-compose.prod.yml` hands every key in `.env` to the container (and in `.env.prod`, on installs from before 2.9.124). See [Docker Compose env var passthrough](#docker-compose-env-var-passthrough). Secrets belong in the host `.env`, never in the repository.
 - **Database:** migration `068` adds `users.sso_provider` and `users.sso_subject`. Run `alembic upgrade head` after upgrading.
 
 For step-by-step IdP-side setup (Azure portal, Google Cloud console, Okta/Keycloak, Shibboleth, CILogon registration), see **[sso-configuration.md](sso-configuration.md)**.
@@ -2186,7 +2186,7 @@ Colors, organization name, and logo selections are `branding.*` rows in `app_con
 
 ### Quotas (Deprecated)
 
-> **Note:** These per-role environment variables are **deprecated**. Use database-driven Groups instead (see [Groups](#groups)). These variables serve as fallbacks only.
+> **Note:** These per-role environment variables are **deprecated and not used**: nothing in the app reads them. Quotas and rate limits come from database-driven Groups (see [Groups](#groups)).
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
@@ -2300,8 +2300,8 @@ Colors, organization name, and logo selections are `branding.*` rows in `app_con
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `METRICS_ENABLED` | bool | `true` | Enable Prometheus metrics |
-| `METRICS_PREFIX` | str | `mindrouter` | Metrics name prefix |
+| `METRICS_ENABLED` | bool | `true` | Not used: `/metrics` is always served, without authentication |
+| `METRICS_PREFIX` | str | `mindrouter` | Not used: nothing reads it |
 | `OTEL_ENABLED` | bool | `false` | Enable OpenTelemetry |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | str | `None` | OpenTelemetry exporter endpoint |
 | `OTEL_SERVICE_NAME` | str | `mindrouter` | Value reported as `service.name` on exported traces |
@@ -2492,22 +2492,22 @@ For step-by-step production deployment instructions, see **[../deploy/DEPLOYMENT
 
 ### Docker Compose env var passthrough
 
-The repository ships **two different Compose stacks**, and they get their configuration in two different ways. `pydantic-settings` reads `.env` / `.env.prod` only from *inside* the container, and neither file is mounted into the image -- so how a variable reaches the process depends on which file you run:
+The repository ships **two different Compose stacks**, and they get their configuration in two different ways. `pydantic-settings` reads `.env` / `.env.prod` only from *inside* the container, and neither file is mounted into the image -- so how a variable reaches the process depends on which file you run. Both stacks are configured in the host `.env` next to the compose file:
 
 | | `docker-compose.yml` (development / host-network stack) | `docker-compose.prod.yml` (guide's production stack) |
 |---|---|---|
-| Mechanism | `environment:` block, one `- VAR=${VAR:-default}` line per variable | `env_file: - .env.prod` |
-| Passthrough | **Only variables explicitly listed** reach the container. Anything absent from the block is invisible to the app no matter what the host `.env` says | **Every key in `.env.prod`** reaches the container; no per-variable edit needed |
-| Adding a new setting | Add the setting to `settings.py` **and** add a matching `- NEW_VAR=${NEW_VAR:-}` line here | Add the key to `.env.prod` on the host |
+| Mechanism | `environment:` block, one `- VAR=${VAR:-default}` line per variable | `env_file:` `.env` (plus `.env.prod` when present, from installs before 2.9.124; `.env` wins when both set a key) |
+| Passthrough | **Only variables explicitly listed** reach the container. Anything absent from the block is invisible to the app no matter what the host `.env` says | **Every key in `.env`** reaches the container; no per-variable edit needed. Compose also reads `.env` for the `${...}` values in the compose file itself (`REDIS_PASSWORD`, the `*_HOST_PATH` directories, `UVICORN_WORKERS`, `RUN_MIGRATIONS`, `INSTALL_LIBREOFFICE`); those are never read from `.env.prod` |
+| Adding a new setting | Add the setting to `settings.py` **and** add a matching `- NEW_VAR=${NEW_VAR:-}` line here | Add the key to `.env` on the host |
 
 Consequences worth knowing:
 
 - `docker-compose.yml` currently forwards the database/Redis/secret basics, all SSO variables (including the `SAML_SP_*` key pair), `APP_BASE_URL`, `BRAVE_SEARCH_API_KEY`, OTel, MCP, `RESPONSES_API_ENABLED`, `RUN_MIGRATIONS`, the `AUDIT_LOG_*` capture toggles, and the full `VIDEO_*` and `BRANDING_*` blocks. Settings **not** in that list -- `THINKING_OFF_BY_DEFAULT`, `FIELD_VALIDATION`, the `SCHEDULER_*` and `BACKEND_*` tunables, the `RESPONSES_STORE_*` / `CONVERSATIONS_*` caps -- run at their `settings.py` defaults under that stack until a passthrough line is added.
-- `APP_BASE_URL` is forwarded with an **empty** default (`${APP_BASE_URL:-}`), so an unset value does not fall back to the `settings.py` placeholder; the app sees an empty string and derives URLs from request headers instead.
-- A bare `docker compose up -d` on a host deployed from the guide starts the *other* stack alongside the running one. Pass `-f docker-compose.prod.yml` on every command, or export `COMPOSE_FILE=docker-compose.prod.yml` in the deployment shell.
-- Secrets belong only in the host `.env` / `.env.prod`. Never commit them.
+- `APP_BASE_URL` is forwarded with an **empty** default (`${APP_BASE_URL:-}`), so an unset value does not fall back to the `settings.py` placeholder; the app sees an empty string and refuses SSO logins until it is set.
+- Both files sit in the same directory, so Compose gives them the same project name, and their services have the same names. On a host deployed from the guide, a bare `docker compose up -d` (without `COMPOSE_FILE`) therefore **replaces** the running production containers with `docker-compose.yml`'s definitions; it does not start a second stack. Pass `-f docker-compose.prod.yml` on every command, or keep `COMPOSE_FILE=docker-compose.prod.yml` in `.env` (as `.env.prod.example` does).
+- Secrets belong only in the host `.env` (or a legacy `.env.prod`). Never commit them.
 
-> **Database migrations:** MindRouter uses Alembic for schema migrations. Run `alembic upgrade head` inside the app container after deployment, or set `RUN_MIGRATIONS=1` to have the app apply them at startup before serving (run single-worker on first boot). When writing new migrations, note that MariaDB DDL is non-transactional -- a failed migration leaves partial state requiring manual cleanup. Always drop foreign key constraints before dropping their backing indexes (MariaDB error 1553).
+> **Database migrations:** MindRouter uses Alembic for schema migrations. Run `alembic upgrade head` in a one-off app container before the new app starts (`docker compose run --rm app alembic upgrade head`; see `deploy/DEPLOYMENT.md`), or set `RUN_MIGRATIONS=1` to have the app apply them at startup before serving (concurrent workers wait on a database lock, so one applies them). When writing new migrations, note that MariaDB DDL is non-transactional -- a failed migration leaves partial state requiring manual cleanup. Always drop foreign key constraints before dropping their backing indexes (MariaDB error 1553).
 
 ---
 

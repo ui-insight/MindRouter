@@ -90,9 +90,9 @@ LibreOffice is also the largest optional part of the image. If you don't need OC
 # Set it in .env (INSTALL_LIBREOFFICE=false), or pass it for one build:
 INSTALL_LIBREOFFICE=false docker compose build
 
-# Production stack (deploy/DEPLOYMENT.md): it is a build setting, so it goes
-# in the shell or .env, not in .env.prod
-INSTALL_LIBREOFFICE=false docker compose -f docker-compose.prod.yml up -d --build
+# Production stack (deploy/DEPLOYMENT.md): set INSTALL_LIBREOFFICE=false in
+# .env (a legacy .env.prod is not read for build settings), then rebuild
+docker compose -f docker-compose.prod.yml up -d --build
 
 # Plain docker
 docker build --build-arg INSTALL_LIBREOFFICE=false -t mindrouter .
