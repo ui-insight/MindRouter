@@ -472,8 +472,8 @@ check_os() {
   # shellcheck disable=SC1091
   if [ -r /etc/os-release ]; then name=$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-$NAME}"); fi
   case "$name" in
-    "Rocky Linux 8"*|"Ubuntu 24.04"*) ok "$name" ;;
-    *) warn "$name: not a tested system (Rocky Linux 8 and Ubuntu 24.04 are); continuing" ;;
+    "Rocky Linux 8"*|"Rocky Linux 10"*|"Ubuntu 24.04"*) ok "$name" ;;
+    *) warn "$name: not one of the systems the installer is made for (Rocky Linux 8 or 10, Ubuntu 24.04); continuing" ;;
   esac
 }
 

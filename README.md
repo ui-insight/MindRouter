@@ -56,12 +56,14 @@ Interactive API docs are also available at `/docs` (Swagger UI) and `/redoc` (Re
 
 ### Prerequisites
 
-- Docker and Docker Compose
-- Python 3.11+ (for local development)
+- **A server install:** a Linux host (Rocky Linux 8 or 10, or Ubuntu 24.04) with Docker Engine and the Compose plugin 2.24 or later, plus git, openssl and curl. Ports 80 and 443 free, and ideally a DNS name and a TLS certificate for the host.
+- **Local development:** Docker with Compose, and Python 3.11+.
 
 ### Installing on a server
 
-On a Linux host with Docker, the installer sets up the production stack (TLS, MariaDB, Redis), creates the first admin and checks the result. It asks five questions: the hostname, a certificate (or a self-signed one), the data directory, the admin password, and whether to include LibreOffice:
+There are two ways to install the production stack (`docker-compose.prod.yml`: nginx with TLS, the app, MariaDB, an archive MariaDB and Redis). Both produce the same stack.
+
+**With the installer (recommended).** It asks five questions (the hostname, a certificate or a self-signed one, the data directory, the admin password, and whether to include LibreOffice), then writes `.env` with new secrets, builds, migrates, creates the first admin and checks the result:
 
 ```bash
 git clone https://github.com/ui-insight/MindRouter.git
@@ -69,7 +71,11 @@ cd MindRouter
 ./install.sh
 ```
 
-Run it again later to upgrade to a newer release. [docs/installer.md](docs/installer.md) covers what it does, unattended installs and taking over an existing install; [deploy/DEPLOYMENT.md](deploy/DEPLOYMENT.md) has the same steps by hand.
+Run it again later to upgrade to a newer release; `./install.sh --status` shows what is installed and running, and `./install.sh --reconfigure` changes the hostname, certificate or LibreOffice. [docs/installer.md](docs/installer.md) covers what it does, unattended installs (`--non-interactive`), and taking over an install made by hand.
+
+**By hand.** [deploy/DEPLOYMENT.md](deploy/DEPLOYMENT.md) walks through the same steps one command at a time: configure `.env`, install the certificate, build, migrate, create the first admin with `python -m backend.app.bootstrap admin`, and verify. Choose it to see or change each step, to lay out data and secrets your own way, or to use a host Apache instead of the stack's nginx (the guide's last section). Running `./install.sh` later on a host installed by hand with the stack's own nginx offers to take the install over, keeping its passwords, settings and directories, and upgrades it from then on. The Apache variant edits `docker-compose.prod.yml`, so it stays a manual install.
+
+Either way, two steps remain yours: installing Docker (DEPLOYMENT.md, Step 1) and, afterwards, registering your GPU nodes and inference backends (Step 9). The installer prints both reminders.
 
 ### Running with Docker Compose (development)
 
@@ -234,8 +240,10 @@ overrides (all optional env vars):
 
 > **Development only.** `admin123` is a well-known password: never run the
 > seeder with defaults on an internet-reachable deployment. In production,
-> create the first admin with `python -m backend.app.bootstrap admin`, which
-> asks for the password and prints only the new API key (see
+> `./install.sh` creates the first admin (it asks for the password or generates
+> one, and keeps the API key in a private file). Installing by hand, create it
+> with `python -m backend.app.bootstrap admin`, which asks for the password and
+> prints only the new API key (see
 > [deploy/DEPLOYMENT.md](deploy/DEPLOYMENT.md), Step 8). `ADMIN_API_KEY`, if you
 > supply one to the seeder, must start with `mr2_`.
 > You need this first admin to reach Admin → Branding, SSO, and node

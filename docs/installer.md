@@ -10,7 +10,7 @@ cd MindRouter
 
 ## Before you start
 
-- **A Linux host.** Tested on Rocky Linux 8 and Ubuntu 24.04. Other distributions work if they run Docker; the installer says so and carries on.
+- **A Linux host:** Rocky Linux 8 or 10, or Ubuntu 24.04. A full install and upgrades have been run on Rocky Linux 10.3. Other distributions work if they run Docker; the installer says so and carries on.
 - **Docker Engine with the Compose plugin 2.24 or later**, from Docker's own repository ([DEPLOYMENT.md, Step 1](../deploy/DEPLOYMENT.md#step-1-install-dependencies-if-needed)). Run the installer as a user in the `docker` group, or as a user who can `sudo`.
 - **git, openssl and curl.**
 - **Ports 80 and 443 free.** Ports Docker publishes go around firewalld and ufw, so the host firewall does not have to be opened for MindRouter, and it does not keep anyone from it either: restrict access in the network's firewall if you need to. The installer reports what ufw, or the firewalld zone of the interface that carries the default route, lists, and changes neither.
@@ -96,6 +96,7 @@ It ends with the commands to go back. **Going back restores the previous image a
 On a host installed from DEPLOYMENT.md (a `.env` or `.env.prod`, containers or a database volume from this checkout), the installer offers to take over instead of installing. It:
 
 - **Refuses** if the containers were started from any compose file other than `docker-compose.prod.yml`. `docker-compose.yml` is a different stack, and the installer leaves such an install alone.
+- **Stops** on an install that uses a host Apache instead of the stack's nginx ([DEPLOYMENT.md, Alternative: External Apache Reverse Proxy](../deploy/DEPLOYMENT.md#alternative-external-apache-reverse-proxy)): Apache holds ports 80 and 443, so the port check fails before anything changes. That variant stays a manual install.
 - **Keeps every value.** Settings from `.env.prod` move into `.env` (with `.env` winning, as in the stack), and keys the example does not have are kept at the end. `.env.prod` and the old `.env` are saved in `.install-backups/<time>-adopt/`.
 - **Keeps the data where it is.** It reads where each data directory is mounted today and writes that into `.env`. If a setting would point a database somewhere other than where its data is, it stops and changes nothing.
 - **Copies videos and meshes** out of the app container, where installs from before 2.9.124 kept them.

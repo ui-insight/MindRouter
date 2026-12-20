@@ -194,11 +194,23 @@ MCP Client (Claude Code, Cursor, Claude Desktop, etc.)
 
                 <h3>Prerequisites</h3>
                 <ul>
-                    <li>Docker and Docker Compose</li>
-                    <li>Python 3.11+ (for local development)</li>
+                    <li><strong>A server install:</strong> a Linux host (Rocky Linux 8 or 10, or Ubuntu 24.04) with Docker Engine and the Compose plugin 2.24 or later, plus git, openssl and curl. Ports 80 and 443 free, and ideally a DNS name and a TLS certificate for the host.</li>
+                    <li><strong>Local development:</strong> Docker with Compose, and Python 3.11+.</li>
                 </ul>
 
-                <h3>Quickstart with Docker Compose</h3>
+                <h3>Installing on a server</h3>
+                <p>The production stack (<code>docker-compose.prod.yml</code>: nginx with TLS, the app, MariaDB, an archive MariaDB and Redis) can be installed two ways:</p>
+                <ul>
+                    <li><strong>With the installer (recommended).</strong> It asks for the hostname, a certificate (or makes a self-signed one), the data directory, the admin password and whether to include LibreOffice, then writes <code>.env</code> with new secrets, builds, migrates, creates the first admin and checks the result. Running it again upgrades to a newer release. See the <a href="https://github.com/ui-insight/MindRouter/blob/main/docs/installer.md">installer guide</a>.</li>
+                    <li><strong>By hand.</strong> The <a href="https://github.com/ui-insight/MindRouter/blob/main/deploy/DEPLOYMENT.md">deployment guide</a> does the same steps one command at a time, for operators who want to see or change each step, lay out data and secrets their own way, or use a host Apache instead of the stack's nginx. The installer can later take over a hand-made install that uses the stack's own nginx.</li>
+                </ul>
+<pre><code>git clone https://github.com/ui-insight/MindRouter.git
+cd MindRouter
+./install.sh</code></pre>
+                <p>Either way, installing Docker and, afterwards, registering GPU nodes and inference backends are done by hand.</p>
+
+                <h3>Quickstart with Docker Compose (development)</h3>
+                <p>For working on MindRouter itself, <code>docker-compose.yml</code> runs the app with development defaults:</p>
                 <pre><code># 1. Clone and configure
 git clone &lt;repository-url&gt;
 cd mindrouter
@@ -237,7 +249,7 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                 </table>
                 <div class="alert alert-warning">
                     <strong>Development credentials: not for production.</strong>
-                    <code>admin123</code> is a documented default and must never be left in place on a reachable deployment. In production, create the first admin with <code>python -m backend.app.bootstrap admin</code>, which asks for the password and prints only the new API key (<code>deploy/DEPLOYMENT.md</code>, Step 8). The same command line has <code>check</code>, which checks the configuration before anything starts, and <code>schema</code>, which says whether the database schema matches this release. This first admin is what lets you reach Admin &rarr; Branding, SSO configuration, and node registration.
+                    <code>admin123</code> is a documented default and must never be left in place on a reachable deployment. In production, <code>./install.sh</code> creates the first admin (it asks for the password or generates one, and keeps the API key in a private file). Installing by hand, create it with <code>python -m backend.app.bootstrap admin</code>, which asks for the password and prints only the new API key (<code>deploy/DEPLOYMENT.md</code>, Step 8). The same command line has <code>check</code>, which checks the configuration before anything starts, and <code>schema</code>, which says whether the database schema matches this release. This first admin is what lets you reach Admin &rarr; Branding, SSO configuration, and node registration.
                 </div>
 
                 <h3>Accessing the Application</h3>
@@ -4460,13 +4472,13 @@ Content-Type: application/json
             <!-- Section 13: Deployment -->
             <section id="deployment">
                 <h2>Deployment</h2>
-                <p>MindRouter is designed for deployment on Linux servers with NVIDIA GPUs. The full deployment guide covers:</p>
+                <p>MindRouter is designed for deployment on Linux servers with NVIDIA GPUs: one gateway host runs the production stack, and GPU nodes run the inference engines and a sidecar agent. Install the gateway with the <a href="https://github.com/ui-insight/MindRouter/blob/main/docs/installer.md">installer</a> or by hand from the <a href="https://github.com/ui-insight/MindRouter/blob/main/deploy/DEPLOYMENT.md">deployment guide</a> (see <a href="#getting-started">Getting Started</a>). The installer does the guide's settings, certificate, build and start, first admin and verification steps, and upgrades the install later. The full deployment guide covers:</p>
                 <ul>
-                    <li>Rocky Linux 8 prerequisites and dependency installation</li>
+                    <li>Docker and Git prerequisites (commands for Rocky Linux 8)</li>
                     <li>SSL/TLS configuration (self-signed and Let's Encrypt)</li>
-                    <li>Apache reverse proxy setup</li>
+                    <li>The stack's nginx container for TLS on ports 80 and 443 (a host Apache is documented as an alternative)</li>
                     <li>Firewall and SELinux configuration</li>
-                    <li>Docker Compose production stack</li>
+                    <li>Docker Compose production stack, and the first admin account</li>
                     <li>Database migrations</li>
                     <li>GPU sidecar agent deployment</li>
                     <li>Node and backend registration</li>
@@ -4474,16 +4486,18 @@ Content-Type: application/json
                 </ul>
 
                 <h3>Docker Compose Services</h3>
-                <p>The production stack consists of the following containers:</p>
+                <p>The production stack consists of the following containers. Only nginx publishes ports on the host; the others are reached on the stack's private network:</p>
                 <table class="table table-bordered table-sm">
                     <thead class="table-light">
                         <tr><th>Service</th><th>Port</th><th>Description</th></tr>
                     </thead>
                     <tbody>
+                        <tr><td><code>nginx</code></td><td>80, 443</td><td>TLS termination and reverse proxy in front of the app</td></tr>
                         <tr><td><code>app</code></td><td>8000</td><td>Main FastAPI application (multi-worker)</td></tr>
                         <tr><td><code>mariadb</code></td><td>3306</td><td>Primary MariaDB database</td></tr>
                         <tr><td><code>mariadb-archive</code></td><td>3307</td><td>Archive database for tiered data retention</td></tr>
                         <tr><td><code>redis</code></td><td>6379</td><td>Redis for token counters and caching</td></tr>
+                        <tr><td><code>storage-init</code></td><td>none</td><td>One-off: gives the app's data directories (files, chat uploads, videos, meshes, logs) to the app's user, then exits</td></tr>
                     </tbody>
                 </table>
                 <p>The <a href="#mcp-servers">MCP server</a> is part of the <code>app</code> service: <code>POST /mcp</code> (Streamable HTTP) is stateless, so every worker serves it and any worker can answer any request. Releases before 2.9.122 also ran a separate single-worker <code>mcp</code> service on port 8001 for the legacy <code>/mcp/sse</code> transport, in <code>docker-compose.yml</code> only (<code>docker-compose.prod.yml</code> never had it). That service was removed. The usual <code>docker compose up -d app</code> leaves its old container running, so after upgrading a host that runs <code>docker-compose.yml</code>, check that <code>/mcp/sse</code> now returns <code>410</code>, then remove the container once by name: <code>docker rm -f mindrouter-mcp-1</code> (the name is <code>&lt;project&gt;-mcp-1</code>; <code>docker ps -a --filter name=mcp</code> shows it).</p>
