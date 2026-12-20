@@ -166,13 +166,11 @@
 |  +---------+  |  +--------+ |
 +---------------+-------------+
 
-MCP Client (Claude Code, Cursor, etc.)
+MCP Client (Claude Code, Cursor, Claude Desktop, etc.)
         |
-        +--&gt; Streamable HTTP  &rarr; POST /mcp (stateless, served by the main app)
-        |
-        v  SSE transport (legacy)
+        v  Streamable HTTP: POST /mcp (stateless; any app worker answers)
 +-----------------------------+
-|    MCP Server Container     |  &larr; /mcp/sse (dedicated single-worker process)
+|  MindRouter app: web_search |
 +-----------------------------+
         |
         v
@@ -184,7 +182,7 @@ MCP Client (Claude Code, Cursor, etc.)
                 <ul>
                     <li>A <strong>Node</strong> is a physical GPU server running a sidecar agent.</li>
                     <li>A <strong>Backend</strong> is an inference endpoint (Ollama or vLLM instance) running on a node. Multiple backends can share a node, each assigned specific GPUs via <code>gpu_indices</code>.</li>
-                    <li>The <strong>MCP Server</strong> exposes MindRouter tools (e.g., web search) to MCP-compatible agents. The current <strong>Streamable HTTP</strong> transport is stateless and served directly by the main multi-worker app at <code>POST /mcp</code>. The deprecated <strong>HTTP+SSE</strong> transport needs session affinity, so it runs in a separate single-worker container that the main app proxies <code>/mcp/sse</code> and <code>/mcp/messages/</code> to.</li>
+                    <li>The <strong>MCP Server</strong> exposes MindRouter tools (e.g., web search) to MCP-compatible agents over the <strong>Streamable HTTP</strong> transport at <code>POST /mcp</code>. It is stateless, so every worker of the main app serves it and any worker can answer any request. The legacy HTTP+SSE transport (<code>/mcp/sse</code>) and the separate single-worker container it needed were removed in 2.9.122 (see <a href="#mcp-servers">MCP Servers</a>).</li>
                 </ul>
             </section>
 
@@ -2498,22 +2496,35 @@ with TypeSafeClient() as client:
             <section id="mcp-servers">
                 <h2><i class="bi bi-plug"></i> MCP Servers</h2>
                 <p>MindRouter provides <a href="https://modelcontextprotocol.io/" target="_blank">Model Context Protocol (MCP)</a> servers that expose MindRouter APIs as tools for agentic systems like <strong>Claude Code</strong>, <strong>CoWork</strong>, <strong>Cursor</strong>, and other MCP-compatible clients.</p>
-                <p>Two connection options are available:</p>
+                <div class="alert alert-warning mb-3" id="mcp-sse-removed">
+                    <strong>Changed in 2.9.122: MindRouter speaks only the MCP Streamable HTTP transport.</strong>
+                    The legacy HTTP+SSE transport (MCP specification 2024-11-05) was removed:
+                    requests to <code>/mcp/sse</code> and <code>/mcp/messages/</code> now return
+                    <code>410 Gone</code> with directions. If your MCP client is configured with
+                    <code>"type": "sse"</code> or a URL ending in <code>/mcp/sse</code>, change it to
+                    <code>"type": "http"</code> and <code>https://mindrouter.uidaho.edu/mcp</code>, keeping the
+                    same <code>Authorization: Bearer</code> header (see Option 1). Claude Desktop extension
+                    users must install the updated extension, version 2.0.0 (see Option 2). A client that
+                    cannot speak Streamable HTTP can use the local stdio server (Option 3) instead.
+                </div>
+
+                <p>Three connection options are available:</p>
                 <ul>
-                    <li><strong>Hosted SSE server (recommended)</strong> &mdash; Connect directly to MindRouter&rsquo;s built-in MCP endpoint. No local dependencies or setup required.</li>
+                    <li><strong>Hosted server (recommended)</strong> &mdash; Connect directly to MindRouter&rsquo;s built-in MCP endpoint, <code>POST /mcp</code>, over the Streamable HTTP transport. No local dependencies or setup required.</li>
+                    <li><strong>Claude Desktop extension</strong> &mdash; A one-click install for the Claude Desktop app. It bridges Claude Desktop to the hosted endpoint.</li>
                     <li><strong>Local stdio server</strong> &mdash; Run the MCP server on your machine. Requires Python and a few packages.</li>
                 </ul>
 
                 <div class="bg-light border rounded p-3 mb-3">
                     <pre class="mb-0" style="font-size: 0.85rem;">Agent (Claude Code, Cursor, CoWork, etc.)
-  &boxvr;&horbar;&horbar; SSE transport      &longrightarrow; MindRouter SSE MCP Server (hosted) &longrightarrow; Search backend
-  &boxvr;&horbar;&horbar; Desktop Extension  &longrightarrow; SSE bridge (.mcpb)    &longrightarrow; SSE &longrightarrow; MindRouter MCP Server
+  &boxvr;&horbar;&horbar; Streamable HTTP    &longrightarrow; POST /mcp on MindRouter (hosted)    &longrightarrow; Search backend
+  &boxvr;&horbar;&horbar; Desktop Extension  &longrightarrow; stdio bridge (.mcpb) &longrightarrow; POST /mcp &longrightarrow; MindRouter MCP server
   &boxur;&horbar;&horbar; stdio transport    &longrightarrow; MCP Server (local Python process)  &longrightarrow; HTTPS &longrightarrow; MindRouter API</pre>
                 </div>
 
                 <h3>Available Tools</h3>
                 <table class="table table-sm table-bordered">
-                    <thead><tr><th>Tool</th><th>Tool Name</th><th>Description</th><th>Hosted SSE</th><th>Local Source</th></tr></thead>
+                    <thead><tr><th>Tool</th><th>Tool Name</th><th>Description</th><th>Hosted endpoint</th><th>Local Source</th></tr></thead>
                     <tbody>
                         <tr>
                             <td><strong>Web Search</strong></td>
@@ -2526,7 +2537,7 @@ with TypeSafeClient() as client:
                 </table>
 
                 <h3>Option 1: Hosted Server (Recommended)</h3>
-                <p>The simplest way to connect. MindRouter hosts the MCP server &mdash; no Python, no dependencies, no local processes. Just add a few lines to your MCP client config.</p>
+                <p>The simplest way to connect. MindRouter hosts the MCP server &mdash; no Python, no dependencies, no local processes. Just add a few lines to your MCP client config. MindRouter uses the MCP <strong>Streamable HTTP</strong> transport (MCP specification 2025-03-26 and later), so the client type is <code>"http"</code>.</p>
 
                 <h4>1. Get your API key</h4>
                 <p>Generate an API key from the <a href="/dashboard/api-keys">API Keys</a> page in the MindRouter dashboard.</p>
@@ -2548,12 +2559,22 @@ with TypeSafeClient() as client:
 <pre><code>claude mcp add --transport http \
   -H "Authorization: Bearer mr2_your_key_here" \
   mindrouter https://mindrouter.uidaho.edu/mcp</code></pre>
+                <p>Or in Codex (CLI or desktop app), which reads the key from an environment variable:</p>
+<pre><code>codex mcp add mindrouter --url https://mindrouter.uidaho.edu/mcp \
+  --bearer-token-env-var MINDROUTER_API_KEY</code></pre>
+                <p>That adds this to <code>~/.codex/config.toml</code>; export <code>MINDROUTER_API_KEY=mr2_your_key_here</code> before starting Codex:</p>
+<pre><code>[mcp_servers.mindrouter]
+url = "https://mindrouter.uidaho.edu/mcp"
+bearer_token_env_var = "MINDROUTER_API_KEY"</code></pre>
 
-                <p><strong>Legacy SSE endpoint (deprecated).</strong> Clients that
-                cannot speak Streamable HTTP may still use <code>"type": "sse"</code>
-                against <code>https://mindrouter.uidaho.edu/mcp/sse</code>. That
-                transport is deprecated by the MCP specification and will be removed
-                in a future release &mdash; please migrate to <code>/mcp</code>.</p>
+                <p><strong>Moving from the old SSE endpoint.</strong> <code>"type": "sse"</code>
+                with <code>https://mindrouter.uidaho.edu/mcp/sse</code> no longer works: that
+                transport was removed in 2.9.122 and the address returns <code>410 Gone</code>.
+                Change the type to <code>"http"</code> and the URL to
+                <code>https://mindrouter.uidaho.edu/mcp</code>, as above. In Claude Code, remove
+                the old entry with <code>claude mcp remove mindrouter</code> and add it again
+                with the command above, with the same <code>--scope</code> as the old entry if
+                you gave it one (for example <code>--scope user</code>).</p>
 
                 <h4>3. Verify</h4>
                 <p>In Claude Code, run <code>/mcp</code> to confirm the connection and the <code>web_search</code> tool is listed. In other clients, check your MCP server status panel.</p>
@@ -2561,6 +2582,13 @@ with TypeSafeClient() as client:
                 <div class="alert alert-info mb-3">
                     <strong>Authentication:</strong> The hosted MCP server authenticates with your MindRouter API key via the <code>Authorization: Bearer</code> or <code>X-API-Key</code> header. Each search deducts the same token cost as the REST API.
                 </div>
+
+                <p><strong>For client authors:</strong> send each JSON-RPC message as a <code>POST</code>
+                to <code>/mcp</code> with <code>Accept: application/json, text/event-stream</code> (other
+                values get <code>406 Not Acceptable</code>) and your API key on every request. Replies are
+                SSE-framed by default. The server is stateless: it issues no <code>Mcp-Session-Id</code> and sends no
+                server-initiated messages, so there is no session to keep and nothing to resume. A missing
+                or invalid key gets <code>401</code> with <code>{"error": "..."}</code>.</p>
 
                 <h3>Option 2: Claude Desktop Extension</h3>
                 <p>For <strong>Claude Desktop</strong> (the standalone app), install the MindRouter extension for one-click setup &mdash; no terminal, no dependencies, no config files.</p>
@@ -2572,15 +2600,19 @@ with TypeSafeClient() as client:
                 <p>Double-click the <code>.mcpb</code> file, or open Claude Desktop and go to <strong>Settings &rarr; Extensions &rarr; Advanced settings &rarr; Install Extension&hellip;</strong> and select the file.</p>
 
                 <h4>3. Configure</h4>
-                <p>Enter your MindRouter API key when prompted. The server URL defaults to <code>https://mindrouter.uidaho.edu/mcp/sse</code> &mdash; change it only if you run your own MindRouter instance.</p>
+                <p>Enter your MindRouter API key when prompted. The server URL defaults to <code>https://mindrouter.uidaho.edu/mcp</code> &mdash; change it only if you run your own MindRouter instance.</p>
 
-                <p><em>Note:</em> the desktop extension still bridges over the legacy
-                SSE transport. It continues to work for the duration of the
-                deprecation window and will be migrated to <code>/mcp</code> in a
-                future release.</p>
+                <p><strong>Upgrading from version 1.x of the extension:</strong> versions
+                before 2.0.0 connected through the legacy SSE transport, which was removed in
+                2.9.122, so they no longer connect: Claude Desktop shows MindRouter as failed or
+                disconnected, and the extension&rsquo;s log shows <code>SSE connect failed: 410</code>.
+                Version 1.x cannot show the server&rsquo;s directions and does not update itself.
+                Download <code>mindrouter.mcpb</code> again and
+                install it over the old one, entering your API key again if asked. A saved server
+                URL ending in the removed <code>/mcp/sse</code> address is converted to <code>/mcp</code> automatically.</p>
 
                 <div class="alert alert-info mb-3">
-                    <strong>How it works:</strong> The extension runs a lightweight bridge script (bundled inside the <code>.mcpb</code>) that connects to MindRouter&rsquo;s hosted SSE server and translates it to the stdio transport that Claude Desktop expects. Claude Desktop provides the Node.js runtime &mdash; no local installation required.
+                    <strong>How it works:</strong> The extension runs a lightweight bridge script (bundled inside the <code>.mcpb</code>). Claude Desktop talks to it over stdio, and it relays each MCP message to MindRouter&rsquo;s <code>POST /mcp</code> endpoint (Streamable HTTP) with your API key, then passes the reply back. Claude Desktop provides the Node.js runtime &mdash; no local installation required.
                 </div>
 
                 <h3>Option 3: Local stdio Server</h3>
@@ -2624,18 +2656,18 @@ with TypeSafeClient() as client:
 
                 <h3>Connection Options Comparison</h3>
                 <table class="table table-sm table-bordered">
-                    <thead><tr><th>Feature</th><th>Hosted SSE</th><th>Desktop Extension</th><th>Local stdio</th></tr></thead>
+                    <thead><tr><th>Feature</th><th>Hosted (Streamable HTTP)</th><th>Desktop Extension</th><th>Local stdio</th></tr></thead>
                     <tbody>
                         <tr><td><strong>Best for</strong></td><td>Claude Code, Cursor, CoWork</td><td>Claude Desktop app</td><td>Self-hosted / advanced</td></tr>
                         <tr><td><strong>Setup</strong></td><td>3-line JSON config or CLI</td><td>Double-click <code>.mcpb</code> file</td><td>Install Python + packages</td></tr>
                         <tr><td><strong>Dependencies</strong></td><td>None</td><td>None (runtime bundled)</td><td>Python 3.11+, <code>mcp[cli]</code>, <code>httpx</code></td></tr>
-                        <tr><td><strong>Transport</strong></td><td>SSE over HTTPS</td><td>SSE bridge &rarr; stdio</td><td>stdio (local process)</td></tr>
+                        <tr><td><strong>Transport</strong></td><td>Streamable HTTP over HTTPS (<code>POST /mcp</code>)</td><td>stdio &rarr; bridge &rarr; <code>POST /mcp</code></td><td>stdio (local process)</td></tr>
                         <tr><td><strong>Technical skill</strong></td><td>Edit JSON or run CLI</td><td>None</td><td>Python environment setup</td></tr>
                     </tbody>
                 </table>
 
                 <h3>Other MCP-Compatible Clients</h3>
-                <p>Both hosted and local MCP servers work with any MCP-compatible client:</p>
+                <p>The hosted server works with any MCP client that supports the Streamable HTTP transport; the local stdio server works with any MCP client:</p>
                 <ul>
                     <li><strong>Cursor</strong> &mdash; Configure in <code>.cursor/mcp.json</code></li>
                     <li><strong>CoWork</strong> &mdash; Add in your workspace MCP configuration</li>
@@ -2685,11 +2717,11 @@ cp -r agentic_ai/skills/web-search .claude/skills/</code></pre>
 
                 <h3>Skills vs MCP Servers</h3>
                 <table class="table table-sm table-bordered">
-                    <thead><tr><th>Feature</th><th>Skills</th><th>MCP (Hosted SSE)</th><th>MCP (Local stdio)</th></tr></thead>
+                    <thead><tr><th>Feature</th><th>Skills</th><th>MCP (Hosted)</th><th>MCP (Local stdio)</th></tr></thead>
                     <tbody>
-                        <tr><td><strong>Format</strong></td><td>Markdown + YAML frontmatter</td><td>SSE endpoint (server-hosted)</td><td>Python MCP server</td></tr>
+                        <tr><td><strong>Format</strong></td><td>Markdown + YAML frontmatter</td><td>Streamable HTTP endpoint (server-hosted, <code>POST /mcp</code>)</td><td>Python MCP server</td></tr>
                         <tr><td><strong>Setup</strong></td><td>Copy folder into agent&rsquo;s skill directory</td><td>3-line JSON config</td><td>Install Python + packages + config</td></tr>
-                        <tr><td><strong>Scope</strong></td><td>Any agent that reads markdown skill files</td><td colspan="2">Any MCP-compatible client</td></tr>
+                        <tr><td><strong>Scope</strong></td><td>Any agent that reads markdown skill files</td><td>MCP clients with Streamable HTTP support</td><td>Any MCP client</td></tr>
                         <tr><td><strong>Dependencies</strong></td><td>None (uses curl / shell)</td><td>None</td><td>Python, <code>mcp[cli]</code>, <code>httpx</code></td></tr>
                     </tbody>
                 </table>
@@ -4468,13 +4500,12 @@ WHERE ENCRYPTION_SCHEME = 1;</code></pre>
                     </thead>
                     <tbody>
                         <tr><td><code>app</code></td><td>8000</td><td>Main FastAPI application (multi-worker)</td></tr>
-                        <tr><td><code>mcp</code></td><td>8001</td><td>MCP SSE server (single-worker &mdash; required for session affinity)</td></tr>
                         <tr><td><code>mariadb</code></td><td>3306</td><td>Primary MariaDB database</td></tr>
                         <tr><td><code>mariadb-archive</code></td><td>3307</td><td>Archive database for tiered data retention</td></tr>
                         <tr><td><code>redis</code></td><td>6379</td><td>Redis for token counters and caching</td></tr>
                     </tbody>
                 </table>
-                <p>The <code>mcp</code> service runs the <a href="#mcp-servers">MCP SSE server</a> as a dedicated single-worker process. The MCP SSE transport stores sessions in memory, so it must run with exactly one worker to ensure that SSE connections and subsequent POST messages are handled by the same process. The main <code>app</code> service proxies all <code>/mcp/*</code> requests to this container transparently.</p>
+                <p>The <a href="#mcp-servers">MCP server</a> is part of the <code>app</code> service: <code>POST /mcp</code> (Streamable HTTP) is stateless, so every worker serves it and any worker can answer any request. Releases before 2.9.122 also ran a separate single-worker <code>mcp</code> service on port 8001 for the legacy <code>/mcp/sse</code> transport, in <code>docker-compose.yml</code> only (<code>docker-compose.prod.yml</code> never had it). That service was removed. The usual <code>docker compose up -d app</code> leaves its old container running, so after upgrading a host that runs <code>docker-compose.yml</code>, check that <code>/mcp/sse</code> now returns <code>410</code>, then remove the container once by name: <code>docker rm -f mindrouter-mcp-1</code> (the name is <code>&lt;project&gt;-mcp-1</code>; <code>docker ps -a --filter name=mcp</code> shows it).</p>
 
                 <h3>GPU Sidecar Deployment</h3>
                 <p>The GPU sidecar agent runs on each inference node to expose per-GPU hardware metrics and enable auto-discovery of inference endpoints.

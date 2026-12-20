@@ -127,7 +127,6 @@ services:
       - OTEL_ENABLED=${OTEL_ENABLED:-false}
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       - OTEL_SERVICE_NAME=${OTEL_SERVICE_NAME:-mindrouter}
-      - MCP_SERVER_URL=${MCP_SERVER_URL:-http://127.0.0.1:8001}
       - MCP_STREAMABLE_ENABLED=${MCP_STREAMABLE_ENABLED:-true}
       - MCP_STREAMABLE_JSON_RESPONSE=${MCP_STREAMABLE_JSON_RESPONSE:-false}
       - RESPONSES_API_ENABLED=${RESPONSES_API_ENABLED:-true}
@@ -249,37 +248,8 @@ services:
     restart: unless-stopped
     # Redis requires a password. The default matches REDIS_URL above so a local
     # `docker compose up` works out of the box; set REDIS_PASSWORD in .env to
-    # override (keep it in sync with the app/mcp REDIS_URL).
+    # override (keep it in sync with the app's REDIS_URL).
     command: redis-server --appendonly yes --port 6379 --requirepass ${REDIS_PASSWORD:-mindrouter_dev_redis}
-
-  # Standalone MCP SSE server (single worker for session affinity)
-  mcp:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    network_mode: host
-    environment:
-      - DATABASE_URL=mysql+pymysql://mindrouter:${MYSQL_PASSWORD:-mindrouter_password}@127.0.0.1:3306/mindrouter
-      - REDIS_URL=redis://:${REDIS_PASSWORD:-mindrouter_dev_redis}@127.0.0.1:6379/0
-      - SECRET_KEY=${SECRET_KEY:-dev-secret-key-change-in-production}
-      - LOG_LEVEL=${LOG_LEVEL:-INFO}
-      - BRAVE_SEARCH_API_KEY=${BRAVE_SEARCH_API_KEY:-}
-      - OTEL_ENABLED=${OTEL_ENABLED:-false}
-      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
-      - OTEL_SERVICE_NAME=${OTEL_SERVICE_NAME:-mindrouter}-mcp
-    depends_on:
-      mariadb:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8001/healthz"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
-    restart: unless-stopped
-    command: ["uvicorn", "backend.app.mcp_entrypoint:app", "--host", "0.0.0.0", "--port", "8001", "--workers", "1", "--timeout-graceful-shutdown", "30"]
 
   # GPU sidecar agent for per-GPU hardware metrics
   gpu-sidecar:

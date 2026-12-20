@@ -898,6 +898,35 @@ Each Voice API request deducts a fixed token cost from the user's quota. The cos
 
 These costs are stored in the database (`voice_api.tts_quota_tokens`, `voice_api.stt_quota_tokens`) and can be changed without redeploying.
 
+### MCP Endpoint
+
+MindRouter serves a [Model Context Protocol](https://modelcontextprotocol.io/) server that gives MCP clients (Claude Code, Cursor, Codex, the Claude Desktop extension and others) the `web_search` tool. Each search is audited and deducts the same token cost as `/v1/search`.
+
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| POST | `/mcp` | API Key (`Authorization: Bearer` or `X-API-Key`) | MCP over the **Streamable HTTP** transport (MCP specification 2025-03-26 and later). Each JSON-RPC reply comes back in the POST response, SSE-framed by default (`MCP_STREAMABLE_JSON_RESPONSE=true` returns plain JSON). Stateless: every request is authenticated on its own and any app worker can answer it |
+| GET, POST | `/mcp/sse`, `/mcp/messages/` | none | **Removed in 2.9.122.** The legacy HTTP+SSE transport (spec 2024-11-05) and the separate single-worker `mcp` service it needed are gone. These paths return `410 Gone` with a JSON body (`error.code` = `mcp_sse_transport_removed`) that tells the client to use `POST /mcp` |
+
+Client configuration (the client type is `"http"`; `"type": "sse"` no longer works since the SSE endpoint was removed):
+
+```json
+{
+  "mcpServers": {
+    "mindrouter": {
+      "type": "http",
+      "url": "https://mindrouter.uidaho.edu/mcp",
+      "headers": { "Authorization": "Bearer mr2_your_key_here" }
+    }
+  }
+}
+```
+
+Codex reads `~/.codex/config.toml`: `codex mcp add mindrouter --url https://mindrouter.uidaho.edu/mcp --bearer-token-env-var MINDROUTER_API_KEY` adds the entry, with the key read from `MINDROUTER_API_KEY`.
+
+Client authors: send `Accept: application/json, text/event-stream` (other values get `406`). The server issues no `Mcp-Session-Id` and sends no server-initiated messages.
+
+Clients that cannot speak Streamable HTTP can run the local stdio server in `agentic_ai/mcp/search/`. Setup for every client, including the Claude Desktop extension (version 2.0.0 and later uses `/mcp`), is in [`agentic_ai/mcp/README.md`](../agentic_ai/mcp/README.md).
+
 ### Health & Metrics Endpoints
 
 These endpoints are unauthenticated and intended for monitoring infrastructure.
@@ -1935,7 +1964,8 @@ Per-model and per-feature runtime tunables (chat defaults, voice, video presets 
 | `APP_NAME` | str | `MindRouter` | Application name |
 | `APP_VERSION` | str | (from `pyproject.toml`) | Application version |
 | `APP_BASE_URL` | str | `https://your-domain.example.com` (placeholder -- **no usable default**) | Public HTTPS origin of *this* deployment, scheme + host, no trailing path. **Must be set per deployment.** SSO redirect URIs (Azure/Google/OIDC) and SAML `Destination`/`Recipient` validation are derived from it rather than from request headers, so a wrong value sends users to another host and fails as `redirect_uri_mismatch`. `docker-compose.yml` passes it through with an *empty* default (`${APP_BASE_URL:-}`), so leaving it out of `.env` reaches the app as an empty string and the code falls back to the request's own scheme and `Host` header |
-| `MCP_SERVER_URL` | str | `http://127.0.0.1:8001` | Upstream address of the standalone single-worker MCP server that the mounted `/mcp/*` proxy forwards to |
+| `MCP_STREAMABLE_ENABLED` | bool | `true` | Serve MCP (the Streamable HTTP transport) at `POST /mcp` from the main app. `false` turns MCP off entirely. The legacy HTTP+SSE transport (`/mcp/sse`) and its separate single-worker service were removed in 2.9.122; those paths answer `410 Gone` with directions to `POST /mcp`, and `MCP_SERVER_URL` is no longer read |
+| `MCP_STREAMABLE_JSON_RESPONSE` | bool | `false` | `false` returns each MCP reply SSE-framed inside the POST response (the spec default); `true` returns a single `application/json` body. Set `true` if a fronting proxy buffers the streamed reply |
 | `RUN_MIGRATIONS` | bool | `false` | When true, the app runs `alembic upgrade head` at startup before serving, so a fresh or unmigrated database does not crash-loop. Opt-in; run single-worker on first boot |
 | `DEBUG` | bool | `false` | Enable debug mode |
 | `RELOAD` | bool | `false` | Auto-reload on code changes (development) |
