@@ -272,6 +272,7 @@ Common HTTP status codes:
 | 404 | Resource not found |
 | 409 | Conflict (duplicate name, URL, etc.) |
 | 413 | Request body exceeds the reverse proxy's `client_max_body_size` (`50m` in `nginx/nginx.conf`), or an uploaded OCR file exceeds the configured OCR max file size. The `MAX_REQUEST_SIZE` setting exists in `settings.py` but nothing in the application reads it -- the app itself enforces no global body limit. |
+| 415 | `/v1/ocr` and `/v1/ocrmd` only: an Office document (DOCX, PPTX, XLSX, DOC, PPT, XLS) sent to an installation built without LibreOffice (`INSTALL_LIBREOFFICE=false`). Refused before the upload is read or any quota is used; send the document as a PDF instead. See [OCR formats](#ocr-supported-formats). |
 | 422 | Request validation failed (malformed JSON, wrong types, missing required fields). Returned by FastAPI's built-in request validation. |
 | 429 | Rate limit exceeded. MindRouter does not include a `Retry-After` header on 429 responses. Clients should implement exponential backoff. |
 | 500 | Internal server error |
@@ -305,7 +306,7 @@ These endpoints accept and return data in the OpenAI API format. Any OpenAI-comp
 | POST | `/v1/rerank` | API Key | Rerank documents against a query |
 | POST | `/v1/score` | API Key | Score similarity between text pairs |
 | POST | `/v1/tokenize` | API Key | Count input tokens for a chat request (exact for vLLM, tiktoken estimate for Ollama) |
-| POST | `/v1/ocr` | API Key | OCR images/PDFs/Office docs (multipart upload). `output_format=markdown` (default) or `json`; in JSON mode `content` is a JSON string `{"pages":[{"page_number","content"}]}` assembled by the gateway from one request per page — the model only transcribes. `degraded: true` marks a result whose generation hit its per-page token budget looping and was collapsed to one copy |
+| POST | `/v1/ocr` | API Key | OCR images/PDFs/Office docs (multipart upload; Office docs need LibreOffice on the server, see [OCR formats](#ocr-supported-formats)). `output_format=markdown` (default) or `json`; in JSON mode `content` is a JSON string `{"pages":[{"page_number","content"}]}` assembled by the gateway from one request per page — the model only transcribes. `degraded: true` marks a result whose generation hit its per-page token budget looping and was collapsed to one copy |
 | POST | `/v1/ocrmd` | API Key | Same OCR pipeline as `/v1/ocr`, returns raw `text/markdown` (header `X-OCR-Degraded: true` when a runaway generation was collapsed) |
 | POST | `/v1/search` | API Key | Web search via the configured provider (also served at `/api/search`); `"extra_snippets": true` asks Brave for up to five further excerpts per result, returned as `extra_snippets` on each item |
 | POST | `/v1/systemone` | API Key | **Experimental.** TypeSafe System One wire format (Jev-compatible; TypeSafe's SDK works with `TYPESAFE_BASE_URL` pointed here): one `state` plus a map of typed `noul` / `choice` / `score` questions in, one typed answer with probabilities and confidence per question out; no text generated. `model` picks the engine: a vLLM model scored by one-token letter likelihood, an upstream decision server (e.g. `clef`, `laya`), or `jev-latest` for the admin's default. Optional `images` (up to 4 base64 PNG/JPEG/WebP, Cloudflare Clef's extension) for models that can see. Also served at `/v1/decisions`. Off unless `decisions.enabled`. See [decisions-api.md](decisions-api.md) A model that is not working is answered by its configured fallback (`decisions.fallbacks`); the response names the model that answered. |
@@ -328,6 +329,18 @@ These endpoints accept and return data in the OpenAI API format. Any OpenAI-comp
 | GET | `/v1/meshes/{mesh_id}/content` | API Key | Download the GLB, or `?variant=preview` for the PNG preview |
 | DELETE | `/v1/meshes/{mesh_id}` | API Key | Cancel a running 3D job (refunded), or delete a finished one and its files |
 | GET | `/v1/models` | API Key | List available models (including aliases) |
+
+#### OCR supported formats
+
+Images and PDFs work on every installation. Office documents also need LibreOffice on the server, which is optional at install time (Docker build argument `INSTALL_LIBREOFFICE`, default `true`):
+
+| Format | With LibreOffice (default) | Without LibreOffice |
+|--------|----------------------------|---------------------|
+| Images: PNG, JPEG, WebP, GIF, TIFF, BMP (multi-frame GIF and TIFF too) | Yes | Yes |
+| PDF | Yes, rendered to page images at the configured DPI | Yes |
+| Office: DOCX, PPTX, XLSX, and the older DOC, PPT, XLS | Yes, laid out into PDF pages by LibreOffice, then read like a PDF | No: `415 Unsupported Media Type` |
+
+MindRouter uses LibreOffice for one job: preparing Office documents for OCR. It lays the document out into pages, the way it would print, and the OCR model reads those pages as images. So the model keeps the reading order of columns, text boxes, tables and slides, and reads text that exists only inside pictures (a scanned page pasted into a report, a screenshot on a slide). LibreOffice also opens the older binary formats. It is the largest optional part of the image, so an installation can leave it out; then the OCR endpoints read images and PDFs as usual and answer an Office document with 415 and a message asking for a PDF, before the upload is read or any quota is used. The admin OCR page (`/admin/ocr-config`) and the public documentation page show whether the running installation has LibreOffice. Chat attachments never use it: the chat reads DOCX, XLSX and PPTX text with Python libraries. To build without it, see [Building without LibreOffice](../README.md#building-without-libreoffice).
 
 #### Chat Completions
 

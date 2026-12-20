@@ -371,7 +371,7 @@ def test_admin_dropdown_offers_aliases_whose_target_is_multimodal():
     routes = (REPO_ROOT / "backend/app/dashboard/routes.py").read_text()
     start = routes.index("def _ocr_model_choices(")
     ns = {}
-    exec(routes[start:routes.index("\n\n\nasync def admin_ocr_config(")], ns)  # the helper alone
+    exec(routes[start:routes.index("\n\n\n", start)], ns)  # the helper alone
     models = [SimpleNamespace(name="dots.MOCR", supports_multimodal=True),
               SimpleNamespace(name="qwen/qwen3.5-122b", supports_multimodal=True),
               SimpleNamespace(name="text-only", supports_multimodal=False)]
@@ -384,3 +384,17 @@ def test_admin_dropdown_offers_aliases_whose_target_is_multimodal():
     assert "multimodal_aliases" in tpl
     assert 'name="prompt_ocr"' not in tpl, "the retired JSON prompt must not linger as a dead control"
     assert 'name="max_tokens_per_page"' in tpl
+
+
+def test_the_admin_ocr_page_is_served_by_its_handler():
+    # From 2026-09-23 the GET decorator sat on _ocr_model_choices, so the page
+    # ran that helper and answered 422 (its arguments are not query
+    # parameters). The test above execs the helper on its own, so it could
+    # not see where the decorator was.
+    from backend.app.dashboard.routes import dashboard_router
+
+    gets = [r for r in dashboard_router.routes
+            if getattr(r, "path", None) == "/admin/ocr-config" and "GET" in r.methods]
+    assert [r.endpoint.__name__ for r in gets] == ["admin_ocr_config"]
+    assert not any(getattr(r, "endpoint", None) and r.endpoint.__name__ == "_ocr_model_choices"
+                   for r in dashboard_router.routes)

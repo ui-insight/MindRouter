@@ -420,6 +420,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     global _key_usage_task
     logger.info("Starting MindRouter...")
 
+    # OCR reads Office documents only when the image has LibreOffice
+    # (Dockerfile build argument INSTALL_LIBREOFFICE); say which, once.
+    from backend.app.services.ocr import libreoffice_path
+    _libreoffice = libreoffice_path()
+    logger.info(
+        "ocr_office_documents",
+        available=_libreoffice is not None,
+        libreoffice=_libreoffice,
+    )
+
     # Opt-in: bring the schema to head before anything reads it (init_registry
     # queries the backends table). Prevents a crash-loop on a fresh DB.
     if get_settings().run_migrations:

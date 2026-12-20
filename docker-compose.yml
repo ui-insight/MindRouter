@@ -17,6 +17,13 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        # true (default) or false. LibreOffice lets /v1/ocr and /v1/ocrmd read
+        # Office documents (DOCX, PPTX, XLSX, DOC, PPT, XLS); false leaves it
+        # out for a much smaller image, and those endpoints then read images
+        # and PDFs only. Build time only: set it in the shell or .env and
+        # rebuild.
+        INSTALL_LIBREOFFICE: ${INSTALL_LIBREOFFICE:-true}
     network_mode: host
     # Resolve through the host's local unbound cache first, then fall back to
     # the campus resolvers if unbound is down (a refused connection on loopback

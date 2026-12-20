@@ -337,7 +337,7 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                         <tr><td>POST</td><td><code>/v1/rerank</code></td><td>API Key</td><td>Rerank documents against a query</td></tr>
                         <tr><td>POST</td><td><code>/v1/score</code></td><td>API Key</td><td>Score similarity between text pairs</td></tr>
                         <tr><td>POST</td><td><code>/v1/tokenize</code></td><td>API Key</td><td>Count input tokens for a request</td></tr>
-                        <tr><td>POST</td><td><code>/v1/ocr</code></td><td>API Key</td><td><a href="#ocr">OCR</a> images/PDFs/Office docs to markdown or JSON (multipart)</td></tr>
+                        <tr><td>POST</td><td><code>/v1/ocr</code></td><td>API Key</td><td><a href="#ocr">OCR</a> images/PDFs/Office docs to markdown or JSON (multipart; Office docs need LibreOffice on the server)</td></tr>
                         <tr><td>POST</td><td><code>/v1/ocrmd</code></td><td>API Key</td><td>Same OCR pipeline as <code>/v1/ocr</code>, returns raw <code>text/markdown</code></td></tr>
                         <tr><td>POST</td><td><code>/v1/search</code></td><td>API Key</td><td><a href="#web-search">Web search</a> via the configured provider (also served at <code>/api/search</code>)</td></tr>
                         <tr><td>POST</td><td><code>/v1/systemone</code></td><td>API Key</td><td><a href="#decisions-api">Decisions (System One)</a>: typed yes/no, choice and score answers with probabilities, text and images (also served at <code>/v1/decisions</code>; TypeSafe/Jev compatible)</td></tr>
@@ -2040,12 +2040,20 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                     <li><code>POST /v1/ocrmd</code> returns <strong>just the text, as Markdown</strong> (<code>Content-Type: text/markdown</code>); the <code>degraded</code> flag comes as an <code>X-OCR-Degraded</code> header. Use it when you only want the text: to save it, or to pass it on, for example as the <code>state</code> of an <a href="#extract-api">extraction</a> request.</li>
                 </ul>
 
-                <h4>Supported Formats</h4>
-                <ul>
-                    <li><strong>Images:</strong> PNG, JPEG, WebP, GIF, TIFF, BMP (including multi-frame GIF/TIFF)</li>
-                    <li><strong>PDF:</strong> Converted to page images at configurable DPI (default 200)</li>
-                    <li><strong>Office:</strong> DOCX, PPTX, XLSX &mdash; converted to PDF via LibreOffice, then to images</li>
-                </ul>
+                <h4 id="ocr-formats">Supported Formats</h4>
+                <p>Images and PDFs work on every MindRouter installation. Office documents also need LibreOffice on the server, which is optional when MindRouter is installed:</p>
+                <table class="table table-sm">
+                    <thead><tr><th scope="col">Format</th><th scope="col">With LibreOffice (default install)</th><th scope="col">Without LibreOffice</th></tr></thead>
+                    <tbody>
+                        <tr><th scope="row">Images: PNG, JPEG, WebP, GIF, TIFF, BMP (including multi-frame GIF and TIFF)</th><td>Yes</td><td>Yes</td></tr>
+                        <tr><th scope="row">PDF</th><td>Yes, converted to page images at a configurable DPI (default 200)</td><td>Yes</td></tr>
+                        <tr><th scope="row">Office: DOCX, PPTX, XLSX, and the older DOC, PPT, XLS</th><td>Yes, laid out into PDF pages by LibreOffice, then read like a PDF</td><td>No: refused with <code>415 Unsupported Media Type</code></td></tr>
+                    </tbody>
+                </table>
+                {% if office_ocr_available is defined %}
+                <p><strong>On this server:</strong> {% if office_ocr_available %}Office documents are supported (LibreOffice is installed).{% else %}Office documents are <strong>not</strong> supported (this installation was built without LibreOffice). Save or export them as PDF and send the PDF instead.{% endif %}</p>
+                {% endif %}
+                <p><strong>Why LibreOffice.</strong> MindRouter uses LibreOffice for one job: preparing Office documents for OCR. It lays the document out into pages, the way it would print, and those pages go to the OCR model as images. The model then sees the document as a person would, so it keeps the reading order of columns, text boxes, tables and slides, and reads text that exists only inside pictures, such as a scanned page pasted into a report or a screenshot on a slide. LibreOffice also opens the older DOC, PPT and XLS formats. It is a large dependency, though, so administrators can leave it out for a much smaller installation. Without it, <code>/v1/ocr</code> and <code>/v1/ocrmd</code> still read images and PDFs, and answer an Office document with <code>415</code> and a message asking for a PDF; nothing is charged to your quota. Chat attachments are not affected either way: the chat reads the text of DOCX, XLSX and PPTX files directly.</p>
 
                 <h4>How It Works</h4>
                 <ol>
@@ -2067,7 +2075,7 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                 <table class="table table-sm">
                     <thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Description</th></tr></thead>
                     <tbody>
-                        <tr><td><code>file</code></td><td>file</td><td><em>required</em></td><td>The document to OCR (image, PDF, or Office file)</td></tr>
+                        <tr><td><code>file</code></td><td>file</td><td><em>required</em></td><td>The document to OCR: an image, a PDF, or an Office file where the server has LibreOffice (see <a href="#ocr-formats">Supported Formats</a>)</td></tr>
                         <tr><td><code>model</code></td><td>string</td><td>Admin-configured</td><td>Multimodal model to use (must support vision)</td></tr>
                         <tr><td><code>output_format</code></td><td>string</td><td><code>markdown</code></td><td><code>markdown</code> or <code>json</code></td></tr>
                         <tr><td><code>chunk_size</code></td><td>int</td><td>6</td><td>Pages per chunk for multi-page documents</td></tr>
