@@ -236,8 +236,8 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                     </tbody>
                 </table>
                 <div class="alert alert-warning">
-                    <strong>Development credentials &mdash; not for production.</strong>
-                    <code>admin123</code> is a documented default and must never be left in place on a reachable deployment. Seed production once with <code>ADMIN_PASSWORD</code> set to a strong secret, then change the password from the dashboard. This first admin is what lets you reach Admin &rarr; Branding, SSO configuration, and node registration.
+                    <strong>Development credentials: not for production.</strong>
+                    <code>admin123</code> is a documented default and must never be left in place on a reachable deployment. In production, create the first admin with <code>python -m backend.app.bootstrap admin</code>, which asks for the password and prints only the new API key (<code>deploy/DEPLOYMENT.md</code>, Step 8). The same command line has <code>check</code>, which checks the configuration before anything starts, and <code>schema</code>, which says whether the database schema matches this release. This first admin is what lets you reach Admin &rarr; Branding, SSO configuration, and node registration.
                 </div>
 
                 <h3>Accessing the Application</h3>
@@ -1148,7 +1148,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                     </thead>
                     <tbody>
                         <tr><td>GET</td><td><code>/healthz</code></td><td>None</td><td>Liveness probe (always 200 if app is running)</td></tr>
-                        <tr><td>GET</td><td><code>/readyz</code></td><td>None</td><td>Readiness probe (checks DB + healthy backends)</td></tr>
+                        <tr><td>GET</td><td><code>/readyz</code></td><td>None</td><td>Readiness probe (checks the database, that its schema is at this release's revision, and healthy backends)</td></tr>
                         <tr><td>GET</td><td><code>/metrics</code></td><td>None</td><td>Prometheus metrics (text format)</td></tr>
                         <tr><td>GET</td><td><code>/status</code></td><td>None</td><td>Cluster status summary (JSON)</td></tr>
                         <tr><td>GET</td><td><code>/api/cluster/total-tokens</code></td><td>None</td><td>Total tokens ever served (cached 10s)</td></tr>

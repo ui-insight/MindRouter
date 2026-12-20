@@ -152,5 +152,20 @@ class TestBootstrapDocumented:
         assert "DEPLOYMENT.md" in doc
 
     def test_admin_api_key_prefix_requirement_documented(self):
+        # The seeder (development) documents its ADMIN_API_KEY prefix rule in
+        # the README; production uses the bootstrap command (2.9.125), whose
+        # key the guide says starts with mr2_.
+        readme = (_REPO / "README.md").read_text()
+        assert "ADMIN_API_KEY" in readme and "must start with `mr2_`" in readme
         doc = (_REPO / "deploy" / "DEPLOYMENT.md").read_text()
-        assert "mr2_" in doc and "ADMIN_API_KEY" in doc
+        assert "mr2_" in doc
+
+    def test_production_guide_uses_the_bootstrap_command(self):
+        """The guide's first admin comes from the bootstrap command, which has
+        no default password, not from the development seeder (admin123)."""
+        doc = (_REPO / "deploy" / "DEPLOYMENT.md").read_text()
+        step8 = doc[doc.index("## Step 8:"):doc.index("### Making an SSO identity the admin")]
+        assert "python -m backend.app.bootstrap admin" in step8
+        assert "python scripts/seed_dev_data.py" not in doc
+        step7 = doc[doc.index("## Step 7:"):doc.index("## Step 8:")]
+        assert step7.index("bootstrap check") < step7.index("alembic upgrade head")

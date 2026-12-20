@@ -34,6 +34,7 @@ from backend.app.core import redis_client
 from backend.app.core.scheduler.policy import get_scheduler
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.db.models import MODELLESS_ENGINES, BackendEngine, Request as DBRequest, RequestStatus
+from backend.app.db.schema_version import check_schema
 from backend.app.db.session import AsyncSessionLocal
 from backend.app.logging_config import get_logger
 from backend.app.settings import get_settings
@@ -88,6 +89,11 @@ async def liveness_probe() -> Dict[str, str]:
     return {"status": "alive", "timestamp": datetime.now(timezone.utc).isoformat()}
 
 
+# The last schema state /readyz logged, so a probe polled every few seconds
+# logs a problem once per change instead of on every request.
+_last_schema_state: str = "current"
+
+
 @router.get("/readyz")
 async def readiness_probe() -> Dict[str, Any]:
     """
@@ -95,10 +101,13 @@ async def readiness_probe() -> Dict[str, Any]:
 
     Checks:
     - Database connectivity
+    - The database schema is at this release's migrations
     - At least one healthy backend available
     """
+    global _last_schema_state
     checks = {
         "database": False,
+        "schema": False,
         "backends": False,
     }
 
@@ -116,6 +125,24 @@ async def readiness_probe() -> Dict[str, Any]:
             checks["database"] = True
     except Exception as e:
         logger.warning("readyz_database_check_failed", error=str(e))
+
+    # Check the schema revision (only worth asking a database that answered)
+    if checks["database"]:
+        try:
+            schema = await check_schema()
+            checks["schema"] = schema.ok
+            if schema.state != _last_schema_state and not schema.ok:
+                logger.warning(
+                    "readyz_schema_check_failed",
+                    state=schema.state,
+                    database=list(schema.database),
+                    expected=list(schema.expected),
+                    error=schema.error,
+                    note=schema.message(),
+                )
+            _last_schema_state = schema.state
+        except Exception as e:
+            logger.warning("readyz_schema_check_failed", error=str(e))
 
     # Check backends
     try:

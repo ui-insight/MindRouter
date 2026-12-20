@@ -220,10 +220,12 @@ overrides (all optional env vars):
 | `ADMIN_API_KEY` | Use this exact key instead of minting a random one |
 | `MINT_ADMIN_KEY=1` | Mint an additional key for an already-existing admin |
 
-> **Development only.** `admin123` is a well-known password — never run the
-> seeder with defaults on an internet-reachable deployment. For production, run
-> it once with `ADMIN_PASSWORD` set to a strong secret (and `ADMIN_API_KEY` if
-> you manage keys elsewhere), then change the password from the dashboard.
+> **Development only.** `admin123` is a well-known password: never run the
+> seeder with defaults on an internet-reachable deployment. In production,
+> create the first admin with `python -m backend.app.bootstrap admin`, which
+> asks for the password and prints only the new API key (see
+> [deploy/DEPLOYMENT.md](deploy/DEPLOYMENT.md), Step 8). `ADMIN_API_KEY`, if you
+> supply one to the seeder, must start with `mr2_`.
 > You need this first admin to reach Admin → Branding, SSO, and node
 > configuration.
 
