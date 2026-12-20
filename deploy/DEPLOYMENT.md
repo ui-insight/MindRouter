@@ -1,35 +1,42 @@
 # MindRouter Deployment Guide - Rocky Linux 8
 
+This guide installs the production stack, `docker-compose.prod.yml`, on one gateway host: nginx terminating TLS in front of the app, with MariaDB, an archive MariaDB and Redis on a private Docker network. The commands are for Rocky Linux 8. On another distribution, install Docker Engine and the Compose plugin from Docker's own repository and adapt the package and firewall commands.
+
 ## Prerequisites
 
-- Rocky Linux 8 VM with root/sudo access
-- Docker and Docker Compose installed
-- Git installed
-- SSL certificate (self-signed for testing, or real cert for production)
+- A Rocky Linux 8 host with sudo access, and a DNS name pointing at it
+- Docker Engine with the Docker Compose plugin **2.24 or later** (`docker compose version`; Step 1 installs both)
+- Git
+- A TLS certificate and key for that name (Step 5 covers a self-signed pair for testing and Let's Encrypt)
 
-> **Reverse proxy:** The production Docker Compose stack includes an nginx container that handles TLS termination and reverse proxying on ports 80/443. You do **not** need to install a separate web server (Apache, nginx, etc.) on the host. If you prefer to use an external reverse proxy (e.g., Apache httpd), see [Alternative: External Apache Reverse Proxy](#alternative-external-apache-reverse-proxy) below and remove the `nginx` service from `docker-compose.prod.yml`.
+> **Reverse proxy:** The production stack includes an nginx container that handles TLS termination and reverse proxying on ports 80/443. You do **not** need to install a separate web server (Apache, nginx, etc.) on the host. If you prefer to use an external reverse proxy (e.g., Apache httpd), see [Alternative: External Apache Reverse Proxy](#alternative-external-apache-reverse-proxy) below and remove the `nginx` service from `docker-compose.prod.yml`.
 
-> **Request body size limits come from the proxies, not from the app.** The application enforces no body-size ceiling of its own: `MAX_REQUEST_SIZE` exists in `settings.py` and `.env.example`, but nothing in `backend/` reads it, so changing it has no effect. The effective limiter is the gateway proxy — `client_max_body_size 50m` in this repo's `nginx/nginx.conf` (or `LimitRequestBody 52428800` in `deploy/apache-mindrouter.conf` if you run the external-Apache variant) — and an oversized request gets that proxy's opaque `413 Request Entity Too Large` HTML, not a JSON error. Easy to forget: the **nginx TLS proxies on each GPU inference node** count too, and get a raw nginx default of 1 MB unless configured. Full-transcript agent clients (Codex/Responses API) exceed 1 MB routinely and will see a 413 from the node proxy. Each inference node carries `/etc/nginx/conf.d/00-body-size.conf` with `client_max_body_size 64m;` (http-level, covers all server blocks). Raise the gateway and the node configs together — every hop in the chain must allow the largest legitimate request.
+> **Request body size limits come from the proxies, not from the app.** The application enforces no body-size ceiling of its own: `MAX_REQUEST_SIZE` exists in `settings.py` and `.env.example`, but nothing in `backend/` reads it, so changing it has no effect. The effective limiter is the gateway proxy: `client_max_body_size 50m` in this repo's `nginx/nginx.conf` (or `LimitRequestBody 52428800` in `deploy/apache-mindrouter.conf` if you run the external-Apache variant). An oversized request gets that proxy's `413 Request Entity Too Large` HTML page, not a JSON error. Easy to forget: the **nginx TLS proxies on each GPU inference node** count too, and get a raw nginx default of 1 MB unless configured. Full-transcript agent clients (Codex/Responses API) exceed 1 MB routinely and will see a 413 from the node proxy. Each inference node carries `/etc/nginx/conf.d/00-body-size.conf` with `client_max_body_size 64m;` (http-level, covers all server blocks). Raise the gateway and the node configs together: every hop in the chain must allow the largest legitimate request.
 
-> **Which Compose file this guide uses.** Every command below drives **`docker-compose.prod.yml`** — the hardened stack (nginx TLS terminator, no host-exposed database or Redis, configured through `env_file: .env.prod`). The flag is not optional; each `docker compose` invocation must name the file:
+> **Which Compose file this guide uses.** Every command below names **`docker-compose.prod.yml`**:
 >
 > ```bash
 > docker compose -f docker-compose.prod.yml <command>
 > ```
 >
-> The repository ships a **second, different stack** in `docker-compose.yml`, and that is what a bare `docker compose up -d` starts — host networking, an `environment:` passthrough block instead of `env_file:`, and its own volume layout. On a host deployed with this guide, a bare `docker compose` command does **not** restart your stack; it brings up the other one alongside it. If you want the bare commands to resolve correctly anyway, export `COMPOSE_FILE=docker-compose.prod.yml` in the deployment shell.
+> The repository also ships `docker-compose.yml`, a **different** stack (host networking, an `environment:` passthrough block, its own volume layout) whose services have the same names. Both files sit in the same directory, so Compose gives them the same project name: on this host a bare `docker compose up -d` would **replace** your running app, mariadb, mariadb-archive and redis containers with that stack's definitions, not start a second copy. `.env.prod.example` sets `COMPOSE_FILE=docker-compose.prod.yml`, which makes bare commands in this directory use the production stack. Keep that line in your `.env`.
+
+> **Where settings live.** All settings go in **`.env`**, next to `docker-compose.prod.yml`. Compose reads it both to fill in the `${VARIABLES}` in the compose file (the Redis password, the data directories, the worker count, the LibreOffice choice) and as the settings file for every container. Installs from before 2.9.124 kept container settings in `.env.prod`; that file is still read when present, and `.env` wins when both set the same key. See [Upgrading an install from before 2.9.124](#upgrading-an-install-from-before-29124).
 
 ## Step 1: Install Dependencies (if needed)
 
 ```bash
-# Install Docker
+# Install Docker Engine and the Compose plugin
 sudo dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo
 sudo dnf install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
 sudo systemctl enable --now docker
-sudo usermod -aG docker $USER
+sudo usermod -aG docker $USER    # log out and back in for this to apply
 
 # Install Git
 sudo dnf install -y git
+
+# Compose must be 2.24 or later
+docker compose version
 ```
 
 ## Step 2: Clone Repository
@@ -47,46 +54,47 @@ git clone https://github.com/ui-insight/MindRouter.git .
 ## Step 3: Configure Environment
 
 ```bash
-# Copy and edit production environment file
-cp .env.prod.example .env.prod
+# Start from the production example, and keep the file private
+cp .env.prod.example .env
+chmod 600 .env
 
-# Generate secure passwords and secret key
-python3 -c "import secrets; print('SECRET_KEY=' + secrets.token_hex(32))"
-python3 -c "import secrets; print('DB_PASSWORD=' + secrets.token_urlsafe(24))"
-python3 -c "import secrets; print('REDIS_PASSWORD=' + secrets.token_urlsafe(24))"
+# Generate a value for each secret: SECRET_KEY, MYSQL_ROOT_PASSWORD,
+# MYSQL_PASSWORD and REDIS_PASSWORD (run it once per secret)
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 
-# Edit .env.prod with your values
-nano .env.prod
+# Edit .env with your values
+nano .env
 ```
 
-**Important: Update these values in .env.prod:**
-- `SECRET_KEY` - Generated secret
-- `MYSQL_ROOT_PASSWORD` - Secure root password
-- `MYSQL_PASSWORD` and in `DATABASE_URL` - Same secure password
-- `REDIS_PASSWORD` and in `REDIS_URL` - Same secure password
-- `CORS_ORIGINS` - Your actual domain
-- `APP_BASE_URL` - Your own public HTTPS origin, e.g. `https://mindrouter.example.com` (scheme + host, no trailing slash or path)
-- `ARCHIVE_DB_HOST_PATH`, `ARTIFACT_HOST_PATH`, `VIDEO_HOST_PATH` - Host directories for persistent data (see below)
+**Update these values in `.env`:**
 
-> **`APP_BASE_URL` must be set to *your* hostname before enabling SSO.** Every OIDC and Google redirect URI, and the SAML `Destination`/`Recipient` check, is derived from this value rather than from request headers. Nothing validates it at startup, so a wrong value never fails loudly — you get a working-looking deployment whose only symptom is a `redirect_uri_mismatch` at the identity provider, which reads like an IdP misconfiguration. Leaving it blank is equally wrong: the code then falls back to the request's scheme and `Host` header. Set it in Step 3, before you configure any provider.
+- `APP_BASE_URL`: your own public HTTPS origin, e.g. `https://mindrouter.example.com` (scheme and host, no trailing slash or path). Use the same origin in `CORS_ORIGINS`, and in `AZURE_AD_REDIRECT_URI` if you will use Azure sign-in.
+- `SECRET_KEY`: a generated secret (the app refuses to start with fewer than 32 characters).
+- `MYSQL_ROOT_PASSWORD`: a generated secret.
+- `MYSQL_PASSWORD`: a generated secret, and the **same** password inside `DATABASE_URL` and `ARCHIVE_DATABASE_URL`.
+- `REDIS_PASSWORD`: a generated secret. It appears only here: the stack builds the app's Redis URL from it.
+- `UVICORN_WORKERS`, `DATABASE_POOL_SIZE` and `DATABASE_MAX_OVERFLOW`: see [Uvicorn Worker Count](#uvicorn-worker-count).
+- The host data directories (below).
 
-**Host data paths.** Several data sets live in directories on the host rather than in named volumes. Point each variable at an absolute path that exists on *this* machine:
+Values are used as written, except that `$` starts a variable reference, so a literal `$` must be written `$$`. The generated secrets never contain one.
 
-| Variable | Holds |
-|----------|-------|
-| `ARCHIVE_DB_HOST_PATH` | Archive MariaDB data directory (the `mariadb-archive` service) |
-| `ARTIFACT_HOST_PATH` | Generated image artifacts served back to users |
-| `VIDEO_HOST_PATH` | Generated video files |
+> **`APP_BASE_URL` must be set to *your* hostname before enabling SSO.** Every OIDC and Google redirect URI, and the SAML `Destination`/`Recipient` check, is built from this value and never from request headers. Nothing validates it at startup, so a wrong value never fails loudly: you get a working-looking deployment whose only symptom is a `redirect_uri_mismatch` at the identity provider, which reads like an IdP misconfiguration. Left blank, every SSO login is refused with an error banner (and `sso_app_base_url_missing` in the log); left out of the file entirely, the app uses the placeholder `https://your-domain.example.com`. Set it now, before you configure any provider.
 
-Create them, and hand the app's directories to uid 1000, **before** the first start:
+**Host data directories.** The app keeps its files in directories on the host, set in `.env`:
 
-```bash
-sudo mkdir -p /srv/mindrouter/{archivedb,artifacts,video}
-sudo chown -R 1000:1000 /srv/mindrouter/artifacts /srv/mindrouter/video
-```
+| Variable | Holds | Example value |
+|----------|-------|---------------|
+| `ARTIFACT_HOST_PATH` | Generated image artifacts served back to users | `/srv/mindrouter/artifacts` |
+| `CHAT_FILES_HOST_PATH` | Files uploaded in the chat UI | `/srv/mindrouter/chat_files` |
+| `VIDEO_HOST_PATH` | Generated videos | `/srv/mindrouter/video` |
+| `MESH_HOST_PATH` | Generated 3D meshes | `/srv/mindrouter/mesh` |
+| `LOG_HOST_PATH` | The app's log file, if `LOG_FILE` is set | `/srv/mindrouter/logs` |
 
-The `chown` is the part that bites. Docker silently creates a missing bind-mount source as a **root-owned** directory, while the application container runs as **uid 1000**. A root-owned artifact directory does not stop anything: the container starts, passes its health check, serves traffic, and then every artifact and upload write fails at runtime, long after the deploy looked successful. Leave the archive database directory alone — the MariaDB image initializes and takes ownership of its own data directory on first start.
+Keep them outside the git checkout, so a `git clean` can never delete them. You do not need to create them or change their owner: Docker creates a missing directory, and the stack's `storage-init` service hands each one to uid 1000 (the app's user) before the app starts. A directory left out of `.env` falls back to `/opt/mindrouter/<name>`, the fixed paths the stack used before 2.9.124.
 
+The two databases stay in Docker volumes unless you set `MARIADB_HOST_PATH` and `ARCHIVE_DB_HOST_PATH` (commented out in the example). Set those only on a new install, before the first start: an existing database stays in its volume, and pointing either variable at an empty directory starts an empty database. MariaDB takes ownership of its own directory. Redis data and uploaded branding (logos, favicon) always stay in Docker volumes.
+
+**The archive database.** `ARCHIVE_DATABASE_URL` connects the app to the stack's `mariadb-archive` service. With it set, expired requests, audit content and chats are copied there before they are removed from the main database. Without it the archive database still runs, but nothing is archived: when the retention period ends (90 days by default, **Admin → Retention**), the data is deleted.
 
 **Choose: with or without LibreOffice.** The image includes LibreOffice by default. MindRouter uses it for one thing: letting `/v1/ocr` and `/v1/ocrmd` read Office documents (DOCX, PPTX, XLSX, DOC, PPT, XLS). LibreOffice lays each document out into pages, the way it would print, and the OCR model reads those pages as images, so it keeps the reading order of columns, text boxes, tables and slides, reads text that exists only inside pictures (a scan pasted into a report, a screenshot on a slide), and handles the older binary formats. It is also the largest optional part of the image.
 
@@ -97,17 +105,27 @@ The `chown` is the part that bites. Docker silently creates a missing bind-mount
 | Chat attachments (DOCX, XLSX, PPTX text) | Yes | Yes (read with Python libraries) |
 | Image size | Larger | Smaller (LibreOffice is the largest optional part) |
 
-For many sites leaving it out is a worthwhile trade: users can still OCR an Office document by exporting it to PDF first. To leave it out, record the choice in the `.env` file next to the compose file (create it if it does not exist). It is a **build** setting, so it does **not** go in `.env.prod`, which only reaches the running container:
+For many sites leaving it out is a worthwhile trade: users can still OCR an Office document by exporting it to PDF first. To leave it out, set `INSTALL_LIBREOFFICE=false` in `.env`:
 
 ```bash
-echo "INSTALL_LIBREOFFICE=false" >> .env
+sed -i 's/^INSTALL_LIBREOFFICE=.*/INSTALL_LIBREOFFICE=false/' .env
 ```
 
-Every later `docker compose -f docker-compose.prod.yml ... --build` then keeps LibreOffice out. To add it back, set the line to `true` (or delete it) and rebuild. The value must be `true` or `false`; anything else fails the build.
+It is a **build** setting: every later build keeps LibreOffice out. To add it back, set it to `true` and rebuild. The value must be `true` or `false`; anything else fails the build.
 
-## Step 4: Configure SSL Certificate
+## Step 4: Configure Firewall
 
-The Docker nginx container expects SSL certificates at `./nginx/ssl/`.
+Open HTTP and HTTPS now: a Let's Encrypt certificate (Step 5) needs port 80 to be reachable.
+
+```bash
+sudo firewall-cmd --permanent --add-service=http
+sudo firewall-cmd --permanent --add-service=https
+sudo firewall-cmd --reload
+```
+
+## Step 5: Configure the TLS Certificate
+
+The nginx container reads the certificate chain from `nginx/ssl/fullchain.crt` and the key from `nginx/ssl/server.key`. `nginx/nginx.conf` itself needs no edits: each port has a single server block, so it answers for any hostname. (Editing the tracked file would also get in the way of later upgrades.) `nginx/ssl/` is gitignored.
 
 ```bash
 cd /opt/mindrouter
@@ -123,55 +141,72 @@ openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
 ```
 
 ### Option B: Let's Encrypt (production)
+
+certbot comes from EPEL, and its standalone mode needs port 80, so get the first certificate before the stack (and its nginx) is running:
+
 ```bash
+sudo dnf install -y epel-release
 sudo dnf install -y certbot
 sudo certbot certonly --standalone -d mindrouter.example.com
 
-# Copy certs to nginx/ssl (or symlink)
 sudo cp /etc/letsencrypt/live/mindrouter.example.com/fullchain.pem nginx/ssl/fullchain.crt
 sudo cp /etc/letsencrypt/live/mindrouter.example.com/privkey.pem nginx/ssl/server.key
 ```
 
-## Step 5: Configure Nginx
+Let's Encrypt certificates expire after 90 days. Once the stack is running, nginx holds port 80, so renewal has to stop nginx briefly and copy the new files in afterwards. certbot runs scripts in its hook directories on every renewal:
 
 ```bash
-# Edit nginx config to match your domain
-nano nginx/nginx.conf
-# Update server_name to your actual domain
-# Verify ssl_certificate and ssl_certificate_key paths match nginx/ssl/ filenames
+sudo tee /etc/letsencrypt/renewal-hooks/pre/mindrouter.sh <<'EOF'
+#!/bin/sh
+docker compose -f /opt/mindrouter/docker-compose.prod.yml stop nginx
+EOF
+sudo tee /etc/letsencrypt/renewal-hooks/post/mindrouter.sh <<'EOF'
+#!/bin/sh
+cp /etc/letsencrypt/live/mindrouter.example.com/fullchain.pem /opt/mindrouter/nginx/ssl/fullchain.crt
+cp /etc/letsencrypt/live/mindrouter.example.com/privkey.pem /opt/mindrouter/nginx/ssl/server.key
+docker compose -f /opt/mindrouter/docker-compose.prod.yml start nginx
+EOF
+sudo chmod 755 /etc/letsencrypt/renewal-hooks/pre/mindrouter.sh /etc/letsencrypt/renewal-hooks/post/mindrouter.sh
+
+sudo systemctl enable --now certbot-renew.timer
+sudo certbot renew --dry-run    # after Step 7, to check the hooks
 ```
 
-## Step 6: Configure Firewall
-
-```bash
-# Open HTTP and HTTPS ports
-sudo firewall-cmd --permanent --add-service=http
-sudo firewall-cmd --permanent --add-service=https
-sudo firewall-cmd --reload
-```
-
-## Step 7: Configure SELinux (if enabled)
+## Step 6: Configure SELinux (if enabled)
 
 ```bash
 # If you have issues with Docker networking, you may need:
 sudo setsebool -P container_manage_cgroup 1
 ```
 
-## Step 8: Start the Application
+## Step 7: Build and Start
+
+On a fresh database the schema must exist before the app starts: the app reads the `backends` table during startup, and on an empty database its workers fail and keep restarting. So start the databases, create the schema in a one-off container, then start everything else:
 
 ```bash
 cd /opt/mindrouter
 
-# Build and start containers. LibreOffice is included unless you chose
-# otherwise in Step 3 (INSTALL_LIBREOFFICE=false in .env or the shell).
-docker compose -f docker-compose.prod.yml up -d --build
+# 1. Build the app image (with or without LibreOffice, as chosen in Step 3)
+docker compose -f docker-compose.prod.yml build
 
-# Check status
+# 2. Start the databases and Redis, and wait until they are healthy
+docker compose -f docker-compose.prod.yml up -d --wait mariadb mariadb-archive redis
+
+# 3. Create the schema (a one-off app container, removed afterwards)
+docker compose -f docker-compose.prod.yml run --rm app alembic upgrade head
+
+# 4. Start everything else
+docker compose -f docker-compose.prod.yml up -d
+
+# Check status: every service should be running and healthy, except
+# storage-init, which exits once it has set up the data directories
 docker compose -f docker-compose.prod.yml ps
 
 # View logs
 docker compose -f docker-compose.prod.yml logs -f app
 ```
+
+**Alternative to step 3:** let the app migrate itself on first boot, with `RUN_MIGRATIONS=1 docker compose -f docker-compose.prod.yml up -d` in place of steps 3 and 4. It runs `alembic upgrade head` inside the app before anything reads the schema, and concurrent workers wait on a database lock so only one applies it. The one-off container remains the recommendation, because a failed migration there is a plain command failure instead of an app that will not start. `RUN_MIGRATIONS` is read from the shell or `.env` (blank means `false`), never from `.env.prod`; if you put it in `.env`, remove it once the schema is at head.
 
 ### Check: with or without LibreOffice
 
@@ -181,99 +216,65 @@ docker compose -f docker-compose.prod.yml logs -f app
 docker compose -f docker-compose.prod.yml logs app | grep ocr_office_documents
 ```
 
-To change your mind later, edit `INSTALL_LIBREOFFICE` in `.env` (see Step 3) and rebuild with the command above. See [Building without LibreOffice](../README.md#building-without-libreoffice) for the full comparison.
+To change your mind later, edit `INSTALL_LIBREOFFICE` in `.env` (see Step 3), then rebuild and restart the app (`docker compose -f docker-compose.prod.yml up -d --build app`). See [Building without LibreOffice](../README.md#building-without-libreoffice) for the full comparison.
 
-## Step 9: Run Database Migrations
-
-```bash
-# Run Alembic migrations
-docker compose -f docker-compose.prod.yml exec app alembic upgrade head
-```
-
-## Step 9b: Bootstrap the First Admin Account
+## Step 8: Bootstrap the First Admin Account
 
 A fresh database has **no users**. Until an admin exists you cannot reach the
-admin dashboard at all — including **Admin → Branding**, which supplies the
+admin dashboard at all, including **Admin → Branding**, which supplies the
 institution name used as the SSO button label, and **Admin → Groups**, which
 must contain any group you name in an SSO `*_DEFAULT_GROUP` variable. Treat this
 step as required, not optional.
 
 The bootstrap tool is `scripts/seed_dev_data.py`. Its banner says
 "MindRouter Development Data Seeder", but it is the only first-admin path
-shipped, and it is safe to run in production **provided you set a password**:
+shipped, and it is safe to run in production **provided you set a password**.
+Read the password into the shell's environment first, so it never appears on a
+command line (where `ps` and your shell history would show it):
 
 ```bash
-docker compose -f docker-compose.prod.yml exec \
-  -e ADMIN_PASSWORD='<strong-unique-password>' \
+read -rs -p 'Admin password: ' ADMIN_PASSWORD; echo; export ADMIN_PASSWORD
+docker compose -f docker-compose.prod.yml exec -e ADMIN_PASSWORD \
   app python scripts/seed_dev_data.py
+unset ADMIN_PASSWORD
 ```
 
 What it creates:
 
-- The seven default groups (`students`, `staff`, `faculty`, `researchers`, `admin`, `nerds`, `other`) if the migrations have not already created them.
+- The default groups if the migrations have not already created them.
 - Exactly **one** user: `admin` / `admin@mindrouter.local`, role `ADMIN`, in the `admin` group, with a quota row. It creates no other accounts.
-- One API key for that user, printed once as a single parseable line, `ADMIN_API_KEY=mr2_...`. Capture it now — it cannot be redisplayed.
+- One API key for that user, printed once as a single parseable line, `ADMIN_API_KEY=mr2_...`. Capture it now: it cannot be redisplayed.
 
 Environment overrides it honors:
 
 | Variable | Effect |
 |----------|--------|
-| `ADMIN_PASSWORD` | Password for the admin account. **Defaults to `admin123` if unset** — never accept that default on an internet-reachable host. |
-| `ADMIN_API_KEY` | Use this exact key instead of minting a random one. **Must start with `mr2_`** — authentication rejects any other prefix before it even looks the key up, so a key without it would silently 401 forever. Since 2.9.8 the script refuses to run rather than store an unusable key. |
+| `ADMIN_PASSWORD` | Password for the admin account. **Defaults to `admin123` if unset**: never accept that default on an internet-reachable host. |
+| `ADMIN_API_KEY` | Use this exact key instead of minting a random one. **Must start with `mr2_`**: authentication rejects any other prefix before it even looks the key up, so a key without it would silently 401 forever. Since 2.9.8 the script refuses to run rather than store an unusable key. |
 | `MINT_ADMIN_KEY=1` | Issue an additional API key for an admin that already exists. |
 
 Two behaviors worth knowing before you run it:
 
-- **It is idempotent, and that cuts both ways.** If `admin` already exists the script leaves it untouched and exits without minting a key (unless `ADMIN_API_KEY` or `MINT_ADMIN_KEY` is set). `ADMIN_PASSWORD` therefore applies **only at creation** — it will not reset a forgotten password.
+- **It is idempotent, and that cuts both ways.** If `admin` already exists the script leaves it untouched and exits without minting a key (unless `ADMIN_API_KEY` or `MINT_ADMIN_KEY` is set). `ADMIN_PASSWORD` therefore applies **only at creation**: it will not reset a forgotten password.
 - **The closing banner always prints `admin / admin123` verbatim**, even when you supplied `ADMIN_PASSWORD`. It is a hardcoded string, not a readback of what was set. Ignore it and use the password you passed.
 
 Then, immediately:
 
 1. Log in at `https://your-domain/login` as `admin`.
-2. Change the password from the account page (do this even if you set a strong `ADMIN_PASSWORD`, since it was visible to your shell history and to anyone reading the deploy transcript).
-3. Set **Admin → Branding → Institution / organization name** if you plan to enable SSO — it is what the primary SSO button is labeled with.
-
-### Ordering on a truly fresh database
-
-The app reads the `backends` table during startup, so on an unmigrated
-database it exits before it can serve — and the `docker compose exec` you need
-in order to migrate then races the restart loop. Bring the schema up **before**
-the app serves traffic, either way round:
-
-```bash
-# Option A — migrate out of band (recommended, and required for multi-worker)
-docker compose -f docker-compose.prod.yml up -d mariadb
-docker compose -f docker-compose.prod.yml run --rm app alembic upgrade head
-docker compose -f docker-compose.prod.yml up -d
-
-# Option B — let the app migrate itself on first boot
-RUN_MIGRATIONS=1 docker compose -f docker-compose.prod.yml up -d
-```
-
-`RUN_MIGRATIONS=1` runs `alembic upgrade head` inside the app before anything
-reads the schema. Concurrent workers are serialized on a database advisory lock,
-so one applies the DDL and the others wait — but Option A remains the
-recommendation, because a migration failure there is a plain command failure
-instead of a container that won't start. Unset the flag once the schema is at
-head.
-
-Two upgrade notes: this flag was inert-and-then-fatal before 2.9.8, so don't
-carry a `RUN_MIGRATIONS=1` value forward from an old `.env` without re-reading
-this. And when you finish with it, **delete the line rather than blanking it** —
-`env_file` passes `RUN_MIGRATIONS=` through as an empty string, which fails
-boolean validation and stops the app from starting.
+2. Change the password from the account page.
+3. Set **Admin → Branding → Institution / organization name** if you plan to enable SSO: it is what the primary SSO button is labeled with.
 
 ### Making an SSO identity the admin
 
 SSO **cannot** produce the first admin on its own: newly provisioned SSO users
-land in a **non-admin** group chosen at provision time — the provider's
-`*_DEFAULT_GROUP` (default `other`), or for Azure the `jobTitle` mapping
-(`students`/`faculty`/`staff`, falling back to `AZURE_AD_DEFAULT_GROUP`) —
-nothing promotes a first user, and creating an API key to drive the admin API
+land in a **non-admin** group chosen at provision time (the provider's
+`*_DEFAULT_GROUP`, default `other`, or for Azure the `jobTitle` mapping to
+`students`/`faculty`/`staff`, falling back to `AZURE_AD_DEFAULT_GROUP`).
+Nothing promotes a first user, and creating an API key to drive the admin API
 requires a principal that does not exist yet. Bootstrap the local `admin` above
 first, then use **one** of these:
 
-1. **Email pre-linking (cleanest — do it before your first SSO login).** As the
+1. **Email pre-linking (cleanest: do it before your first SSO login).** As the
    local `admin`, create an account (Admin → Users → Create Local User) whose
    email exactly matches your institutional SSO email, and put it in the `admin`
    group. Your first SSO login then *links to that existing account* and keeps
@@ -287,7 +288,7 @@ first, then use **one** of these:
 Do **not** set a provider's `*_DEFAULT_GROUP` to `admin` as a shortcut: it makes
 **every** user from that provider an admin for as long as it is set, and the
 group is fixed at provision time, so accounts created meanwhile keep admin after
-you change it back. (For Azure it is not even reliable — the `jobTitle` mapping
+you change it back. (For Azure it is not even reliable: the `jobTitle` mapping
 is consulted first and silently overrides `AZURE_AD_DEFAULT_GROUP`.)
 
 Keep the local `admin` account. It is your way back in if SSO breaks, and an
@@ -295,36 +296,37 @@ SSO-provisioned account cannot be given a local password afterwards.
 
 ## Single sign-on (optional)
 
-SSO is **entirely environment-variable driven** — there is no admin-UI toggle. A
-provider is on when its required variables are present in `.env.prod` and off
+SSO is **entirely environment-variable driven**: there is no admin-UI toggle. A
+provider is on when its required variables are present in `.env` and off
 when they are unset.
 
 - **Azure AD / Entra ID, Google, generic OIDC, and SAML 2.0 are independent**, and any subset can run at once. The login page renders one button per enabled provider.
-- **Local username/password login never goes away.** SSO buttons appear alongside the local form, so the admin account from Step 9b remains usable if an IdP breaks.
+- **Local username/password login never goes away.** SSO buttons appear alongside the local form, so the admin account from Step 8 remains usable if an IdP breaks.
 - **`APP_BASE_URL` must already be correct** (Step 3). Redirect URIs and the SAML `Destination` check are built from it.
 - **SAML requires HTTPS.** Its SP-initiated handshake relies on a `SameSite=None; Secure` cookie, which browsers drop over plain HTTP.
-- **Button labels come from Admin → Branding**, so complete Step 9b first.
-- **Restart after changing any SSO variable** — settings are cached per worker process at startup:
+- **Keep `SESSION_COOKIE_SAMESITE=lax`** (the example's value). With `strict`, browsers do not send the session cookie on the redirect back from the identity provider, and users land on `/login` again.
+- **Button labels come from Admin → Branding**, so complete Step 8 first.
+- **Restart after changing any SSO variable**: settings are cached per worker process at startup:
   ```bash
   docker compose -f docker-compose.prod.yml up -d
   ```
 
-Per-provider walkthroughs — app registration, claim/attribute mapping, IdP
+Per-provider walkthroughs (app registration, claim/attribute mapping, IdP
 metadata, JIT provisioning, account-linking rules, and the full variable
-reference — are in **[../docs/sso-configuration.md](../docs/sso-configuration.md)**.
+reference) are in **[../docs/sso-configuration.md](../docs/sso-configuration.md)**.
 Follow that guide for the provider details; this section only covers how SSO
 fits into the deployment.
 
-## Step 10: Deploy GPU Sidecar Agents
+## Step 9: Deploy GPU Sidecar Agents
 
 Each GPU inference node needs a sidecar agent running to report GPU metrics back to MindRouter.
 
-### 10a. Install NVIDIA Container Toolkit
+### 9a. Install NVIDIA Container Toolkit
 
 The sidecar container requires GPU access via `--gpus all`. Install the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) on each GPU node:
 
 ```bash
-# RHEL/Rocky Linux (aspen nodes)
+# RHEL/Rocky Linux
 curl -s -L https://nvidia.github.io/libnvidia-container/stable/rpm/nvidia-container-toolkit.repo \
   | sudo tee /etc/yum.repos.d/nvidia-container-toolkit.repo
 sudo dnf install -y nvidia-container-toolkit
@@ -345,7 +347,7 @@ sudo systemctl restart docker
 docker run --rm --gpus all nvidia/cuda:12.2.0-base-ubuntu22.04 nvidia-smi
 ```
 
-### 10b. Configure Docker daemon network on each GPU node
+### 9b. Configure Docker daemon network on each GPU node
 
 Docker's default bridge network (`172.17.0.0/16`) can collide with campus or institutional routing. Configure each GPU node to use `10.x.x.x` address space:
 
@@ -369,17 +371,9 @@ EOF
 sudo systemctl restart docker
 ```
 
-### 10c. Deploy the sidecar container
+### 9c. Deploy the sidecar container
 
-The sidecar requires a `SIDECAR_SECRET_KEY` for authentication. Generate one per node:
-
-```bash
-python3 -c "import secrets; print(secrets.token_hex(32))"
-```
-
-Build and deploy the sidecar directly from GitHub on each GPU server. In production, bind the container to localhost only and use nginx as a reverse proxy.
-
-Create the sidecar configuration directory and env file (once per node):
+The sidecar requires a `SIDECAR_SECRET_KEY` for authentication. Generate one per node, in a root-only env file:
 
 ```bash
 ssh user@gpu-server
@@ -389,18 +383,14 @@ python3 -c "import secrets; print('SIDECAR_SECRET_KEY=' + secrets.token_hex(32))
 sudo chmod 600 /etc/mindrouter/sidecar.env
 ```
 
-Build and run:
+Build and deploy the sidecar directly from GitHub on each GPU server. Build the release tag that matches your gateway, so the two stay in step (`main` builds the latest code). In production, bind the container to localhost only and use nginx as a reverse proxy.
 
 ```bash
-# Build a specific release tag directly from GitHub (no clone needed)
-docker build -t mindrouter-sidecar:v2.0.0 \
+# Build a release tag directly from GitHub (no clone needed). The context is
+# <repository>#<tag or branch>:<directory>.
+docker build -t mindrouter-sidecar:v2.9.124 \
   -f Dockerfile.sidecar \
-  https://github.com/ui-insight/MindRouter.git#v2.0.0:sidecar
-
-# Or build latest from master
-docker build -t mindrouter-sidecar:latest \
-  -f Dockerfile.sidecar \
-  https://github.com/ui-insight/MindRouter.git:sidecar
+  https://github.com/ui-insight/MindRouter.git#v2.9.124:sidecar
 
 # Run bound to localhost only (nginx will proxy external traffic)
 docker run -d --name gpu-sidecar \
@@ -408,25 +398,22 @@ docker run -d --name gpu-sidecar \
   -p 127.0.0.1:18007:8007 \
   --env-file /etc/mindrouter/sidecar.env \
   --restart unless-stopped \
-  mindrouter-sidecar:v2.0.0
+  mindrouter-sidecar:v2.9.124
 ```
 
-To upgrade an existing sidecar to a new version:
+To upgrade an existing sidecar, build the new tag the same way, then replace the container:
 
 ```bash
-docker build -t mindrouter-sidecar:v2.0.0 \
-  -f Dockerfile.sidecar \
-  https://github.com/ui-insight/MindRouter.git#v2.0.0:sidecar
 docker stop gpu-sidecar && docker rm gpu-sidecar
 docker run -d --name gpu-sidecar \
   --gpus all \
   -p 127.0.0.1:18007:8007 \
   --env-file /etc/mindrouter/sidecar.env \
   --restart unless-stopped \
-  mindrouter-sidecar:v2.0.0
+  mindrouter-sidecar:<new tag>
 ```
 
-### 10d. Configure nginx reverse proxy
+### 9d. Configure nginx reverse proxy
 
 Install nginx and create a proxy config so MindRouter can reach the sidecar on port 8007:
 
@@ -455,6 +442,14 @@ server {
 }
 EOF
 
+# With SELinux enforcing, nginx may listen on 8007 and connect to the
+# sidecar only after these (otherwise: 502, "Permission denied" in its log)
+sudo setsebool -P httpd_can_network_connect 1
+sudo semanage port -a -t http_port_t -p tcp 8007
+
+# Let the gateway reach port 8007
+sudo firewall-cmd --permanent --add-port=8007/tcp && sudo firewall-cmd --reload
+
 sudo systemctl reload nginx
 ```
 
@@ -468,7 +463,7 @@ curl -H "X-Sidecar-Key: your-generated-key" http://localhost:8007/health
 curl -H "X-Sidecar-Key: your-generated-key" http://gpu-server.example.com:8007/health
 ```
 
-### 10e. Register the node in MindRouter
+### 9e. Register the node in MindRouter
 
 Include the same key that was set as `SIDECAR_SECRET_KEY` on the sidecar:
 
@@ -517,17 +512,21 @@ curl -X POST https://mindrouter.example.com/api/admin/backends/register \
 
 **Note:** `gpu_indices` is optional. Omit it to assign all GPUs on the node to the backend. Use it when multiple backends share the same physical server and you want each to report telemetry only for its assigned GPUs.
 
-## Step 11: Verify Deployment
+## Step 10: Verify Deployment
 
 ```bash
-# Test health endpoint directly
-curl http://127.0.0.1:8000/healthz
-
-# Test through Apache (replace with your domain)
-curl -k https://mindrouter.example.com/healthz
-
-# Check all services are healthy
+# Every service running and healthy (storage-init: exited with code 0)
 docker compose -f docker-compose.prod.yml ps
+
+# The app's health, from inside its container (the app has no host port)
+docker compose -f docker-compose.prod.yml exec app curl -fsS http://localhost:8000/healthz
+
+# Through nginx (add -k only for a self-signed certificate)
+curl -fsS https://mindrouter.example.com/healthz
+
+# The archive database is connected: expect archive_db_initialized,
+# not archive_db_init_failed
+docker compose -f docker-compose.prod.yml logs app | grep archive_db_
 
 # Test OpenAI-compatible endpoint
 curl -X POST https://mindrouter.example.com/v1/chat/completions \
@@ -542,7 +541,7 @@ curl -X POST https://mindrouter.example.com/anthropic/v1/messages \
   -d '{"model": "llama3.2", "max_tokens": 16, "messages": [{"role": "user", "content": "Say ok."}]}'
 
 # Verify sidecar connectivity (from MindRouter server)
-curl http://gpu1.example.com:8007/health
+curl -H "X-Sidecar-Key: your-generated-key" http://gpu1.example.com:8007/health
 
 # Verify node appears in telemetry
 curl -H "Authorization: Bearer admin-api-key" \
@@ -553,7 +552,7 @@ curl -H "Authorization: Bearer admin-api-key" \
 
 ## Uvicorn Worker Count
 
-The Dockerfile runs `uvicorn` with `--workers 8` by default. This should be adjusted based on available CPU cores in production. A common starting point is 2-4 workers per CPU core. Too many workers on a small VM will cause memory pressure; too few will underutilize the CPU.
+The stack runs `UVICORN_WORKERS` uvicorn worker processes, set in `.env` (2 if unset; the example sets 4). About one worker per CPU core is a reasonable start. Each worker is a separate process with its own memory and its own database connection pool, so too many workers on a small VM cause memory pressure, and the pool sizes must be kept in step (see the next section). After changing it, restart the app with `docker compose -f docker-compose.prod.yml up -d app`.
 
 ## MariaDB Tuning
 
@@ -564,8 +563,8 @@ The file `mariadb/custom.cnf` contains production tuning parameters that are mou
 | `innodb_buffer_pool_size` | `2G` | Adjust based on available RAM (typically 50-70% of total) |
 | `innodb_log_file_size` | `512M` | Larger log files improve write performance |
 | `innodb_io_capacity` | `2000` | Tune for SSD-backed storage |
-| `max_connections` | `512` | Each uvicorn worker has its own connection pool, so keep `UVICORN_WORKERS × (DATABASE_POOL_SIZE + DATABASE_MAX_OVERFLOW)`, plus admin clients, well under this. Production: 8 × (20 + 25) = 360. (Before 2.9.122 a separate `mcp` container added its own pool of 30 + 20; that service was removed.) Exceeding it turns one overloaded worker into "Too many connections" (error 1040) for everyone — see `docs/ocr-load-guard-deploy-notes.md` |
-| `slow_query_log` | `1` | Logs queries taking longer than 1 second |
+| `max_connections` | `512` | Each uvicorn worker has its own connection pool, so keep `UVICORN_WORKERS × (DATABASE_POOL_SIZE + DATABASE_MAX_OVERFLOW)`, plus admin clients, well under this. The example: 4 × (20 + 25) = 180; the reference deployment runs 8 × (20 + 25) = 360. Exceeding it turns one overloaded worker into "Too many connections" (error 1040) for everyone: see `docs/ocr-load-guard-deploy-notes.md` |
+| `slow_query_log` | `1` | Logs queries taking longer than 2 seconds (`long_query_time`) |
 
 Operators should adjust `innodb_buffer_pool_size` based on available RAM on the database host. On a dedicated MariaDB server, 50-70% of total RAM is a reasonable target.
 
@@ -575,35 +574,42 @@ Key nginx parameters in the production config that operators may need to adjust:
 
 | Parameter | Value | Notes |
 |-----------|-------|-------|
-| `client_max_body_size` | `50m` | Maximum upload/request body size. This is the deployment's effective limit — the app enforces none of its own |
-| `proxy_read_timeout` | `720s` | Must exceed the app's worst-case request lifetime for long-running LLM requests |
-| `proxy_send_timeout` | `720s` | Timeout for sending data to the proxied server |
+| `client_max_body_size` | `50m` | Maximum upload/request body size. This is the deployment's effective limit: the app enforces none of its own. **Admin → OCR** allows an upload limit up to 500 MB (100 MB by default); a limit above about 50 MB (about 37 MB for a base64 JSON upload) also needs this raised |
+| `proxy_read_timeout` | `780s` | Must exceed the app's worst-case request lifetime |
+| `proxy_send_timeout` | `780s` | Timeout for sending data to the proxied server |
 | `proxy_connect_timeout` | `60s` | Timeout for establishing a connection to the backend |
 
-The shipped `720s` read/send timeouts are sized to cover the app's worst case: routing wait plus `BACKEND_RETRY_MAX_ATTEMPTS` (default 3) attempts of `BACKEND_REQUEST_TIMEOUT_PER_ATTEMPT` (default 180s) each. If you raise those settings, or `BACKEND_REQUEST_TIMEOUT` (default 300s), raise `proxy_read_timeout` to stay ahead of them — otherwise nginx cuts the connection before the backend answers.
+The shipped `780s` read/send timeouts cover the app's worst case: a wait for a free backend (`BACKEND_REQUEST_TIMEOUT` / 2, 150s by default) plus either `BACKEND_RETRY_MAX_ATTEMPTS` (default 3) attempts of `BACKEND_REQUEST_TIMEOUT_PER_ATTEMPT` (default 180s), or one image job of `BACKEND_IMAGE_REQUEST_TIMEOUT` (default 600s). If you raise those settings, raise `proxy_read_timeout` to stay ahead of them; otherwise nginx cuts the connection before the backend answers.
+
+After editing `nginx/nginx.conf`, apply it with `docker compose -f docker-compose.prod.yml exec nginx nginx -s reload`.
 
 ## Docker Network Subnet
 
-The production `docker-compose.prod.yml` defines a custom bridge network with subnet `10.101.0.0/16`. This is used to avoid collisions with institutional/campus network routing that may overlap with Docker's default `172.17.0.0/16` range. Operators should adjust this subnet if `10.101.0.0/16` conflicts with their network.
+The stack's network (`mindrouter_network`) gets its subnet from Docker's default address pools, usually a `172.x` range. If that range is routed on your campus or institutional network, the gateway may be unable to reach GPU nodes or identity providers in it. Move Docker's pools on the gateway host the same way as on the GPU nodes (Step 9b, `default-address-pools` in `/etc/docker/daemon.json`) before the first start, or give the network an explicit subnet in `docker-compose.prod.yml`:
 
-## Docker Compose Profiles
-
-The Docker Compose configuration supports profiles for optional services:
-
-- **Default (no profile)**: Runs the core services — `app`, `mariadb`, `redis`, `nginx`
-- **`--profile dev`**: Adds development tools
-- **`--profile gpu`**: Adds the `gpu-agent` service for GPU telemetry collection on sidecar nodes
-
-```bash
-# Start core services only
-docker compose -f docker-compose.prod.yml up -d
-
-# Start with GPU sidecar agent
-docker compose -f docker-compose.prod.yml --profile gpu up -d
-
-# Start with development tools
-docker compose -f docker-compose.prod.yml --profile dev up -d
+```yaml
+networks:
+  mindrouter_network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.101.0.0/16
 ```
+
+Changing the subnet of an existing network requires removing it, which means stopping the stack (`docker compose -f docker-compose.prod.yml down`, which keeps volumes) first.
+
+## Services in the Stack
+
+| Service | What it does |
+|---------|--------------|
+| `nginx` | TLS termination and reverse proxy on ports 80 and 443. Restarted automatically whenever compose recreates the app |
+| `storage-init` | Runs once before the app and hands the host data directories to uid 1000, then exits |
+| `app` | The MindRouter gateway (uvicorn, `UVICORN_WORKERS` processes). No host port: nginx reaches it on the internal network |
+| `mariadb` | The main database |
+| `mariadb-archive` | The archive database (port 3307), used when `ARCHIVE_DATABASE_URL` is set |
+| `redis` | Rate limits, queues and shared state, password-protected |
+
+GPU sidecar agents do not run here: they run on each GPU node (Step 9). Container output is rotated by Docker (50 MB per file, 5 files per container).
 
 ## Ongoing Operations
 
@@ -612,10 +618,11 @@ docker compose -f docker-compose.prod.yml --profile dev up -d
 # Application logs
 docker compose -f docker-compose.prod.yml logs -f app
 
-# Apache logs
-sudo tail -f /var/log/httpd/mindrouter_error.log
-sudo tail -f /var/log/httpd/mindrouter_access.log
+# nginx access and error logs
+docker compose -f docker-compose.prod.yml logs -f nginx
 ```
+
+The app always logs to its container output. Setting `LOG_FILE=/var/log/mindrouter/app.log` in `.env` adds a copy in `LOG_HOST_PATH`, which nothing rotates. If the app cannot open that file it keeps running, logs to its container output only, and logs `log_file_unavailable`.
 
 ### Restart Services
 ```bash
@@ -627,30 +634,110 @@ docker compose -f docker-compose.prod.yml restart
 ```
 
 ### Update Application
+
+Build the new image while the old one keeps serving, back up, migrate the schema, and only then recreate the app:
+
 ```bash
 cd /opt/mindrouter
-git pull origin master
 
-# Rebuild and restart
-docker compose -f docker-compose.prod.yml up -d --build
+# 1. Keep the current image for a rollback, and note the current commit
+docker tag "$(docker compose -f docker-compose.prod.yml images -q app)" mindrouter-app:rollback
+git rev-parse HEAD > ../mindrouter-rollback-commit
 
-# Run any new migrations
-docker compose -f docker-compose.prod.yml exec app alembic upgrade head
+# 2. Get the new code (a release tag, or the main branch)
+git fetch origin
+git checkout v2.9.124          # or: git checkout main && git pull --ff-only
+
+# 3. Build the new image (the running app is not touched)
+docker compose -f docker-compose.prod.yml build app
+
+# 4. Back up both databases (see Backup and Restore below)
+
+# 5. Migrate the schema in a one-off container
+docker compose -f docker-compose.prod.yml run --rm app alembic upgrade head
+
+# 6. Recreate what changed (nginx restarts with the app)
+docker compose -f docker-compose.prod.yml up -d
+docker compose -f docker-compose.prod.yml ps
 ```
 
-### Backup Database
+Read the release notes before upgrading, and see [Upgrading an install from before 2.9.124](#upgrading-an-install-from-before-29124) when crossing that version.
+
+To roll back, check out the previous commit and run the previous image: `git checkout "$(cat ../mindrouter-rollback-commit)"`, `docker tag mindrouter-app:rollback <project>-app` (the image name `docker compose -f docker-compose.prod.yml images app` shows), then `docker compose -f docker-compose.prod.yml up -d`. A rollback does not undo migrations; if the new release changed the schema in a way the old code cannot use, restore the backup from step 4.
+
+### Backup and Restore
+
+Dump each database with `mariadb-dump --single-transaction --quick`, which takes a consistent snapshot without locking tables, so the app keeps serving. (The MariaDB 11 image has no `mysqldump` or `mysql` commands.) The commands run inside the database containers, which already have the root password in their environment:
+
 ```bash
-# Source the env file to get the root password
-source .env.prod
+cd /opt/mindrouter
+set -o pipefail
+backup=/srv/mindrouter/backups; ts=$(date +%Y%m%d-%H%M%S)
+mkdir -p "$backup" && chmod 700 "$backup"
 
-# Backup
-docker compose -f docker-compose.prod.yml exec mariadb \
-  mysqldump -u root -p"${MYSQL_ROOT_PASSWORD}" mindrouter > backup_$(date +%Y%m%d).sql
+# Main database
+docker compose -f docker-compose.prod.yml exec -T mariadb sh -c \
+  'exec mariadb-dump --single-transaction --quick --routines --events -uroot -p"$MYSQL_ROOT_PASSWORD" mindrouter' \
+  | gzip > "$backup/mindrouter-$ts.sql.gz" || echo "MAIN DATABASE BACKUP FAILED"
 
-# Restore
-docker compose -f docker-compose.prod.yml exec -T mariadb \
-  mysql -u root -p"${MYSQL_ROOT_PASSWORD}" mindrouter < backup.sql
+# Archive database
+docker compose -f docker-compose.prod.yml exec -T mariadb-archive sh -c \
+  'exec mariadb-dump --single-transaction --quick --routines --events -uroot -p"$MYSQL_ROOT_PASSWORD" mindrouter' \
+  | gzip > "$backup/mindrouter-archive-$ts.sql.gz" || echo "ARCHIVE DATABASE BACKUP FAILED"
+
+ls -l "$backup"    # an empty or tiny .sql.gz means the dump failed
 ```
+
+Also back up:
+
+- `.env` (and `.env.prod`, if you still have one): the secrets. Without them the databases cannot be opened by a new install.
+- The host data directories (`ARTIFACT_HOST_PATH`, `CHAT_FILES_HOST_PATH`, `VIDEO_HOST_PATH`, `MESH_HOST_PATH`).
+- The branding volume, which holds uploaded logos and the favicon:
+  ```bash
+  docker run --rm -v "$(docker volume ls -q | grep '_branding_data$')":/data:ro \
+    -v "$backup":/backup busybox tar czf "/backup/branding-$ts.tar.gz" -C /data .
+  ```
+
+To restore a database, stop the app first so nothing writes during the restore:
+
+```bash
+docker compose -f docker-compose.prod.yml stop app
+gunzip -c /srv/mindrouter/backups/mindrouter-<timestamp>.sql.gz \
+  | docker compose -f docker-compose.prod.yml exec -T mariadb sh -c \
+    'exec mariadb -uroot -p"$MYSQL_ROOT_PASSWORD" mindrouter'
+docker compose -f docker-compose.prod.yml start app
+```
+
+## Upgrading an install from before 2.9.124
+
+2.9.124 changed how the production stack reads its settings and where it keeps data. An install set up from earlier versions of this guide keeps working, but read this before running the update procedure above.
+
+1. **Settings files.** The stack now reads `.env` as a settings file too. Your `.env.prod` is still read, and `.env` wins when both set the same key. Nothing has to move. If you do move settings from `.env.prod` into `.env` later, **do not copy the `*_HOST_PATH` lines** (`ARTIFACT_HOST_PATH`, `VIDEO_HOST_PATH`, `ARCHIVE_DB_HOST_PATH`). They never took effect from `.env.prod`, because Compose reads them only from `.env`: your data is in `/opt/mindrouter/artifacts` and the `mariadb_archive_data` volume. Copying them would point the stack at different, probably empty, directories.
+2. **Check the mounts before recreating anything.** Compare what the running app uses with what the new compose file will use:
+   ```bash
+   docker inspect --format '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{"\n"}}{{end}}' \
+     "$(docker compose -f docker-compose.prod.yml ps -q app)"
+   docker compose -f docker-compose.prod.yml config --format json \
+     | python3 -c 'import json,sys; [print(v.get("source"), "->", v["target"]) for v in json.load(sys.stdin)["services"]["app"]["volumes"]]'
+   ```
+   Every directory that exists today must appear with the same source in the second list (`/data/video` and `/data/mesh` are new, see 3). If not, fix `.env` first.
+3. **Videos and meshes are now kept on the host** (`VIDEO_HOST_PATH`, `MESH_HOST_PATH`, default `/opt/mindrouter/video` and `/opt/mindrouter/mesh`). Before, they were inside the app container and were lost whenever it was recreated. To keep the current ones, copy them out of the running container **before** the first recreate:
+   ```bash
+   app=$(docker compose -f docker-compose.prod.yml ps -q app)
+   sudo mkdir -p /opt/mindrouter/video /opt/mindrouter/mesh
+   sudo docker cp "$app":/data/video/. /opt/mindrouter/video/
+   sudo docker cp "$app":/data/mesh/. /opt/mindrouter/mesh/
+   sudo chown -R 1000:1000 /opt/mindrouter/video /opt/mindrouter/mesh
+   ```
+   (Use your `VIDEO_HOST_PATH` and `MESH_HOST_PATH` instead, if you set them in `.env`.)
+4. **Redis.** `REDIS_PASSWORD` must be in `.env` (it already had to be, for any compose command to work). The stack now builds the app's `REDIS_URL` from it, and a `REDIS_URL` in `.env.prod` is ignored.
+5. **`RUN_MIGRATIONS`** is read from `.env` or the shell. A value in `.env.prod` never reached the app; delete it there.
+6. **`UVICORN_WORKERS` now takes effect**, from `.env`. The stack ran 2 workers whatever `.env.prod` said. If you set it in `.env`, check the pool sizing in [MariaDB Tuning](#mariadb-tuning).
+7. **Archiving.** Until now nothing in the stack set `ARCHIVE_DATABASE_URL`, so retention deleted expired data instead of archiving it. Add it (see `.env.prod.example`) to start archiving from now on.
+8. **Settings worth checking** in your `.env.prod`: `SESSION_COOKIE_SAMESITE=strict` breaks SSO logins (use `lax`), and `RATE_LIMIT_LOCAL_FALLBACK=false` turns rate limits off whenever Redis is down (use `true`). Add `COMPOSE_FILE=docker-compose.prod.yml` to `.env`.
+9. **Leftovers.** The stack no longer mounts `mariadb/encryption/` (database encryption at rest was removed in March 2026; use disk encryption, such as LUKS, instead). Docker may have created empty, root-owned `mariadb/encryption/primary` and `archive` directories in the checkout; they can be deleted.
+
+Then follow [Update Application](#update-application). Container logs are rotated from now on, and `LOG_FILE`, if you set it, now works: `storage-init` creates the log directory with the right owner.
 
 ## Troubleshooting
 
@@ -659,17 +746,24 @@ docker compose -f docker-compose.prod.yml exec -T mariadb \
 # Check logs
 docker compose -f docker-compose.prod.yml logs app
 
-# Check if ports are in use
-sudo ss -tlnp | grep 8000
+# Check the state and exit code of every service
+docker compose -f docker-compose.prod.yml ps -a
+
+# Something else holding the ports nginx needs
+sudo ss -tlnp | grep -E ':(80|443)\b'
 ```
 
 ### Nginx 502 Bad Gateway
 ```bash
-# Check if app container is running
+# Check if app container is running and healthy
 docker compose -f docker-compose.prod.yml ps app
 
 # Check app health from inside the Docker network
-docker compose -f docker-compose.prod.yml exec nginx curl http://app:8000/healthz
+docker compose -f docker-compose.prod.yml exec nginx wget -qO- http://app:8000/healthz
+
+# nginx resolves the app's address at startup; restart it if the app was
+# recreated outside compose
+docker compose -f docker-compose.prod.yml restart nginx
 ```
 
 ### Database connection issues
@@ -677,25 +771,30 @@ docker compose -f docker-compose.prod.yml exec nginx curl http://app:8000/health
 # Check MariaDB is healthy
 docker compose -f docker-compose.prod.yml ps mariadb
 
-# Check connection from app container
-docker compose -f docker-compose.prod.yml exec app \
-  python -c "from backend.app.db.session import engine; print('OK')"
+# Run a real query from the app container (prints 1)
+docker compose -f docker-compose.prod.yml exec app python -c "
+from sqlalchemy import create_engine, text
+from backend.app.settings import get_settings
+with create_engine(get_settings().database_url).connect() as c:
+    print(c.execute(text('SELECT 1')).scalar())"
 ```
 
 ## Security Checklist
 
-- [ ] Changed all default passwords in .env.prod
+- [ ] Changed every `CHANGE_THIS` value in `.env`, and `chmod 600 .env`
 - [ ] Generated unique SECRET_KEY
-- [ ] First admin seeded with a strong `ADMIN_PASSWORD` — **not** the built-in `admin123` default — and its password changed after first login
+- [ ] First admin seeded with a strong `ADMIN_PASSWORD` (**not** the built-in `admin123` default) and its password changed after first login
 - [ ] Admin API key printed by the seeder stored in a secret manager, not left in shell history or deploy logs
 - [ ] `APP_BASE_URL` points at this deployment's own hostname (wrong values fail silently and break SSO)
-- [ ] SSL certificate installed and working
+- [ ] SSL certificate installed and working, and renewing (Let's Encrypt)
 - [ ] Firewall configured (only 80/443 open)
 - [ ] SELinux properly configured
 - [ ] Database not exposed externally
 - [ ] Redis not exposed externally
 - [ ] CORS_ORIGINS set to actual domain
 - [ ] Disabled DEBUG mode
+- [ ] Database backups scheduled, and a restore tested
+- [ ] `/metrics` (Prometheus format, no authentication) is reachable through nginx. If model names and queue depths should not be public, restrict it in `nginx/nginx.conf` with a `location = /metrics` block that allows only your monitoring hosts
 - [ ] GPU sidecar containers bound to localhost only (127.0.0.1:18007)
 - [ ] Nginx reverse proxy configured on each GPU node (port 8007 → 127.0.0.1:18007)
 - [ ] Sidecar agents running on all GPU nodes with unique `SIDECAR_SECRET_KEY`
@@ -705,21 +804,15 @@ docker compose -f docker-compose.prod.yml exec app \
 
 ### CORS
 
-By default, MindRouter's CORS middleware is configured with `allow_methods=["*"]` and `allow_headers=["*"]`. For tighter security in production, customize `CORS_ORIGINS` in `.env.prod` to restrict allowed origins to your actual domain(s) only.
+By default, MindRouter's CORS middleware is configured with `allow_methods=["*"]` and `allow_headers=["*"]`. Restrict `CORS_ORIGINS` in `.env` to your actual domain(s), as a JSON list: `CORS_ORIGINS=["https://mindrouter.example.com"]`.
 
 ### Security Headers
 
-MindRouter does not set HSTS, X-Frame-Options, or CSP headers at the application level. These should be added at the reverse proxy layer (nginx or Apache). For example, in your nginx config:
-
-```
-add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
-add_header X-Frame-Options "DENY" always;
-add_header Content-Security-Policy "default-src 'self'" always;
-```
+The shipped `nginx/nginx.conf` already sends `Strict-Transport-Security`, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy` and a `Content-Security-Policy` that allows the sources the UI needs (inline scripts and `cdn.jsdelivr.net` among them). Do not add a second CSP: browsers enforce both, and a stricter one such as `default-src 'self'` breaks the dashboard and chat UI. If you run the external Apache variant instead, add equivalent headers there; `deploy/apache-mindrouter.conf` sets none of them.
 
 ### Session Cookies
 
-Set `SESSION_COOKIE_SECURE=True` in `.env.prod` for HTTPS deployments to ensure session cookies are only transmitted over TLS. This prevents cookies from being sent over unencrypted HTTP connections.
+Keep `SESSION_COOKIE_SECURE=true` in `.env` for HTTPS deployments, so session cookies are only transmitted over TLS, and `SESSION_COOKIE_SAMESITE=lax` (see [Single sign-on](#single-sign-on-optional)).
 
 ---
 
@@ -746,4 +839,4 @@ If you prefer to use Apache httpd instead of the Docker nginx container:
 
 3. Place SSL certificates in the paths specified in the Apache config (typically `/etc/pki/tls/`).
 
-> **Do not run both** the Docker nginx service and a host Apache on ports 80/443 — they will conflict.
+> **Do not run both** the Docker nginx service and a host Apache on ports 80/443: they will conflict.

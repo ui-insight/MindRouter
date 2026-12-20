@@ -2975,18 +2975,18 @@ docker run --rm --gpus all nvidia/cuda:12.2.0-base-ubuntu22.04 nvidia-smi</code>
                 </ul>
 
                 <h3>Archive Database</h3>
-                <p>The archive database is a second MariaDB container (<code>mariadb-archive</code>) defined in <code>docker-compose.yml</code>. It runs alongside the primary database and stores archived records in FK-free tables that mirror the app schema.</p>
+                <p>The archive database is a second MariaDB container (<code>mariadb-archive</code>, listening on port 3307) that both Compose files start alongside the primary database. It stores archived records in FK-free tables that mirror the app schema.</p>
 
-                <p>The archive DB is <strong>optional</strong>. If <code>ARCHIVE_DATABASE_URL</code> is not set, the retention system still works — expired data is simply deleted without archival.</p>
+                <p>The archive DB is <strong>optional</strong>. The app uses it only when <code>ARCHIVE_DATABASE_URL</code> is set; otherwise the retention system still works, but expired data is deleted without archival, even though the <code>mariadb-archive</code> container is running.</p>
 
                 <h4>Configuration</h4>
-                <p>Add the following environment variable to enable archival:</p>
-<pre>ARCHIVE_DATABASE_URL=mysql+pymysql://mindrouter_archive:&lt;password&gt;@mariadb-archive:3306/mindrouter_archive</pre>
-
-                <p>The Docker Compose files include a <code>mariadb-archive</code> service that is started automatically. In production, configure the archive password variables in your <code>.env.prod</code> file:</p>
-<pre>MYSQL_ARCHIVE_ROOT_PASSWORD=&lt;secure-root-password&gt;
-MYSQL_ARCHIVE_PASSWORD=&lt;secure-password&gt;
-ARCHIVE_DATABASE_URL=mysql+pymysql://mindrouter_archive:&lt;secure-password&gt;@mariadb-archive:3306/mindrouter_archive</pre>
+                <p>The URL depends on the stack, because the two stacks set up the archive container differently:</p>
+                <ul>
+                    <li><strong><code>docker-compose.prod.yml</code></strong> (the production stack in <code>deploy/DEPLOYMENT.md</code>): the archive container is created with the same user, password and database name as the primary one. Set this in <code>.env</code> (it is in <code>.env.prod.example</code>), with the password from <code>MYSQL_PASSWORD</code>:
+<pre>ARCHIVE_DATABASE_URL=mysql+pymysql://mindrouter:&lt;MYSQL_PASSWORD&gt;@mariadb-archive:3307/mindrouter</pre></li>
+                    <li><strong><code>docker-compose.yml</code></strong> (host networking): the archive container has its own user and database, <code>mindrouter_archive</code>, with passwords from <code>MYSQL_ARCHIVE_ROOT_PASSWORD</code> and <code>MYSQL_ARCHIVE_PASSWORD</code> in <code>.env</code>, and the compose file already sets <code>ARCHIVE_DATABASE_URL=mysql+pymysql://mindrouter_archive:&lt;MYSQL_ARCHIVE_PASSWORD&gt;@127.0.0.1:3307/mindrouter_archive</code> for the app.</li>
+                </ul>
+                <p>At startup the app logs <code>archive_db_initialized</code> when it reaches the archive database, or <code>archive_db_init_failed</code> when it cannot.</p>
 
                 <p>Archive tables are created automatically at startup via <code>create_all(checkfirst=True)</code> — no Alembic migration is needed for the archive database.</p>
 
@@ -3613,7 +3613,7 @@ Hello from MindRouter!</code></pre>
             <!-- Section 14: Configuration Reference -->
             <section id="configuration-reference">
                 <h2>Configuration Reference</h2>
-                <p>All settings are loaded from environment variables or <code>.env</code> / <code>.env.prod</code> files. Variable names are case-insensitive.</p>
+                <p>All settings are loaded from environment variables. Under Docker Compose they come from the host <code>.env</code> file next to the compose file (and, for installs of <code>docker-compose.prod.yml</code> from before 2.9.124, <code>.env.prod</code>). Variable names are case-insensitive.</p>
 
                 <h3>Application</h3>
                 <table class="table table-bordered table-sm">
@@ -3623,7 +3623,7 @@ Hello from MindRouter!</code></pre>
                     <tbody>
                         <tr><td><code>APP_NAME</code></td><td>str</td><td><code>MindRouter</code></td><td>Application name</td></tr>
                         <tr><td><code>APP_VERSION</code></td><td>str</td><td><em>(from pyproject.toml)</em></td><td>Application version (read dynamically at startup)</td></tr>
-                        <tr><td><code>APP_BASE_URL</code></td><td>str</td><td><code>https://your-domain.example.com</code> (placeholder &mdash; <strong>must be set per deployment</strong>; Docker Compose passes it as <code>${APP_BASE_URL:-}</code>, so an unset variable arrives empty and the placeholder never applies)</td><td>Public HTTPS origin of this install. Used to build absolute URLs &mdash; notably <a href="#sso">SSO</a> redirect URIs and the SAML <code>Destination</code>/<code>Recipient</code> check, which are derived from this value in preference to forwarded request headers. If it is left blank, those URLs fall back to the request's own scheme and <code>Host</code> header &mdash; and the two paths differ: the OIDC driver honors <code>X-Forwarded-Proto</code> when deriving the scheme, while the SAML adapter uses <code>request.url.scheme</code> and never reads it. Behind a TLS-terminating proxy a blank <code>APP_BASE_URL</code> therefore yields <code>http://</code> SAML URLs. Keep it set.</td></tr>
+                        <tr><td><code>APP_BASE_URL</code></td><td>str</td><td><code>https://your-domain.example.com</code> (placeholder: <strong>must be set per deployment</strong>. <code>docker-compose.yml</code> passes it as <code>${APP_BASE_URL:-}</code>, so an unset variable arrives empty; under <code>docker-compose.prod.yml</code> a key missing from <code>.env</code> means this placeholder)</td><td>Public HTTPS origin of this install. Used to build absolute URLs, notably <a href="#sso">SSO</a> redirect URIs and the SAML <code>Destination</code>/<code>Recipient</code> check, which are built from this value and never from request headers. If it is blank, every SSO login is refused with an error banner and <code>sso_app_base_url_missing</code> in the log. Keep it set.</td></tr>
                         <tr><td><code>DEBUG</code></td><td>bool</td><td><code>false</code></td><td>Enable debug mode</td></tr>
                         <tr><td><code>RELOAD</code></td><td>bool</td><td><code>false</code></td><td>Auto-reload on code changes (development)</td></tr>
                     </tbody>
@@ -3660,9 +3660,9 @@ Hello from MindRouter!</code></pre>
                     </thead>
                     <tbody>
                         <tr><td><code>SECRET_KEY</code></td><td>str</td><td><code>dev-secret-key-...</code></td><td>JWT/session signing key (<strong>change in production</strong>)</td></tr>
-                        <tr><td><code>JWT_ALGORITHM</code></td><td>str</td><td><code>HS256</code></td><td>JWT signing algorithm</td></tr>
-                        <tr><td><code>JWT_EXPIRATION_HOURS</code></td><td>int</td><td><code>24</code></td><td>JWT token lifetime</td></tr>
-                        <tr><td><code>SESSION_COOKIE_NAME</code></td><td>str</td><td><code>mindrouter_session</code></td><td>Session cookie name</td></tr>
+                        <tr><td><code>JWT_ALGORITHM</code></td><td>str</td><td><code>HS256</code></td><td>Not used: nothing reads it</td></tr>
+                        <tr><td><code>JWT_EXPIRATION_HOURS</code></td><td>int</td><td><code>24</code></td><td>Not used: nothing reads it</td></tr>
+                        <tr><td><code>SESSION_COOKIE_NAME</code></td><td>str</td><td><code>mindrouter_session</code></td><td>Not used: nothing reads it</td></tr>
                         <tr><td><code>SESSION_COOKIE_SECURE</code></td><td>bool</td><td><code>false</code></td><td>HTTPS-only cookies</td></tr>
                         <tr><td><code>SESSION_COOKIE_HTTPONLY</code></td><td>bool</td><td><code>true</code></td><td>JavaScript-inaccessible cookies</td></tr>
                         <tr><td><code>SESSION_COOKIE_SAMESITE</code></td><td>str</td><td><code>lax</code></td><td>SameSite cookie policy</td></tr>
@@ -3804,7 +3804,7 @@ Hello from MindRouter!</code></pre>
                     <li><strong>Signed assertions, no SHA-1.</strong> Strict mode requires signed assertions (<code>wantAssertionsSigned</code>; message-level signing is not required), and <code>rejectDeprecatedAlgorithm</code> blocks SHA-1 signatures.</li>
                     <li><strong>Both SSO cookies are signed with <code>SECRET_KEY</code>.</strong> The OIDC state cookie and the SAML <code>saml_request_id</code> cookie share the same signer, so a weak or leaked <code>SECRET_KEY</code> weakens SSO CSRF and SP-initiated-only enforcement. Rotating it invalidates in-flight logins &mdash; users mid-redirect must start over.</li>
                     <li><strong>IdP metadata must be HTTPS.</strong> The metadata document carries the signing certificate &mdash; the only trust anchor &mdash; so a plain-http <code>SAML_IDP_METADATA_URL</code> disables the provider. For a stronger anchor, pin the certificate locally with the explicit <code>SAML_IDP_ENTITY_ID</code> / <code>SAML_IDP_SSO_URL</code> / <code>SAML_IDP_X509_CERT</code> trio instead of fetching metadata.</li>
-                    <li><strong>Public URLs are derived from <code>APP_BASE_URL</code> rather than from request headers &mdash; keep it set.</strong> When <code>APP_BASE_URL</code> is configured, a spoofed <code>X-Forwarded-Host</code> / <code>X-Forwarded-Proto</code> cannot influence OIDC redirect URIs or SAML <code>Destination</code> / <code>Recipient</code> validation. If it is left <em>blank</em>, the code falls back to the request's own scheme and <code>Host</code> header &mdash; the OIDC path consults <code>X-Forwarded-Proto</code>, the SAML adapter does not &mdash; which is exactly why leaving it set matters.</li>
+                    <li><strong>Public URLs are derived from <code>APP_BASE_URL</code> rather than from request headers: keep it set.</strong> When <code>APP_BASE_URL</code> is configured, a spoofed <code>X-Forwarded-Host</code> / <code>X-Forwarded-Proto</code> cannot influence OIDC redirect URIs or SAML <code>Destination</code> / <code>Recipient</code> validation. If it is left <em>blank</em>, SSO logins are refused (fail closed) rather than built from client-controlled headers, so keep it set.</li>
                 </ul>
 
                 <h4>Installing with SSO Support</h4>
@@ -3861,7 +3861,7 @@ Hello from MindRouter!</code></pre>
                 </table>
 
                 <h3>Quotas</h3>
-                <p>Quota defaults are now managed per-group in the database via <code>/admin/groups</code>. The environment variables below are <strong>deprecated</strong> (used only for initial migration seeding) and will be removed in a future release.</p>
+                <p>Quota defaults are now managed per-group in the database via <code>/admin/groups</code>. The environment variables below are <strong>deprecated and not used</strong>: nothing in the app reads them, and they will be removed in a future release.</p>
                 <table class="table table-bordered table-sm">
                     <thead class="table-light">
                         <tr><th>Variable</th><th>Type</th><th>Default</th><th>Description</th></tr>
@@ -3992,8 +3992,8 @@ Hello from MindRouter!</code></pre>
                         <tr><th>Variable</th><th>Type</th><th>Default</th><th>Description</th></tr>
                     </thead>
                     <tbody>
-                        <tr><td><code>METRICS_ENABLED</code></td><td>bool</td><td><code>true</code></td><td>Enable Prometheus metrics</td></tr>
-                        <tr><td><code>METRICS_PREFIX</code></td><td>str</td><td><code>mindrouter</code></td><td>Metrics name prefix</td></tr>
+                        <tr><td><code>METRICS_ENABLED</code></td><td>bool</td><td><code>true</code></td><td>Not used: <code>/metrics</code> is always served, without authentication</td></tr>
+                        <tr><td><code>METRICS_PREFIX</code></td><td>str</td><td><code>mindrouter</code></td><td>Not used: nothing reads it</td></tr>
                         <tr><td><code>OTEL_ENABLED</code></td><td>bool</td><td><code>false</code></td><td>Enable OpenTelemetry</td></tr>
                         <tr><td><code>OTEL_EXPORTER_OTLP_ENDPOINT</code></td><td>str</td><td><code>None</code></td><td>OpenTelemetry exporter endpoint</td></tr>
                     </tbody>
@@ -4144,45 +4144,18 @@ Content-Type: application/json
                 <p>When deploying MindRouter to production, apply the following security measures:</p>
                 <ul>
                     <li><strong>Secure session cookies</strong> &mdash; Set <code>SESSION_COOKIE_SECURE=True</code> to ensure session cookies are only sent over HTTPS.</li>
-                    <li><strong>Security headers</strong> &mdash; Add <code>Strict-Transport-Security</code> (HSTS), <code>X-Frame-Options</code>, and <code>Content-Security-Policy</code> (CSP) headers at the reverse proxy layer (e.g., nginx).</li>
+                    <li><strong>Security headers:</strong> the app sets no HSTS, <code>X-Frame-Options</code> or CSP headers itself. The production stack's <code>nginx/nginx.conf</code> already sends them, with a CSP that allows what the UI needs; do not add a second, stricter CSP, which would break the UI. Behind another proxy (such as the Apache variant), add equivalent headers there.</li>
                     <li><strong>Restrict CORS origins</strong> &mdash; Set <code>CORS_ORIGINS</code> to only the specific domains that need API access. Do not use <code>*</code> in production.</li>
                 </ul>
 
-                <h3>Transparent Data Encryption (TDE)</h3>
-                <p>MindRouter enables MariaDB Transparent Data Encryption to protect data at rest.
-                   TDE encrypts all InnoDB tablespaces, redo logs, and temporary files on disk using AES-256.
-                   Data is decrypted transparently when accessed through the MySQL protocol &mdash; no application code changes required.</p>
-
-                <h4>What TDE protects</h4>
+                <h3>Encryption at rest</h3>
+                <p>MindRouter does not encrypt its databases itself. MariaDB Transparent Data Encryption (TDE) was used until March 2026 and then removed, because regenerated or mismatched keys made data permanently unrecoverable.
+                   Chat messages, audit logs and attachment text are stored in the database files as plain data, so protect them at the storage layer:</p>
                 <ul>
-                    <li>InnoDB data files (<code>.ibd</code>) containing chat messages, audit logs, and attachment text</li>
-                    <li>InnoDB redo logs (write-ahead logs)</li>
-                    <li>Temporary files created during query execution</li>
+                    <li>Put the database volumes, and the host data directories (artifacts, chat files, video, mesh, logs), on an encrypted disk, for example LUKS on Linux.</li>
+                    <li>Encrypt database backups, and keep them separate from the keys or passphrases that unlock them.</li>
                 </ul>
-                <p><strong>What TDE does NOT protect:</strong> Anyone with valid database credentials can still read plaintext data via SQL queries.
-                   TDE guards against stolen disks, leaked backups, and unauthorized filesystem access.</p>
-
-                <h4>Generating encryption keys</h4>
-<pre><code># From the project root:
-bash scripts/generate_encryption_keys.sh</code></pre>
-                <p>This generates independent key sets for the primary and archive databases under <code>mariadb/encryption/</code>.
-                   The script is idempotent &mdash; it skips generation if keys already exist.</p>
-
-                <h4>Key backup</h4>
-                <p class="text-danger"><strong>Critical:</strong> Back up the encryption key files to a secure offline location separate from the database backups.
-                   Without the keys, encrypted data is <strong>permanently unrecoverable</strong>.</p>
-                <ul>
-                    <li><code>mariadb/encryption/primary/keyfile.key</code> + <code>keyfile.enc</code></li>
-                    <li><code>mariadb/encryption/archive/keyfile.key</code> + <code>keyfile.enc</code></li>
-                </ul>
-
-                <h4>Verifying encryption is active</h4>
-<pre><code># Check which tablespaces are encrypted (ENCRYPTION_SCHEME=1 means encrypted):
-SELECT NAME, ENCRYPTION_SCHEME
-FROM information_schema.INNODB_TABLESPACES_ENCRYPTION
-WHERE ENCRYPTION_SCHEME = 1;</code></pre>
-                <p>After enabling TDE and restarting MariaDB, background encryption threads will encrypt existing tablespaces in-place.
-                   This happens automatically and does not block normal queries.</p>
+                <p>Anyone with valid database credentials can read the data through SQL either way, so keep the database ports private (the production stack publishes none) and the credentials in <code>.env</code> readable only by the deployment user.</p>
             </section>
 
             <hr>

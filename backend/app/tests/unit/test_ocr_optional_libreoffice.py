@@ -551,9 +551,9 @@ def test_env_examples_document_the_build_option():
     dev = (REPO_ROOT / ".env.example").read_text()
     prod = (REPO_ROOT / ".env.prod.example").read_text()
     assert "\nINSTALL_LIBREOFFICE=true\n" in dev
-    # .env.prod only reaches the container, so it explains and does not set it.
-    assert "INSTALL_LIBREOFFICE" in prod
-    assert not re.search(r"^INSTALL_LIBREOFFICE=", prod, re.M)
+    # The production example is copied to .env, which Compose reads for build
+    # arguments, so it sets the option like the dev example does.
+    assert re.search(r"^INSTALL_LIBREOFFICE=true$", prod, re.M)
 
 
 def test_install_guides_offer_the_choice_before_the_build():
@@ -562,8 +562,10 @@ def test_install_guides_offer_the_choice_before_the_build():
     step3, step4 = guide.index("## Step 3: Configure Environment"), guide.index("## Step 4:")
     choice = guide.index("**Choose: with or without LibreOffice.**")
     assert step3 < choice < step4
-    assert 'echo "INSTALL_LIBREOFFICE=false" >> .env' in guide[choice:step4]
-    for words in ("Yes | Yes", "415", "worthwhile trade", "not** go in `.env.prod`"):
+    # .env starts as a copy of .env.prod.example, which already sets the
+    # option, so the guide edits that line rather than appending a second one.
+    assert "sed -i 's/^INSTALL_LIBREOFFICE=.*/INSTALL_LIBREOFFICE=false/' .env" in guide[choice:step4]
+    for words in ("Yes | Yes", "415", "worthwhile trade", "**build** setting"):
         assert words in guide[choice:step4], words
     readme = (REPO_ROOT / "README.md").read_text()
     quick = readme.index("### Running with Docker Compose")
