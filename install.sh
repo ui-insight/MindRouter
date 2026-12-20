@@ -280,6 +280,26 @@ valid_hostname() {
 }
 is_ip() { [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
 
+# The interface and source address of the default route (blank when unknown).
+route_field() {  # dev|src
+  ip -4 route get 1.1.1.1 2>/dev/null | awk -v k="$1" '{for (i = 1; i < NF; i++) if ($i == k) {print $(i + 1); exit}}'
+}
+
+# The public hostname to offer: this host's full name when it has a usable
+# one, else the DNS name of its main IPv4 address (many hosts are named only
+# "gateway" locally), else whatever hostname says.
+default_hostname() {
+  local h ip rev
+  h=$(hostname -f 2>/dev/null || hostname)
+  if valid_hostname "$h" && ! is_ip "$h"; then printf '%s' "$h"; return; fi
+  ip=$(route_field src)
+  if [ -n "$ip" ]; then
+    rev=$(getent hosts "$ip" 2>/dev/null | awk '{print $2; exit}')
+    if [ -n "$rev" ] && valid_hostname "$rev"; then printf '%s' "$rev"; return; fi
+  fi
+  printf '%s' "$h"
+}
+
 # --- options and answers --------------------------------------------------------
 
 MODE=auto
@@ -489,13 +509,37 @@ check_docker() {
 
 stack_running() { [ -n "$(compose ps -q nginx 2>/dev/null)" ]; }
 
+# Who listens on an address, when ss can say (as root, or through sudo that
+# needs no password): its systemd service, else its program and pid.
+port_owner() {  # address:port as ss prints it
+  local line pid name unit
+  line=$(as_root_quiet ss -ltnpH 2>/dev/null | awk -v a="$1" '$4 == a {print; exit}')
+  pid=$(printf '%s' "$line" | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p')
+  name=$(printf '%s' "$line" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p')
+  [ -n "$pid" ] || return 0
+  [ "$name" != docker-proxy ] || { printf 'a Docker container'; return; }
+  unit=$(ps -o unit= -p "$pid" 2>/dev/null | tr -d ' ' || true)
+  case "$unit" in *.service) printf '%s' "$unit" ;; *) printf '%s, pid %s' "${name:-unknown}" "$pid" ;; esac
+}
+
 check_ports() {
   if stack_running; then ok "ports 80 and 443 are served by this stack"; return; fi
   if ! command -v ss >/dev/null 2>&1; then warn "cannot check ports 80 and 443 (no ss command)"; return; fi
-  local busy
+  local busy addr owner list=''
   busy=$(ss -ltnH 2>/dev/null | awk '{print $4}' | grep -E '[:.](80|443)$' || true)
-  if [ -n "$busy" ]; then pf_fail "ports 80 or 443 are in use: $(printf '%s' "$busy" | tr '\n' ' ')"; else ok "ports 80 and 443 are free"; fi
+  if [ -z "$busy" ]; then ok "ports 80 and 443 are free"; return; fi
+  while IFS= read -r addr; do
+    owner=$(port_owner "$addr")
+    list="$list $addr${owner:+ ($owner)}"
+  done <<<"$busy"
+  pf_fail "ports 80 or 443 are in use:$list"
 }
+
+# A published address only this host can reach. (Docker's daemon.json "ip"
+# setting does not predict it: on Docker 29 it covers only the default bridge
+# network, and Compose stacks still published on 0.0.0.0. So verify() reads
+# the address nginx actually got.)
+is_loopback() { case "$1" in 127.*|::1|"[::1]"*|localhost) return 0 ;; *) return 1 ;; esac; }
 
 free_gb() {  # directory (or its nearest existing parent)
   local d=$1
@@ -527,15 +571,25 @@ check_dns() {  # host
   else warn "$1 does not resolve yet (continuing; browsers will need it)"; fi
 }
 
+# Ports Docker publishes go around firewalld and ufw (on a Rocky Linux 10
+# host, nginx answered on port 80 from outside with only 443 open in the
+# zone). So the host firewall neither has to be opened for MindRouter nor
+# keeps anyone from it: these lines say so instead of asking for rules.
 check_firewall() {
+  local around="Docker publishes 80 and 443 around it, so other machines reach them either way"
   if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-    local open
-    open=$(firewall-cmd --list-services 2>/dev/null; firewall-cmd --list-ports 2>/dev/null)
-    if printf '%s' "$open" | grep -q 'https\|443/tcp'; then ok "firewalld allows HTTPS"
-    else warn "firewalld does not allow HTTPS yet: sudo firewall-cmd --permanent --add-service=http --add-service=https && sudo firewall-cmd --reload"; fi
+    # The zone of the interface that carries the default route, which is not
+    # always the default zone.
+    local iface zone='' open
+    iface=$(route_field dev)
+    [ -z "$iface" ] || zone=$(firewall-cmd --get-zone-of-interface="$iface" 2>/dev/null || true)
+    [ -n "$zone" ] || zone=$(firewall-cmd --get-default-zone 2>/dev/null || echo public)
+    open=$(firewall-cmd --zone="$zone" --list-services 2>/dev/null; firewall-cmd --zone="$zone" --list-ports 2>/dev/null)
+    if printf ' %s ' "$open" | tr '\n' ' ' | grep -qE ' (https|443/tcp) '; then ok "firewalld allows HTTPS (zone $zone)"
+    else ok "firewalld zone $zone does not list HTTPS, but $around"; fi
   elif command -v ufw >/dev/null 2>&1 && as_root_quiet ufw status 2>/dev/null | grep -q 'Status: active'; then
     if as_root_quiet ufw status 2>/dev/null | grep -qE '^(443|443/tcp|Nginx Full|Nginx HTTPS)'; then ok "ufw allows HTTPS"
-    else warn "ufw does not allow HTTPS yet: sudo ufw allow 80/tcp && sudo ufw allow 443/tcp"; fi
+    else ok "ufw does not list HTTPS, but $around"; fi
   fi
 }
 
@@ -870,11 +924,16 @@ migrate() {
   run_step "Checking the schema" compose run --rm --no-deps -T app python -m backend.app.bootstrap schema
 }
 
+# Compose's own progress lines ("Network x Creating", "Container y Created").
+compose_noise() {
+  grep -vE '^[[:space:]]*(Network|Volume|Container) [^[:space:]]+ +(Creating|Created|Starting|Started|Recreate|Recreated|Running|Waiting|Healthy)[[:space:]]*$' || true
+}
+
 check_config() {
   printf 'Checking the configuration... ' >&3
   local out
   # The check names settings but never prints their values.
-  if out=$(compose run --rm --no-deps -T app python -m backend.app.bootstrap check 2>&1); then
+  if out=$(compose run --rm --no-deps -T app python -m backend.app.bootstrap check 2>&1 | compose_noise; exit "${PIPESTATUS[0]}"); then
     say "ok"
     log "configuration check: ok"
     [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/      /' >&3
@@ -955,6 +1014,11 @@ verify() {
   say "Checking the install..."
   code=$(https_get /healthz </dev/null)
   if [ "$code" = 200 ]; then ok "https://$HOST answers"; else vfail "https://$HOST/healthz answered ${code:-nothing} (expected 200)"; fi
+  local bound
+  bound=$(compose port nginx 443 2>/dev/null | head -n 1 || true)
+  if [ -n "$bound" ] && is_loopback "$bound"; then
+    warn "nginx is published on $bound only, so only this host reaches it, not other machines (docs/installer.md, When something fails)"
+  fi
   if [ "$CERT_KIND" != self-signed ] && ! curl -s -o /dev/null --max-time 15 --resolve "$HOST:443:127.0.0.1" "https://$HOST/healthz"; then
     warn "this host does not trust the certificate (a private CA?); browsers may not either"
   fi
@@ -1101,9 +1165,10 @@ do_install() {  # [resume]
     load_state_answers
     say "Carrying on with the install that stopped before it finished ($HOST)."
   else
-    say "This installs MindRouter on this host. Press Enter to accept a [default]."
+    say "This installs MindRouter on this host."
+    ! interactive || say "Press Enter to accept a [default]."
     say ""
-    HOST=$(ask HOSTNAME "Public hostname" "$(hostname -f 2>/dev/null || hostname)")
+    HOST=$(ask HOSTNAME "Public hostname" "$(default_hostname)")
     valid_hostname "$HOST" || die "$EXIT_USAGE" "'$HOST' is not a usable public hostname (a full DNS name or an IPv4 address; not localhost or an example.* domain)"
     cert=$(abspath "$(ask TLS_CERT "TLS certificate (full-chain PEM file; blank = self-signed, for testing)" "")")
     [ -z "$cert" ] || key=$(abspath "$(ask TLS_KEY "Its private key" "")")
@@ -1196,7 +1261,7 @@ $COMPOSE_NAME, so it leaves this install alone. Nothing was changed." ;;
   local url art
   url=$(unquote "$(getv MRO APP_BASE_URL)")
   HOST=${url#https://}; HOST=${HOST#http://}; HOST=${HOST%%/*}; HOST=${HOST%%:*}
-  valid_hostname "$HOST" || HOST=$(ask HOSTNAME "Public hostname" "$(hostname -f 2>/dev/null || hostname)")
+  valid_hostname "$HOST" || HOST=$(ask HOSTNAME "Public hostname" "$(default_hostname)")
   valid_hostname "$HOST" || die "$EXIT_USAGE" "'$HOST' is not a usable public hostname"
   if ! hasv MRO INSTALL_LIBREOFFICE || is_yes "$(unquote "$(getv MRO INSTALL_LIBREOFFICE)")"; then LIBREOFFICE=true; else LIBREOFFICE=false; fi
   [ -s "$SSL_DIR/fullchain.crt" ] && [ -s "$SSL_DIR/server.key" ] || die "$EXIT_REFUSED" "no certificate in nginx/ssl/ (fullchain.crt and server.key)"

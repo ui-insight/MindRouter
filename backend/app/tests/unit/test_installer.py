@@ -165,6 +165,7 @@ if argv[:1] == ["compose"]:
         if svc == "storage-init":
             finish(0)
         if cmd == "python -m backend.app.bootstrap check":
+            sys.stderr.write(st.get("check_output", ""))
             if failing("check"):
                 print("error: SECRET_KEY is the example value", file=sys.stderr)
                 finish(1)
@@ -202,6 +203,9 @@ if argv[:1] == ["compose"]:
         st["project"] = project
         finish(0)
     if sub in ("stop", "restart"):
+        finish(0)
+    if sub == "port":
+        print(st.get("nginx_port", "0.0.0.0:443"))
         finish(0)
     if sub == "exec":
         i = 0
@@ -465,10 +469,11 @@ def _mode(path):
     return stat.S_IMODE(path.stat().st_mode)
 
 
-def _shell(host, script):
+def _shell(host, script, env=None):
     """Runs bash with install.sh's functions loaded (main is not run)."""
     return subprocess.run(["bash", "-c", f'MR_INSTALL_SOURCED=1; . "{host.repo}/install.sh"; set +e; {script}'],
-                          cwd=host.repo, env=host.env, capture_output=True, text=True, timeout=60)
+                          cwd=host.repo, env={**host.env, **(env or {})}, capture_output=True, text=True,
+                          timeout=60)
 
 
 # --- the tables in install.sh agree with the stack ---------------------------------
@@ -754,6 +759,103 @@ def test_docker_that_cannot_be_reached_is_refused(host):
 def test_busy_ports_are_refused(host):
     result = host.run(env={"FAKE_SS": "LISTEN 0 511 0.0.0.0:443 0.0.0.0:*\n"})
     assert result.returncode == 3 and "ports 80 or 443 are in use" in result.stdout
+
+
+WAZUH_SS = 'LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("node",pid=1341,fd=18))\n'
+
+
+@pytest.mark.parametrize("ss,ps,named", [
+    (WAZUH_SS, "wazuh-dashboard.service", "0.0.0.0:443 (wazuh-dashboard.service)"),
+    (WAZUH_SS, "session-3.scope", "0.0.0.0:443 (node, pid 1341)"),
+    ('LISTEN 0 4096 0.0.0.0:80 0.0.0.0:* users:(("docker-proxy",pid=77,fd=7))\n', "docker.service",
+     "0.0.0.0:80 (a Docker container)"),
+    ("LISTEN 0 511 [::]:443 [::]:*\n", "", "[::]:443"),  # ss could not say who
+])
+def test_a_busy_port_names_who_holds_it(host, ss, ps, named):
+    """A Rocky Linux host showed only "0.0.0.0:443": the holder was Wazuh's dashboard."""
+    result = _shell(host, f"ps() {{ echo '{ps}'; }}; check_ports; echo failed=$PREFLIGHT_FAILED", env={"FAKE_SS": ss})
+    assert f"ports 80 or 443 are in use: {named}\n" in result.stdout
+    assert "failed=1" in result.stdout
+
+
+ROUTE = "1.1.1.1 via 172.27.192.1 dev ens192 src 172.27.192.238 uid 0"
+
+
+@pytest.mark.parametrize("full,reverse,offered", [
+    ("gw.research.uidaho.edu", "other.uidaho.edu", "gw.research.uidaho.edu"),  # a full name wins
+    ("mrinstalltest", "mrinstallrocky.nkn.uidaho.edu", "mrinstallrocky.nkn.uidaho.edu"),  # as on the Rocky host
+    ("box.localdomain", "gw.uidaho.edu", "gw.uidaho.edu"),
+    ("mrinstalltest", "", "mrinstalltest"),  # nothing better: refused later, with a message
+])
+def test_the_offered_hostname_is_a_usable_dns_name(host, full, reverse, offered):
+    getent = f"echo '172.27.192.238  {reverse}'" if reverse else "return 2"
+    result = _shell(host, f"hostname() {{ echo {full}; }}; ip() {{ echo '{ROUTE}'; }}; "
+                          f"getent() {{ {getent}; }}; default_hostname")
+    assert result.stdout == offered
+
+
+def _firewalld(zones, default="public"):
+    """A firewall-cmd that knows the zone of each interface and what each zone allows."""
+    cases = "".join(f'  *"--zone={z}"*--list-services*) echo "{svc}" ;;\n' for z, (_, svc) in zones.items())
+    iface = "".join(f'  *--get-zone-of-interface={i}*) echo {z} ;;\n' for z, (i, _) in zones.items() if i)
+    return ("firewall-cmd() {\n case \"$*\" in\n  --state) return 0 ;;\n" + iface + cases
+            + f"  *--get-zone-of-interface*) return 2 ;;\n  --get-default-zone) echo {default} ;;\n"
+            + "  *) return 0 ;;\n esac\n}; ")
+
+
+def test_firewalld_is_checked_in_the_zone_of_the_default_route(host):
+    """The Rocky host's ens192 was in a "management" zone that allowed 443; "public" did not."""
+    fw = _firewalld({"management": ("ens192", "ssh https"), "public": ("", "ssh")})
+    result = _shell(host, f"ip() {{ echo '{ROUTE}'; }}; {fw} check_firewall")
+    assert "ok  firewalld allows HTTPS (zone management)" in result.stdout
+    fw = _firewalld({"internal": ("ens192", "ssh"), "public": ("", "https")})
+    result = _shell(host, f"ip() {{ echo '{ROUTE}'; }}; {fw} check_firewall")
+    assert "firewalld zone internal does not list HTTPS" in result.stdout
+    fw = _firewalld({"public": ("", "dhcpv6-client ssh")})  # no route known: the default zone
+    result = _shell(host, f"ip() {{ return 1; }}; {fw} check_firewall")
+    assert "firewalld zone public does not list HTTPS" in result.stdout
+
+
+def test_the_firewall_line_says_docker_goes_around_it_and_asks_for_no_rules(host):
+    """On the Rocky host nginx answered on port 80 from outside although the zone
+    listed only 443: Docker's published ports go around firewalld (and ufw)."""
+    fw = _firewalld({"public": ("ens192", "ssh")})
+    result = _shell(host, f"ip() {{ echo '{ROUTE}'; }}; {fw} check_firewall")
+    assert "Docker publishes 80 and 443 around it, so other machines reach them either way" in result.stdout
+    assert "!!" not in result.stdout and "firewall-cmd --permanent" not in result.stdout
+
+
+def test_nginx_published_on_loopback_only_is_warned(host):
+    """Only the address nginx really got tells: on the Rocky host Docker's
+    "ip": "127.0.0.1" covered only the default bridge, and the stack still
+    published on 0.0.0.0, so nothing is guessed from daemon.json."""
+    host.state["nginx_port"] = "127.0.0.1:443"
+    host.save()
+    result = host.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "nginx is published on 127.0.0.1:443 only" in result.stdout
+    assert "daemon.json" not in result.stdout
+    assert "Press Enter" not in result.stdout  # no one to press it
+
+
+def test_nginx_published_on_all_addresses_is_not_warned(host):
+    result = host.run()
+    assert result.returncode == 0 and "is published on" not in result.stdout
+
+
+def test_composes_progress_lines_are_not_shown_with_the_configuration_check(host):
+    """The Rocky install showed "Network ... Creating" and "Container ... Created"
+    under "Checking the configuration... ok"."""
+    host.state["check_output"] = ("Network mindrouter_mindrouter_network Creating\n"
+                                  " Volume mindrouter_redis_data  Created\n"
+                                  "Container mindrouter-app-run-3f137f8d6fb1 Created\n"
+                                  "warning: SSO is not configured\n")
+    host.save()
+    result = host.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "      warning: SSO is not configured" in result.stdout
+    for noise in ("mindrouter_mindrouter_network", "mindrouter_redis_data", "mindrouter-app-run-"):
+        assert noise not in result.stdout
 
 
 def test_too_little_disk_for_images_is_refused(host):

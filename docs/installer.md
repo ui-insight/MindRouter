@@ -13,7 +13,7 @@ cd MindRouter
 - **A Linux host.** Tested on Rocky Linux 8 and Ubuntu 24.04. Other distributions work if they run Docker; the installer says so and carries on.
 - **Docker Engine with the Compose plugin 2.24 or later**, from Docker's own repository ([DEPLOYMENT.md, Step 1](../deploy/DEPLOYMENT.md#step-1-install-dependencies-if-needed)). Run the installer as a user in the `docker` group, or as a user who can `sudo`.
 - **git, openssl and curl.**
-- **Ports 80 and 443 free**, and open in the firewall. The installer checks firewalld and ufw and prints the commands to open them; it does not change the firewall itself.
+- **Ports 80 and 443 free.** Ports Docker publishes go around firewalld and ufw, so the host firewall does not have to be opened for MindRouter, and it does not keep anyone from it either: restrict access in the network's firewall if you need to. The installer reports what ufw, or the firewalld zone of the interface that carries the default route, lists, and changes neither.
 - **A DNS name for the host**, and ideally a certificate for it. Without a certificate the installer makes a self-signed one, which is fine for testing.
 - **About 10 GB free for Docker images**, plus room for the databases, which grow with use.
 - **Outbound access while building**: the image build downloads from Docker Hub, the Ubuntu archive and PyPI. Users' browsers load the dashboard's scripts and styles from cdn.jsdelivr.net.
@@ -23,7 +23,7 @@ cd MindRouter
 
 | Question | Default | Notes |
 |---|---|---|
-| Public hostname | this host's name | A full DNS name (or an IPv4 address). `localhost` and `example.*` names are refused. It sets `APP_BASE_URL`, `CORS_ORIGINS` and the single sign-on redirect URI. |
+| Public hostname | this host's full name, or the DNS name of its address | A full DNS name (or an IPv4 address). `localhost` and `example.*` names are refused. It sets `APP_BASE_URL`, `CORS_ORIGINS` and the single sign-on redirect URI. |
 | TLS certificate and key | blank: self-signed | A full-chain PEM certificate and its private key. The installer checks that the key belongs to the certificate, warns when the certificate does not name the host or expires within 30 days, and copies both to `nginx/ssl/`. |
 | Data directory | `/srv/mindrouter` | Databases, uploaded files, videos, meshes, logs and backups, one directory each. Keep it outside the checkout. |
 | Admin password | blank: generated | At least 12 characters. A generated password is printed once, as soon as the admin exists and again at the end. Store it then. |
@@ -167,6 +167,7 @@ Missing answers take their defaults. Without `--non-interactive` the installer n
 The message names the step, and `.install.log` has its full output. Fix the cause and run `./install.sh` again: it carries on with the same settings. Common causes:
 
 - **`cannot run docker`**: start Docker (`sudo systemctl enable --now docker`), or add yourself to the `docker` group and log in again.
-- **`ports 80 or 443 are in use`**: another web server is running. Stop it, or see [DEPLOYMENT.md, Alternative: External Apache Reverse Proxy](../deploy/DEPLOYMENT.md#alternative-external-apache-reverse-proxy).
+- **`ports 80 or 443 are in use`**: another web server is running. The message names its service or program when the installer runs as root or can use `sudo` without a password. Stop it, or see [DEPLOYMENT.md, Alternative: External Apache Reverse Proxy](../deploy/DEPLOYMENT.md#alternative-external-apache-reverse-proxy).
+- **`nginx is published on 127.0.0.1 only`**: the stack's network publishes ports on the loopback address, so MindRouter answers on the host itself but not to other machines. Docker's `"ip": "127.0.0.1"` setting in `/etc/docker/daemon.json` does not cause this: it covers only Docker's default `bridge` network, and the stack has its own. Look for `com.docker.network.bridge.host_binding_ipv4` in `docker network inspect mindrouter_mindrouter_network` (or your project's network) or in a Compose override file.
 - **The build fails**: usually no outbound access to Docker Hub, the Ubuntu archive or PyPI.
 - **A database does not become healthy**: `docker compose logs mariadb`. On a host where the data directory already holds a database, the passwords in `.env` must be the ones it was created with.
