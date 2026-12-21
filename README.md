@@ -368,6 +368,31 @@ curl -X POST http://localhost:8000/api/admin/backends/register \
 
 Backends without a `node_id` still work as standalone endpoints (no GPU telemetry).
 
+### External providers (API key)
+
+Backends that sit behind an authenticated endpoint — an external
+OpenAI-compatible provider, or a worker that enforces its shared secret —
+take an `api_key` at registration:
+
+```bash
+curl -X POST http://localhost:8000/api/admin/backends/register \
+  -H "Authorization: Bearer admin-api-key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "openai-provider",
+    "url": "https://api.openai.com",
+    "engine": "vllm",
+    "api_key": "sk-..."
+  }'
+```
+
+Every gateway-originated call to that backend — inference proxy, health
+check, capability discovery, and the async video/mesh worker calls — carries
+`Authorization: Bearer <api_key>` (the worker clients send `X-Worker-Key`).
+The key is write-only: responses return `api_key_set: true/false`, never the
+value, and a redacted config export nulls it. Leaving the field out on update
+keeps the stored key.
+
 ### Concurrency Alignment
 
 The `max_concurrent` value registered in MindRouter **must match** the concurrency limit configured on the inference engine itself:

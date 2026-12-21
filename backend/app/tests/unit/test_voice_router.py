@@ -63,11 +63,14 @@ def vr():
     return _load_module()
 
 
-def _backend(bid=7, name="wintermute-gpu1-kokoro", url="https://wintermute.nkn.uidaho.edu:8003/"):
+def _backend(bid=7, name="wintermute-gpu1-kokoro", url="https://wintermute.nkn.uidaho.edu:8003/", api_key=None):
     b = MagicMock()
     b.id = bid
     b.name = name
     b.url = url
+    # Explicit None (not a MagicMock auto-attr) so the resolver's
+    # "backend has no own key" branch is exercised.
+    b.api_key = api_key
     return b
 
 
@@ -178,9 +181,9 @@ class TestRegistryPreferred:
 
     @pytest.mark.asyncio
     async def test_registry_target_still_carries_the_configured_api_key(self, vr):
-        """`backends` has no credential column, so an operator-set
-        voice.<kind>_api_key must keep applying once a backend is registered —
-        otherwise registering silently stops sending a key that was working."""
+        """A backend WITHOUT its own key (migration 093) must keep picking up
+        the operator-set voice.<kind>_api_key — otherwise registering silently
+        stops sending a key that was working."""
         _install_registry([_backend()])
         _install_crud(url="https://legacy.example.edu:8003", api_key="sk-upstream")
 
@@ -188,6 +191,18 @@ class TestRegistryPreferred:
 
         assert t.source == "registry"
         assert t.api_key == "sk-upstream"
+
+    @pytest.mark.asyncio
+    async def test_backend_own_key_wins_over_config(self, vr):
+        """The backend row's api_key (migration 093) takes precedence over the
+        legacy voice.<kind>_api_key when both are set."""
+        _install_registry([_backend(api_key="sk-backend-row")])
+        _install_crud(url="https://legacy.example.edu:8003", api_key="sk-upstream")
+
+        t = await vr.resolve_voice_backend(MagicMock(), "tts")
+
+        assert t.source == "registry"
+        assert t.api_key == "sk-backend-row"
 
     @pytest.mark.asyncio
     async def test_open_circuit_backends_are_skipped(self, vr):

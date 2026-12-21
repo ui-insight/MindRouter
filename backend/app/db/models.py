@@ -672,6 +672,14 @@ class Backend(Base, TimestampMixin):
     node_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("nodes.id"), nullable=True)
     gpu_indices: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)  # e.g. [0, 1] or null for all
 
+    # Outbound credential (migration 093). PLAINTEXT shared secret sent as
+    # ``Authorization: Bearer`` on every inference-proxy call to this backend
+    # (health/discovery included). Empty = no header (internal, unauthenticated
+    # backends). Set for external OpenAI-compatible providers. Redacted from
+    # config exports (crud._SECRET_TABLE_COLUMNS); never rendered back into a
+    # page (admin API returns ``api_key_set`` only).
+    api_key: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+
     # Relationships
     node: Mapped[Optional["Node"]] = relationship("Node", back_populates="backends")
     models: Mapped[List["Model"]] = relationship("Model", back_populates="backend", cascade="all, delete-orphan")
@@ -734,6 +742,13 @@ class Model(Base, TimestampMixin):
 
     # Capabilities
     modality: Mapped[Modality] = mapped_column(Enum(Modality, values_callable=_enum_values), nullable=False, default=Modality.CHAT)
+    # Admin override for modality (NULL = discovery heuristic wins). Set this
+    # for image models on engines whose discovery cannot tell (e.g. an Ollama
+    # FLUX/Klein server advertises no image capability), so the model routes
+    # to /v1/images/generations instead of 404-ing as "not found".
+    modality_override: Mapped[Optional[Modality]] = mapped_column(
+        Enum(Modality, values_callable=_enum_values), nullable=True
+    )
     context_length: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     model_max_context: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     supports_multimodal: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

@@ -204,7 +204,7 @@ def _service(first=0.1, idle=1.0, handler=None):
     svc._settings = MagicMock(backend_request_timeout_per_attempt=first, backend_stream_idle_timeout=idle)
     seen = {}
 
-    def make(read_timeout=None):
+    def make(read_timeout=None, backend=None):
         seen["read_timeout"] = read_timeout
         return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 

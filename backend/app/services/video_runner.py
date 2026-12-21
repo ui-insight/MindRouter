@@ -193,7 +193,9 @@ class VideoRunner:
 
         # Ground truth: ask the worker what actually happened to this render.
         try:
-            status = await self.worker.poll(backend["url"], backend_job_id)
+            status = await self.worker.poll(
+                backend["url"], backend_job_id, api_key=backend.get("api_key")
+            )
         except Exception as exc:  # 404 / unreachable → the worker lost it
             await self._reconcile_lost(job, str(exc))
             return
@@ -284,7 +286,9 @@ class VideoRunner:
             # Submit (retryable transient failures re-queue the whole job).
             payload = self._build_payload(job)
             try:
-                worker_job_id = await self.worker.submit(backend["url"], payload)
+                worker_job_id = await self.worker.submit(
+                    backend["url"], payload, api_key=backend.get("api_key")
+                )
             except WorkerSubmitError as exc:
                 await self._handle_submit_failure(job, exc)
                 return
@@ -309,12 +313,12 @@ class VideoRunner:
         job_id = job["id"]
         while True:
             if await self.repo.is_cancelled(job_id):
-                await self.worker.cancel(backend["url"], worker_job_id)
+                await self.worker.cancel(backend["url"], worker_job_id, api_key=backend.get("api_key"))
                 await self.repo.mark_shot(job["shot_id"], status="skipped")
                 await self.repo.mark_cancelled(job_id)
                 return
 
-            status = await self.worker.poll(backend["url"], worker_job_id)
+            status = await self.worker.poll(backend["url"], worker_job_id, api_key=backend.get("api_key"))
             state = status.get("status")
             await self.repo.update_progress(job_id, float(status.get("progress", 0.0)))
 
@@ -339,7 +343,7 @@ class VideoRunner:
     ) -> None:
         """Fetch the artifact, store it, and complete the job."""
         dest = job_output_path(self.storage_root, job["user_id"], job["job_uuid"])
-        fetch = await self.worker.fetch(backend["url"], worker_job_id, dest)
+        fetch = await self.worker.fetch(backend["url"], worker_job_id, dest, api_key=backend.get("api_key"))
         asset_id = await self.repo.store_output(job, dest, fetch)
 
         duration = float(job.get("seconds") or 0)
@@ -604,7 +608,7 @@ class CrudVideoJobRepo:
         registry = get_registry()
         backends = await registry.get_backends_with_model(model, Modality.VIDEO_GENERATION)
         for b in backends:
-            return {"id": b.id, "url": b.url}
+            return {"id": b.id, "url": b.url, "api_key": getattr(b, "api_key", None) or ""}
         return None
 
 

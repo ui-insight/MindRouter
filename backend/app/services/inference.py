@@ -650,7 +650,19 @@ class InferenceService:
             )
         return self._http_client
 
-    def _make_inference_client(self, read_timeout: Optional[float] = None) -> httpx.AsyncClient:
+    @staticmethod
+    def _backend_auth_headers(backend: Backend) -> Dict[str, str]:
+        """Outbound credential for external OpenAI-compatible providers
+        (backend.api_key, migration 093). Empty/None = no header, so internal
+        backends are unaffected."""
+        api_key = getattr(backend, "api_key", None)
+        return {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
+    def _make_inference_client(
+        self,
+        read_timeout: Optional[float] = None,
+        backend: Optional[Backend] = None,
+    ) -> httpx.AsyncClient:
         """Create a dedicated HTTP client for a single inference request.
 
         Unlike the shared pool client, this client is meant to be closed
@@ -661,7 +673,8 @@ class InferenceService:
 
         ``read_timeout`` overrides the per-attempt read timeout; streaming
         passes a longer one and enforces its own silence limits
-        (see ``_backend_stream``).
+        (see ``_backend_stream``). ``backend`` carries the outbound
+        Authorization header when the backend has an api_key set.
         """
         if read_timeout is None:
             read_timeout = float(self._settings.backend_request_timeout_per_attempt)
@@ -676,6 +689,7 @@ class InferenceService:
                 max_connections=1,
                 max_keepalive_connections=0,
             ),
+            headers=self._backend_auth_headers(backend) if backend else None,
         )
 
     async def _close_inference_client(
@@ -727,7 +741,11 @@ class InferenceService:
                 payload.pop("max_tokens", None)
                 client = await self._get_http_client()
                 resp = await asyncio.wait_for(
-                    client.post(f"{backend.url}/tokenize", json=payload),
+                    client.post(
+                        f"{backend.url}/tokenize",
+                        json=payload,
+                        headers=self._backend_auth_headers(backend),
+                    ),
                     timeout=10.0,
                 )
                 resp.raise_for_status()
@@ -3050,7 +3068,7 @@ class InferenceService:
 
         payload["stream"] = False
 
-        async with self._make_inference_client() as client:
+        async with self._make_inference_client(backend=backend) as client:
             response = await client.post(url, json=payload)
             response.raise_for_status()
             data = response.json()
@@ -3112,7 +3130,7 @@ class InferenceService:
         return result
 
     @asynccontextmanager
-    async def _backend_stream(self, url: str, payload: Dict[str, Any]):
+    async def _backend_stream(self, url: str, payload: Dict[str, Any], backend: Optional[Backend] = None):
         """POST to a backend and stream the reply under two silence limits.
 
         * Before the first byte: ``backend_request_timeout_per_attempt``. A
@@ -3132,7 +3150,7 @@ class InferenceService:
         idle = max(float(self._settings.backend_stream_idle_timeout), first)
         # httpx's own read timeout sits just above ours, so ours fires first
         # (with a clear message) and httpx's remains a backstop.
-        async with self._make_inference_client(read_timeout=idle + 30.0) as client:
+        async with self._make_inference_client(read_timeout=idle + 30.0, backend=backend) as client:
             http_request = client.build_request("POST", url, json=payload)
             try:
                 async with asyncio.timeout(first):
@@ -3180,7 +3198,7 @@ class InferenceService:
 
         payload["stream"] = True
 
-        async with self._backend_stream(url, payload) as body:
+        async with self._backend_stream(url, payload, backend=backend) as body:
             if backend.engine == BackendEngine.OLLAMA:
                 async for chunk in OllamaOutTranslator.translate_chat_stream(
                     body, request.request_id, request.model
@@ -3207,7 +3225,7 @@ class InferenceService:
             payload = VLLMOutTranslator.translate_embedding_request(request)
             url = f"{backend.url}/v1/embeddings"
 
-        async with self._make_inference_client() as client:
+        async with self._make_inference_client(backend=backend) as client:
             response = await client.post(url, json=payload)
             response.raise_for_status()
             data = response.json()
@@ -3233,7 +3251,7 @@ class InferenceService:
                 detail="Reranking is not supported on Ollama backends",
             )
 
-        async with self._make_inference_client() as client:
+        async with self._make_inference_client(backend=backend) as client:
             payload = VLLMOutTranslator.translate_rerank_request(request)
             url = f"{backend.url}/v1/rerank"
 
@@ -3263,7 +3281,7 @@ class InferenceService:
                 detail="Scoring is not supported on Ollama backends",
             )
 
-        async with self._make_inference_client() as client:
+        async with self._make_inference_client(backend=backend) as client:
             payload = VLLMOutTranslator.translate_score_request(request)
             url = f"{backend.url}/v1/score"
 
@@ -3346,7 +3364,7 @@ class InferenceService:
         # from the outside, so neither timer silently shadows the other).
         timeout = float(self._settings.backend_image_request_timeout)
 
-        async with self._make_inference_client() as client:
+        async with self._make_inference_client(backend=backend) as client:
             response = await client.post(url, json=payload, timeout=timeout)
             response.raise_for_status()
             data = response.json()
@@ -3411,7 +3429,7 @@ class InferenceService:
             payload["stream"] = False
             url = f"{backend.url}/v1/chat/completions"
 
-        async with self._make_inference_client() as client:
+        async with self._make_inference_client(backend=backend) as client:
             response = await client.post(url, json=payload)
             response.raise_for_status()
             data = response.json()
@@ -3530,7 +3548,7 @@ class InferenceService:
             payload["stream"] = True
             url = f"{backend.url}/v1/chat/completions"
 
-        async with self._backend_stream(url, payload) as body:
+        async with self._backend_stream(url, payload, backend=backend) as body:
             buffer = ""
             decoder = Utf8StreamDecoder()   # a character split across chunks must not fail the stream
             async for chunk_bytes in body:

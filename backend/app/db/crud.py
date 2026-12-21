@@ -1689,6 +1689,7 @@ async def create_backend(
     gpu_type: Optional[str] = None,
     node_id: Optional[int] = None,
     gpu_indices: Optional[list] = None,
+    api_key: Optional[str] = None,
 ) -> Backend:
     """Register a new backend."""
     backend = Backend(
@@ -1700,6 +1701,7 @@ async def create_backend(
         gpu_type=gpu_type,
         node_id=node_id,
         gpu_indices=gpu_indices,
+        api_key=api_key or None,
         status=BackendStatus.UNKNOWN,
     )
     db.add(backend)
@@ -1742,6 +1744,7 @@ async def update_backend(
     priority: Optional[int] = None,
     node_id: Optional[int] = None,
     gpu_indices: Optional[list] = None,
+    api_key: Optional[str] = None,
     _clear_fields: Optional[list] = None,
 ) -> Optional[Backend]:
     """Update editable fields on a backend.
@@ -1792,6 +1795,10 @@ async def update_backend(
         backend.gpu_indices = gpu_indices
     elif "gpu_indices" in clear:
         backend.gpu_indices = None
+    if api_key is not None:
+        backend.api_key = api_key
+    elif "api_key" in clear:
+        backend.api_key = None
 
     await db.flush()
     return backend
@@ -1967,7 +1974,12 @@ async def get_backends_with_model(
         )
     )
     if modality:
-        query = query.where(Model.modality == modality)
+        # An admin-set modality_override wins over the discovery heuristic
+        # (migration 094): e.g. an Ollama-served FLUX/Klein model tagged
+        # image_generation routes to /v1/images/generations.
+        query = query.where(
+            or_(Model.modality_override == modality, Model.modality == modality)
+        )
     result = await db.execute(query.options(selectinload(Backend.models)))
     return list(result.scalars().all())
 
@@ -1989,7 +2001,10 @@ async def get_model_backend_statuses(
         Backend.engine.notin_(MODELLESS_ENGINES),
     ]
     if modality:
-        conditions.append(Model.modality == modality)
+        # Same override-wins rule as get_backends_with_model (migration 094).
+        conditions.append(
+            or_(Model.modality_override == modality, Model.modality == modality)
+        )
     result = await db.execute(
         select(Backend.status)
         .join(Model, Model.backend_id == Backend.id)
@@ -2164,6 +2179,8 @@ async def upsert_model(
         # IMAGE_GENERATION that discovery heuristics don't detect.
         if modality != Modality.CHAT or model.modality == Modality.CHAT:
             model.modality = modality
+        # modality_override is admin-set only (migration 094); discovery never
+        # touches it, and routing reads it ahead of `modality`.
         model.context_length = model.context_length_override if model.context_length_override is not None else (context_length if context_length is not None else model.context_length)
         model.model_max_context = model_max_context if model_max_context is not None else model.model_max_context
         model.supports_multimodal = effective_multimodal
@@ -2363,6 +2380,7 @@ async def update_model_overrides_by_name(
         "quantization_override": "quantization",
         "model_format_override": "model_format",
         "parent_model_override": "parent_model",
+        "modality_override": "modality",
     }
 
     # Direct fields (admin-only, no auto-detect source)
@@ -4591,6 +4609,11 @@ _SECRET_TABLE_COLUMNS = {
     # /ollama/delete.  Every other surface returns only `sidecar_key_set: bool`;
     # this export was the one place emitting the raw value.
     "nodes": {"sidecar_key"},
+    # backend api_key is a PLAINTEXT outbound credential sent as
+    # ``Authorization: Bearer`` on every inference call to the backend
+    # (migration 093). Redacted from a read-only export like the others; a
+    # full (admin) export keeps it so the dump stays a valid restore source.
+    "backends": {"api_key"},
 }
 
 # app_config values that are secrets.  Deliberately NOT matching bare "token":
@@ -5979,11 +6002,16 @@ async def readopt_video_job(
 
 
 async def get_backend_snapshot(db: AsyncSession, backend_id: int) -> Optional[dict]:
-    """URL/health of a backend by id (reconcile polls the worker directly)."""
+    """URL/health/api_key of a backend by id (reconcile polls the worker directly)."""
     b = await db.get(Backend, backend_id)
     if not b:
         return None
-    return {"id": b.id, "url": b.url, "healthy": b.status == BackendStatus.HEALTHY}
+    return {
+        "id": b.id,
+        "url": b.url,
+        "healthy": b.status == BackendStatus.HEALTHY,
+        "api_key": b.api_key,
+    }
 
 
 async def get_recent_render_ratio(
