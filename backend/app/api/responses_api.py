@@ -68,6 +68,7 @@ from backend.app.services import (
     responses_websearch,
 )
 from backend.app.services.inference import (
+    check_paid_model_access,
     InferenceService,
     apply_reasoning_history_policy,
     count_request_text_chars,
@@ -297,9 +298,11 @@ async def responses(
     # Pre-flight quota exactly once, before HTTP 200 headers are
     # committed (the service-internal check runs on first generator
     # iteration — too late for a clean 429, and check_rpm increments
-    # a Redis counter so it must not run twice).
+    # a Redis counter so it must not run twice). The paid-model gate runs here
+    # for the same reason, and a paid model is exempt from the token budget.
     try:
-        await service._check_quota(user, api_key)
+        paid_model = await check_paid_model_access(db, canonical.model, api_key)
+        await service._check_quota(user, api_key, skip_budget=paid_model is not None)
     except HTTPException as e:
         return _reshape_http_exception(e)
 

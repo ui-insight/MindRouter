@@ -14,6 +14,7 @@
 
 """Database CRUD operations for MindRouter."""
 
+import decimal
 import json as _json
 import re
 from datetime import datetime, timedelta, timezone
@@ -66,6 +67,9 @@ from backend.app.db.models import (
     SchedulerDecision,
     ServiceKeyRequest,
     ServiceKeyRequestStatus,
+    PaidKeyRequest,
+    PaidKeyRequestStatus,
+    PaidUsage,
     StoredResponse,
     StoredResponseStatus,
     User,
@@ -687,6 +691,29 @@ async def delete_user(db: AsyncSession, user_id: int) -> bool:
     await db.execute(
         delete(ServiceKeyRequest).where(ServiceKeyRequest.user_id == user_id)
     )
+    await db.execute(
+        delete(PaidKeyRequest).where(PaidKeyRequest.user_id == user_id)
+    )
+
+    # --- Billing ledger: the charges outlive the account ---
+    # Record who they belong to before the reference goes, so a month that is
+    # billed after the deletion still names the person.
+    owner = (
+        await db.execute(select(User.username, User.email).where(User.id == user_id))
+    ).first()
+    if owner is not None:
+        await db.execute(
+            update(PaidUsage)
+            .where(PaidUsage.user_id == user_id)
+            .values(user_id=None, billed_to=f"{owner.username} <{owner.email}>")
+        )
+    await db.execute(
+        update(PaidUsage)
+        .where(
+            PaidUsage.api_key_id.in_(select(ApiKey.id).where(ApiKey.user_id == user_id))
+        )
+        .values(api_key_id=None)
+    )
 
     # --- Detach references that must survive the user ---
     await db.execute(
@@ -732,6 +759,11 @@ async def delete_user(db: AsyncSession, user_id: int) -> bool:
     await db.execute(
         update(ServiceKeyRequest)
         .where(ServiceKeyRequest.reviewed_by == user_id)
+        .values(reviewed_by=None)
+    )
+    await db.execute(
+        update(PaidKeyRequest)
+        .where(PaidKeyRequest.reviewed_by == user_id)
         .values(reviewed_by=None)
     )
     # Deleting the admin who registered an app must not delete the app —
@@ -1278,6 +1310,7 @@ async def count_api_key_references(db: AsyncSession, api_key_id: int) -> Dict[st
         ("conversations", Conversation, Conversation.api_key_id),
         ("video_jobs", VideoJob, VideoJob.api_key_id),
         ("mesh_jobs", MeshJob, MeshJob.api_key_id),
+        ("paid_usage", PaidUsage, PaidUsage.api_key_id),
     ):
         result = await db.execute(
             select(func.count()).select_from(model).where(column == api_key_id)
@@ -1297,6 +1330,9 @@ async def delete_api_key(db: AsyncSession, api_key_id: int) -> bool:
     """
     await db.execute(
         delete(ServiceKeyRequest).where(ServiceKeyRequest.api_key_id == api_key_id)
+    )
+    await db.execute(
+        delete(PaidKeyRequest).where(PaidKeyRequest.api_key_id == api_key_id)
     )
     result = await db.execute(delete(ApiKey).where(ApiKey.id == api_key_id))
     await db.flush()
@@ -2294,6 +2330,32 @@ async def set_multimodal_override_by_name(
         m.multimodal_override = value
         if value is not None:
             m.supports_multimodal = value
+    await db.flush()
+    return len(models)
+
+
+async def set_pricing_by_name(
+    db: AsyncSession,
+    model_name: str,
+    is_paid: bool,
+    price_per_million_prompt: Optional[decimal.Decimal],
+    price_per_million_completion: Optional[decimal.Decimal],
+) -> int:
+    """Set pricing for ALL model rows with the given name.
+
+    Pricing is a property of the model NAME, not of a backend row (the same
+    convention as the capability overrides): every replica of a model carries
+    the same price, so the gate and the ledger never disagree about what a
+    model costs. ``is_paid`` plus both prices decide billability
+    (Model.is_billable); a model flagged paid with a missing price is not
+    billable and behaves as free.
+    """
+    result = await db.execute(select(Model).where(Model.name == model_name))
+    models = list(result.scalars().all())
+    for m in models:
+        m.is_paid = is_paid
+        m.price_per_million_prompt = price_per_million_prompt
+        m.price_per_million_completion = price_per_million_completion
     await db.flush()
     return len(models)
 
@@ -3419,6 +3481,210 @@ async def count_pending_service_key_requests(db: AsyncSession) -> int:
         )
     )
     return result.scalar() or 0
+
+
+# --- Paid-key requests (migration 096) ------------------------------------
+
+
+async def create_paid_key_request(
+    db: AsyncSession,
+    api_key_id: int,
+    user_id: int,
+    billing_account_code: str,
+    notes: Optional[str] = None,
+) -> PaidKeyRequest:
+    """Create a paid-key request for a designated key."""
+    req = PaidKeyRequest(
+        api_key_id=api_key_id,
+        user_id=user_id,
+        billing_account_code=billing_account_code,
+        notes=notes,
+        status=PaidKeyRequestStatus.PENDING,
+    )
+    db.add(req)
+    await db.flush()
+    return req
+
+
+async def get_pending_paid_key_requests(db: AsyncSession) -> List[PaidKeyRequest]:
+    """Get all pending paid-key requests with eager-loaded relations."""
+    result = await db.execute(
+        select(PaidKeyRequest)
+        .where(PaidKeyRequest.status == PaidKeyRequestStatus.PENDING)
+        .options(
+            selectinload(PaidKeyRequest.api_key),
+            selectinload(PaidKeyRequest.user).selectinload(User.group),
+        )
+        .order_by(PaidKeyRequest.created_at.asc())
+    )
+    return list(result.scalars().all())
+
+
+async def get_user_paid_key_requests(db: AsyncSession, user_id: int) -> List[PaidKeyRequest]:
+    """Get all paid-key requests for a user."""
+    result = await db.execute(
+        select(PaidKeyRequest)
+        .where(PaidKeyRequest.user_id == user_id)
+        .options(selectinload(PaidKeyRequest.api_key))
+        .order_by(PaidKeyRequest.created_at.desc())
+    )
+    return list(result.scalars().all())
+
+
+async def review_paid_key_request(
+    db: AsyncSession,
+    request_id: int,
+    reviewer_id: int,
+    approved: bool,
+    review_notes: Optional[str] = None,
+) -> Optional[PaidKeyRequest]:
+    """Approve or deny a paid-key request.
+
+    If approved, marks the designated API key as paid and records the billing
+    account code, in the same transaction — the inference gate reads the
+    entitlement from the key alone, with no join to this table.
+    """
+    result = await db.execute(
+        select(PaidKeyRequest)
+        .where(PaidKeyRequest.id == request_id)
+        .options(selectinload(PaidKeyRequest.api_key))
+    )
+    req = result.scalar_one_or_none()
+    if not req:
+        return None
+
+    req.status = PaidKeyRequestStatus.APPROVED if approved else PaidKeyRequestStatus.DENIED
+    req.reviewed_by = reviewer_id
+    req.reviewed_at = datetime.now(timezone.utc)
+    req.review_notes = review_notes
+
+    if approved and req.api_key:
+        req.api_key.is_paid = True
+        req.api_key.billing_account_code = req.billing_account_code
+
+    await db.flush()
+    return req
+
+
+async def count_pending_paid_key_requests(db: AsyncSession) -> int:
+    """Count pending paid-key requests (for sidebar badge)."""
+    result = await db.execute(
+        select(func.count(PaidKeyRequest.id)).where(
+            PaidKeyRequest.status == PaidKeyRequestStatus.PENDING
+        )
+    )
+    return result.scalar() or 0
+
+
+# --- Paid-usage ledger (migration 097) ------------------------------------
+
+
+def compute_paid_cost(
+    prompt_tokens: int,
+    completion_tokens: int,
+    price_per_million_prompt,
+    price_per_million_completion,
+) -> decimal.Decimal:
+    """USD cost of one paid completion from the price snapshot.
+
+    cost = prompt/1e6 * prompt_price + completion/1e6 * completion_price.
+    Quantized to 6 decimal places (the column's scale) with ROUND_HALF_UP so
+    the stored cost matches what a finance reader would compute by hand.
+    """
+    prompt_cost = decimal.Decimal(prompt_tokens) / decimal.Decimal(1_000_000) * decimal.Decimal(price_per_million_prompt)
+    completion_cost = decimal.Decimal(completion_tokens) / decimal.Decimal(1_000_000) * decimal.Decimal(price_per_million_completion)
+    return (prompt_cost + completion_cost).quantize(
+        decimal.Decimal("0.000001"), rounding=decimal.ROUND_HALF_UP
+    )
+
+
+async def record_paid_usage(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    api_key_id: int,
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    price_per_million_prompt,
+    price_per_million_completion,
+    request_uuid: str,
+) -> PaidUsage:
+    """Write one paid-usage ledger row. Idempotent on request_uuid.
+
+    The completion path retries (deadlock retries, worker restarts); a retry
+    must not bill twice. An existing row for the same request_uuid is returned
+    unchanged rather than inserted again.
+    """
+    existing = await db.execute(
+        select(PaidUsage).where(PaidUsage.request_uuid == request_uuid)
+    )
+    existing_row = existing.scalar_one_or_none()
+    if existing_row is not None:
+        return existing_row
+
+    cost = compute_paid_cost(
+        prompt_tokens, completion_tokens,
+        price_per_million_prompt, price_per_million_completion,
+    )
+    row = PaidUsage(
+        user_id=user_id,
+        api_key_id=api_key_id,
+        model=model,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+        price_per_million_prompt=price_per_million_prompt,
+        price_per_million_completion=price_per_million_completion,
+        cost_usd=cost,
+        request_uuid=request_uuid,
+    )
+    db.add(row)
+    await db.flush()
+    return row
+
+
+async def get_paid_usage_for_period(
+    db: AsyncSession,
+    period_start: datetime,
+    period_end: datetime,
+) -> List[dict]:
+    """Aggregate paid usage for the billing report, grouped by user and model.
+
+    Returns one dict per (user, model) with token sums, request count, and the
+    summed cost — the ledger already stores cost per row, so the report sums
+    what was billed rather than recomputing from current prices. ``user_id``
+    is None for a deleted account, whose ``billed_to`` names the person.
+    """
+    result = await db.execute(
+        select(
+            PaidUsage.user_id,
+            PaidUsage.billed_to,
+            PaidUsage.model,
+            func.sum(PaidUsage.prompt_tokens).label("prompt_tokens"),
+            func.sum(PaidUsage.completion_tokens).label("completion_tokens"),
+            func.sum(PaidUsage.total_tokens).label("total_tokens"),
+            func.sum(PaidUsage.cost_usd).label("cost_usd"),
+            func.count(PaidUsage.id).label("request_count"),
+        )
+        .where(PaidUsage.created_at >= period_start)
+        .where(PaidUsage.created_at < period_end)
+        .group_by(PaidUsage.user_id, PaidUsage.billed_to, PaidUsage.model)
+        .order_by(PaidUsage.user_id, PaidUsage.billed_to, PaidUsage.model)
+    )
+    rows = []
+    for r in result.all():
+        rows.append({
+            "user_id": r.user_id,
+            "billed_to": r.billed_to,
+            "model": r.model,
+            "prompt_tokens": int(r.prompt_tokens or 0),
+            "completion_tokens": int(r.completion_tokens or 0),
+            "total_tokens": int(r.total_tokens or 0),
+            "cost_usd": r.cost_usd,
+            "request_count": int(r.request_count or 0),
+        })
+    return rows
 
 
 async def count_pending_quota_requests(db: AsyncSession) -> int:

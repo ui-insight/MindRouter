@@ -236,9 +236,15 @@ def _make_mock_conv_store(history=None):
     return cs
 
 
+@pytest.fixture(autouse=True)
+def _free_model(monkeypatch):
+    """Every model is free unless a test says otherwise."""
+    monkeypatch.setattr(_mod, "check_paid_model_access", AsyncMock(return_value=None))
+
+
 async def _call(body=None, raise_json=False, service=None, registry=None,
                 enabled=True, store=None, crud=None, web_search=False,
-                websearch_mod=None, conv_store=None):
+                websearch_mod=None, conv_store=None, paid_model=None):
     """Invoke the endpoint with all module-level collaborators patched."""
     service = service or _make_mock_service()
     registry = registry or _make_mock_registry()
@@ -250,6 +256,7 @@ async def _call(body=None, raise_json=False, service=None, registry=None,
                       return_value=_settings(enabled, web_search)), \
          patch.object(_mod, "get_registry", return_value=registry), \
          patch.object(_mod, "InferenceService", return_value=service), \
+         patch.object(_mod, "check_paid_model_access", AsyncMock(return_value=paid_model)), \
          patch.object(_mod, "responses_store", store), \
          patch.object(_mod, "responses_websearch", websearch_mod), \
          patch.object(_mod, "conversations_store", conv_store), \
@@ -378,6 +385,12 @@ class TestQuotaPreflight:
     async def test_service_skips_second_quota_check(self):
         _, service = await _call({"model": "m", "input": "hi"})
         assert service.chat_completion.call_args.kwargs["skip_quota_check"] is True
+
+
+    async def test_only_a_paid_model_skips_the_token_budget(self):
+        for paid_model, skips in ((None, False), (MagicMock(), True)):
+            _, service = await _call({"model": "m", "input": "hi"}, paid_model=paid_model)
+            assert service._check_quota.await_args.kwargs["skip_budget"] is skips
 
 
 class TestHappyPaths:
