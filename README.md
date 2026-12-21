@@ -33,7 +33,7 @@ Interactive API docs are also available at `/docs` (Swagger UI) and `/redoc` (Re
 - **Image Generation**: Text-to-image and image-to-image / reference edit via `/v1/images/generations` and `/v1/images/edits` (diffusion backends; per-account enablement)
 - **Video Generation**: Asynchronous text-to-video with keyframe conditioning via `/v1/videos` (per-account enablement, per-user storage quota)
 - **Image to 3D**: Asynchronous image-to-mesh via `/v1/meshes`: one picture in, a textured GLB (PBR) and a preview out, with a 3D viewer tab. Models: Hunyuan3D 2.1 (default), TRELLIS.2 and Pixal3D, each on its own GPU worker (`mesh-worker/`). Admin → Meshes sets the service switch, default model, face/texture ranges, per-model caps and settings, and license acceptance (per-account enablement, per-user storage quota). See [docs/mesh-api.md](docs/mesh-api.md)
-- **Document OCR**: Text extraction from PDFs and images via `/v1/ocr`
+- **Document OCR**: Text extraction from PDFs and images via `/v1/ocr` and `/v1/ocrmd`, plus Office documents (DOCX, PPTX, XLSX, DOC, PPT, XLS) when LibreOffice is installed (optional; see [Building without LibreOffice](#building-without-libreoffice))
 - **Structured Outputs**: JSON schema validation across all backends
 - **Quota Management**: Per-user token budgets with role-based weights
 - **Node/Backend Architecture**: Separate physical GPU nodes from inference endpoints — one sidecar poll per node, GPU-to-backend assignment
@@ -56,16 +56,36 @@ Interactive API docs are also available at `/docs` (Swagger UI) and `/redoc` (Re
 
 ### Prerequisites
 
-- Docker and Docker Compose
-- Python 3.11+ (for local development)
+- **A server install:** a Linux host (Rocky Linux 8 or 10, or Ubuntu 24.04) with Docker Engine and the Compose plugin 2.24 or later, plus git, openssl and curl. Ports 80 and 443 free, and ideally a DNS name and a TLS certificate for the host.
+- **Local development:** Docker with Compose, and Python 3.11+.
 
-### Running with Docker Compose
+### Installing on a server
+
+There are two ways to install the production stack (`docker-compose.prod.yml`: nginx with TLS, the app, MariaDB, an archive MariaDB and Redis). Both produce the same stack.
+
+**With the installer (recommended).** It asks five questions (the hostname, a certificate or a self-signed one, the data directory, the admin password, and whether to include LibreOffice), then writes `.env` with new secrets, builds, migrates, creates the first admin and checks the result:
+
+```bash
+git clone https://github.com/ui-insight/MindRouter.git
+cd MindRouter
+./install.sh
+```
+
+Run it again later to upgrade to a newer release; `./install.sh --status` shows what is installed and running, and `./install.sh --reconfigure` changes the hostname, certificate or LibreOffice. [docs/installer.md](docs/installer.md) covers what it does, unattended installs (`--non-interactive`), and taking over an install made by hand.
+
+**By hand.** [deploy/DEPLOYMENT.md](deploy/DEPLOYMENT.md) walks through the same steps one command at a time: configure `.env`, install the certificate, build, migrate, create the first admin with `python -m backend.app.bootstrap admin`, and verify. Choose it to see or change each step, to lay out data and secrets your own way, or to use a host Apache instead of the stack's nginx (the guide's last section). Running `./install.sh` later on a host installed by hand with the stack's own nginx offers to take the install over, keeping its passwords, settings and directories, and upgrades it from then on. The Apache variant edits `docker-compose.prod.yml`, so it stays a manual install.
+
+Either way, two steps remain yours: installing Docker (DEPLOYMENT.md, Step 1) and, afterwards, registering your GPU nodes and inference backends (Step 9). The installer prints both reminders.
+
+### Running with Docker Compose (development)
 
 ```bash
 # Copy environment template
 cp .env.example .env
 
-# Edit .env with your settings (database passwords, secret key, etc.)
+# Edit .env with your settings (database passwords, secret key, etc.).
+# Optional: INSTALL_LIBREOFFICE=false builds a smaller image that cannot OCR
+# Office documents; see "Building without LibreOffice" below before building.
 nano .env
 
 # Start all services
@@ -77,6 +97,36 @@ docker compose exec app alembic upgrade head
 # Seed development data
 docker compose exec app python scripts/seed_dev_data.py
 ```
+
+### Building without LibreOffice
+
+The image includes LibreOffice by default. MindRouter uses it for one job: letting the OCR endpoints (`/v1/ocr`, `/v1/ocrmd`) read Office documents. LibreOffice lays a DOCX, PPTX, XLSX, DOC, PPT or XLS file out into pages, the way it would print, and the OCR model reads those pages as images. That keeps the reading order of columns, text boxes, tables and slides, catches text that exists only inside pictures (a scan pasted into a report, a screenshot on a slide), and covers the older binary formats.
+
+LibreOffice is also the largest optional part of the image. If you don't need OCR of Office documents, build without it:
+
+```bash
+# Set it in .env (INSTALL_LIBREOFFICE=false), or pass it for one build:
+INSTALL_LIBREOFFICE=false docker compose build
+
+# Production stack (deploy/DEPLOYMENT.md): set INSTALL_LIBREOFFICE=false in
+# .env (a legacy .env.prod is not read for build settings), then rebuild
+docker compose -f docker-compose.prod.yml up -d --build
+
+# Plain docker
+docker build --build-arg INSTALL_LIBREOFFICE=false -t mindrouter .
+```
+
+What changes without LibreOffice:
+
+| | With LibreOffice (default) | Without |
+|---|---|---|
+| OCR of images (PNG, JPEG, WebP, GIF, TIFF, BMP) and PDFs | Yes | Yes |
+| OCR of Office documents (DOCX, PPTX, XLSX, DOC, PPT, XLS) | Yes | No: refused with `415` and a message asking for a PDF, before any quota is used |
+| Chat attachments (DOCX, XLSX, PPTX text) | Yes | Yes (read with Python libraries, no LibreOffice) |
+| Everything else | Yes | Yes |
+| Image size | Larger | Smaller (LibreOffice is the largest optional part) |
+
+For many installations this is a worthwhile trade: users can still OCR an Office document by exporting it to PDF first. The installer asks about it, and `./install.sh --reconfigure` changes the answer later. The admin OCR page (`/admin/ocr-config`) and the app's startup log (`ocr_office_documents`) show whether the running image has LibreOffice. The value must be `true` or `false`; anything else fails the build. Switching later only takes a rebuild.
 
 ### API Access
 
@@ -188,10 +238,14 @@ overrides (all optional env vars):
 | `ADMIN_API_KEY` | Use this exact key instead of minting a random one |
 | `MINT_ADMIN_KEY=1` | Mint an additional key for an already-existing admin |
 
-> **Development only.** `admin123` is a well-known password — never run the
-> seeder with defaults on an internet-reachable deployment. For production, run
-> it once with `ADMIN_PASSWORD` set to a strong secret (and `ADMIN_API_KEY` if
-> you manage keys elsewhere), then change the password from the dashboard.
+> **Development only.** `admin123` is a well-known password: never run the
+> seeder with defaults on an internet-reachable deployment. In production,
+> `./install.sh` creates the first admin (it asks for the password or generates
+> one, and keeps the API key in a private file). Installing by hand, create it
+> with `python -m backend.app.bootstrap admin`, which asks for the password and
+> prints only the new API key (see
+> [deploy/DEPLOYMENT.md](deploy/DEPLOYMENT.md), Step 8). `ADMIN_API_KEY`, if you
+> supply one to the seeder, must start with `mr2_`.
 > You need this first admin to reach Admin → Branding, SSO, and node
 > configuration.
 

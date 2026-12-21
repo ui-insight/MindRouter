@@ -489,10 +489,14 @@ async def ocr(
     OCR endpoint: convert images, PDFs, and Office documents to markdown or JSON.
 
     Accepts multipart file upload. For multi-page documents, pages are processed
-    in overlapping chunks and merged deterministically.
+    in overlapping chunks and merged deterministically. Office documents (DOCX,
+    PPTX, XLSX, DOC, PPT, XLS) need LibreOffice in the image
+    (INSTALL_LIBREOFFICE, default true); without it they get a 415.
     """
     from backend.app.services.ocr import (
-        OcrCancelled, get_ocr_config, perform_ocr, validate_client_params,
+        OFFICE_TYPES, OFFICE_UNAVAILABLE_MESSAGE, OcrCancelled,
+        OfficeConversionUnavailable, get_ocr_config, office_ocr_available,
+        perform_ocr, supported_formats, validate_client_params,
     )
     from backend.app.services.ocr_admission import OcrBusy
 
@@ -547,7 +551,16 @@ async def ocr(
     if content_type not in _OCR_ALLOWED_TYPES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Unsupported file type: {content_type}. Supported: images, PDF, DOCX, PPTX, XLSX",
+            detail=f"Unsupported file type: {content_type}. Supported: {supported_formats()}",
+        )
+
+    # Office documents need LibreOffice, which is optional at install time
+    # (INSTALL_LIBREOFFICE). Without it, refuse them here: before the upload
+    # is read, the quota is charged or a document slot is taken.
+    if content_type in OFFICE_TYPES and not office_ocr_available():
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=OFFICE_UNAVAILABLE_MESSAGE,
         )
 
     # Validate model exists
@@ -610,6 +623,12 @@ async def ocr(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e),
         )
+    except OfficeConversionUnavailable as e:
+        # Backstop for the check above (LibreOffice gone since it ran).
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=str(e),
+        ) from e
     except RuntimeError as e:
         raise HTTPException(
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
@@ -650,7 +669,9 @@ async def ocrmd(
     """
     from fastapi.responses import PlainTextResponse
     from backend.app.services.ocr import (
-        OcrCancelled, get_ocr_config, perform_ocr, validate_client_params,
+        OFFICE_TYPES, OFFICE_UNAVAILABLE_MESSAGE, OcrCancelled,
+        OfficeConversionUnavailable, get_ocr_config, office_ocr_available,
+        perform_ocr, supported_formats, validate_client_params,
     )
     from backend.app.services.ocr_admission import OcrBusy
 
@@ -686,7 +707,14 @@ async def ocrmd(
         content_type = _OCR_EXT_MAP.get(ext, content_type)
 
     if content_type not in _OCR_ALLOWED_TYPES:
-        return PlainTextResponse(f"Unsupported file type: {content_type}", status_code=400)
+        return PlainTextResponse(
+            f"Unsupported file type: {content_type}. Supported: {supported_formats()}",
+            status_code=400,
+        )
+
+    # See /v1/ocr: Office documents need LibreOffice (optional at install).
+    if content_type in OFFICE_TYPES and not office_ocr_available():
+        return PlainTextResponse(OFFICE_UNAVAILABLE_MESSAGE, status_code=415)
 
     registry = get_registry()
     model, _ = registry.resolve_alias(model)
@@ -739,6 +767,8 @@ async def ocrmd(
         return PlainTextResponse("Client closed request", status_code=499)
     except ValueError as e:
         return PlainTextResponse(str(e), status_code=400)
+    except OfficeConversionUnavailable as e:
+        return PlainTextResponse(str(e), status_code=415)
     except RuntimeError as e:
         return PlainTextResponse(str(e), status_code=501)
 
