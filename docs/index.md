@@ -42,6 +42,7 @@ the in-app [`/documentation`](#api-reference) page):
 
 ### Operator / admin guides
 
+- [Installer](installer.md): `./install.sh` installs the production stack, upgrades it to new releases, takes over an install made by hand, changes the hostname, certificate or LibreOffice later, and runs unattended; what it asks, the files it writes, exit codes and troubleshooting
 - [UI branding & theming](branding.md) — rebrand a deployment for one institution: organization name, logos (navbar / footer / login), favicon, and accessible light/dark accent colors, from Admin → Branding
 - [Single sign-on configuration](sso-configuration.md) — step-by-step IdP setup for the four SSO providers (Azure AD / Entra ID, Google, generic OIDC including InCommon via CILogon, and native SAML 2.0), plus JIT provisioning and security notes
 - [Registered applications](registered-apps.md) — let a first-party app (e.g. VandalChat) exchange its users' Entra `id_token`s for their own MindRouter keys, so its users get per-user quota, telemetry and fair share without ever signing in here. No Entra administrator involvement required
@@ -114,10 +115,21 @@ For a deep dive into component interactions, data flow, and design decisions, se
 
 ### Prerequisites
 
-- Docker and Docker Compose
-- Python 3.11+ (for local development)
+- **A server install:** a Linux host (Rocky Linux 8 or 10, or Ubuntu 24.04) with Docker Engine and the Compose plugin 2.24 or later, plus git, openssl and curl. Ports 80 and 443 free, and ideally a DNS name and a TLS certificate for the host.
+- **Local development:** Docker with Compose, and Python 3.11+.
 
-### Quickstart with Docker Compose
+### Installing on a server
+
+The production stack (`docker-compose.prod.yml`: nginx with TLS, the app, MariaDB, an archive MariaDB and Redis) can be installed two ways:
+
+- **With the installer (recommended):** `git clone https://github.com/ui-insight/MindRouter.git && cd MindRouter && ./install.sh`. It asks for the hostname, a certificate (or makes a self-signed one), the data directory, the admin password and whether to include LibreOffice, then writes `.env` with new secrets, builds, migrates, creates the first admin and checks the result. Running it again upgrades to a newer release; `--status`, `--reconfigure` and unattended installs (`--non-interactive --answers`) are described in the [installer guide](installer.md).
+- **By hand:** [deploy/DEPLOYMENT.md](../deploy/DEPLOYMENT.md) does the same steps one command at a time, for operators who want to see or change each step, lay out data and secrets their own way, or use a host Apache instead of the stack's nginx. The installer can take over a hand-made install that uses the stack's own nginx, keeping its passwords, settings and directories; the Apache variant edits `docker-compose.prod.yml` and stays manual.
+
+Either way, installing Docker (DEPLOYMENT.md, Step 1) and registering GPU nodes and inference backends afterwards ([Backend Management](#backend-management), DEPLOYMENT.md Step 9) are done by hand. See [Deployment](#deployment) for more.
+
+### Quickstart with Docker Compose (development)
+
+For working on MindRouter itself, `docker-compose.yml` runs the app with development defaults:
 
 ```bash
 # 1. Clone and configure
@@ -152,11 +164,14 @@ env overrides: `ADMIN_PASSWORD` (admin password), `ADMIN_API_KEY` (use a
 supplied key instead of minting one), `MINT_ADMIN_KEY=1` (mint another key for
 an existing admin).
 
-!!! warning "Development credentials — not for production"
+!!! warning "Development credentials: not for production"
     `admin123` is a documented default and must never be left in place on a
-    reachable deployment. Seed production with
-    `ADMIN_PASSWORD='<strong secret>' python scripts/seed_dev_data.py`, then
-    change the password from the dashboard. This first admin is what lets you
+    reachable deployment. In production, `./install.sh` creates the first
+    admin (it asks for the password or generates one, and keeps the API key in
+    a private file). Installing by hand, create it with
+    `python -m backend.app.bootstrap admin`, which asks for the password and
+    prints only the new API key (see [Install-time commands](#install-time-commands)
+    and `deploy/DEPLOYMENT.md`, Step 8). This first admin is what lets you
     reach Admin → Branding, SSO configuration, and node registration.
 
 ### Accessing the Application
@@ -273,6 +288,7 @@ Common HTTP status codes:
 | 404 | Resource not found |
 | 409 | Conflict (duplicate name, URL, etc.) |
 | 413 | Request body exceeds the reverse proxy's `client_max_body_size` (`50m` in `nginx/nginx.conf`), or an uploaded OCR file exceeds the configured OCR max file size. The `MAX_REQUEST_SIZE` setting exists in `settings.py` but nothing in the application reads it -- the app itself enforces no global body limit. |
+| 415 | `/v1/ocr` and `/v1/ocrmd` only: an Office document (DOCX, PPTX, XLSX, DOC, PPT, XLS) sent to an installation built without LibreOffice (`INSTALL_LIBREOFFICE=false`). Refused before the upload is read or any quota is used; send the document as a PDF instead. See [OCR formats](#ocr-supported-formats). |
 | 422 | Request validation failed (malformed JSON, wrong types, missing required fields). Returned by FastAPI's built-in request validation. |
 | 429 | Rate limit exceeded. MindRouter does not include a `Retry-After` header on 429 responses. Clients should implement exponential backoff. |
 | 500 | Internal server error |
@@ -306,7 +322,7 @@ These endpoints accept and return data in the OpenAI API format. Any OpenAI-comp
 | POST | `/v1/rerank` | API Key | Rerank documents against a query |
 | POST | `/v1/score` | API Key | Score similarity between text pairs |
 | POST | `/v1/tokenize` | API Key | Count input tokens for a chat request (exact for vLLM, tiktoken estimate for Ollama) |
-| POST | `/v1/ocr` | API Key | OCR images/PDFs/Office docs (multipart upload). `output_format=markdown` (default) or `json`; in JSON mode `content` is a JSON string `{"pages":[{"page_number","content"}]}` assembled by the gateway from one request per page — the model only transcribes. `degraded: true` marks a result whose generation hit its per-page token budget looping and was collapsed to one copy |
+| POST | `/v1/ocr` | API Key | OCR images/PDFs/Office docs (multipart upload; Office docs need LibreOffice on the server, see [OCR formats](#ocr-supported-formats)). `output_format=markdown` (default) or `json`; in JSON mode `content` is a JSON string `{"pages":[{"page_number","content"}]}` assembled by the gateway from one request per page — the model only transcribes. `degraded: true` marks a result whose generation hit its per-page token budget looping and was collapsed to one copy |
 | POST | `/v1/ocrmd` | API Key | Same OCR pipeline as `/v1/ocr`, returns raw `text/markdown` (header `X-OCR-Degraded: true` when a runaway generation was collapsed) |
 | POST | `/v1/search` | API Key | Web search via the configured provider (also served at `/api/search`); `"extra_snippets": true` asks Brave for up to five further excerpts per result, returned as `extra_snippets` on each item |
 | POST | `/v1/systemone` | API Key | **Experimental.** TypeSafe System One wire format (Jev-compatible; TypeSafe's SDK works with `TYPESAFE_BASE_URL` pointed here): one `state` plus a map of typed `noul` / `choice` / `score` questions in, one typed answer with probabilities and confidence per question out; no text generated. `model` picks the engine: a vLLM model scored by one-token letter likelihood, an upstream decision server (e.g. `clef`, `laya`), or `jev-latest` for the admin's default. Optional `images` (up to 4 base64 PNG/JPEG/WebP, Cloudflare Clef's extension) for models that can see. Also served at `/v1/decisions`. Off unless `decisions.enabled`. See [decisions-api.md](decisions-api.md) A model that is not working is answered by its configured fallback (`decisions.fallbacks`); the response names the model that answered. |
@@ -329,6 +345,18 @@ These endpoints accept and return data in the OpenAI API format. Any OpenAI-comp
 | GET | `/v1/meshes/{mesh_id}/content` | API Key | Download the GLB, or `?variant=preview` for the PNG preview |
 | DELETE | `/v1/meshes/{mesh_id}` | API Key | Cancel a running 3D job (refunded), or delete a finished one and its files |
 | GET | `/v1/models` | API Key | List available models (including aliases) |
+
+#### OCR supported formats
+
+Images and PDFs work on every installation. Office documents also need LibreOffice on the server, which is optional at install time (Docker build argument `INSTALL_LIBREOFFICE`, default `true`):
+
+| Format | With LibreOffice (default) | Without LibreOffice |
+|--------|----------------------------|---------------------|
+| Images: PNG, JPEG, WebP, GIF, TIFF, BMP (multi-frame GIF and TIFF too) | Yes | Yes |
+| PDF | Yes, rendered to page images at the configured DPI | Yes |
+| Office: DOCX, PPTX, XLSX, and the older DOC, PPT, XLS | Yes, laid out into PDF pages by LibreOffice, then read like a PDF | No: `415 Unsupported Media Type` |
+
+MindRouter uses LibreOffice for one job: preparing Office documents for OCR. It lays the document out into pages, the way it would print, and the OCR model reads those pages as images. So the model keeps the reading order of columns, text boxes, tables and slides, and reads text that exists only inside pictures (a scanned page pasted into a report, a screenshot on a slide). LibreOffice also opens the older binary formats. It is the largest optional part of the image, so an installation can leave it out; then the OCR endpoints read images and PDFs as usual and answer an Office document with 415 and a message asking for a PDF, before the upload is read or any quota is used. The admin OCR page (`/admin/ocr-config`) and the public documentation page show whether the running installation has LibreOffice. Chat attachments never use it: the chat reads DOCX, XLSX and PPTX text with Python libraries. To build without it, see [Building without LibreOffice](../README.md#building-without-libreoffice).
 
 #### Chat Completions
 
@@ -899,6 +927,35 @@ Each Voice API request deducts a fixed token cost from the user's quota. The cos
 
 These costs are stored in the database (`voice_api.tts_quota_tokens`, `voice_api.stt_quota_tokens`) and can be changed without redeploying.
 
+### MCP Endpoint
+
+MindRouter serves a [Model Context Protocol](https://modelcontextprotocol.io/) server that gives MCP clients (Claude Code, Cursor, Codex, the Claude Desktop extension and others) the `web_search` tool. Each search is audited and deducts the same token cost as `/v1/search`.
+
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| POST | `/mcp` | API Key (`Authorization: Bearer` or `X-API-Key`) | MCP over the **Streamable HTTP** transport (MCP specification 2025-03-26 and later). Each JSON-RPC reply comes back in the POST response, SSE-framed by default (`MCP_STREAMABLE_JSON_RESPONSE=true` returns plain JSON). Stateless: every request is authenticated on its own and any app worker can answer it |
+| GET, POST | `/mcp/sse`, `/mcp/messages/` | none | **Removed in 2.9.122.** The legacy HTTP+SSE transport (spec 2024-11-05) and the separate single-worker `mcp` service it needed are gone. These paths return `410 Gone` with a JSON body (`error.code` = `mcp_sse_transport_removed`) that tells the client to use `POST /mcp` |
+
+Client configuration (the client type is `"http"`; `"type": "sse"` no longer works since the SSE endpoint was removed):
+
+```json
+{
+  "mcpServers": {
+    "mindrouter": {
+      "type": "http",
+      "url": "https://mindrouter.uidaho.edu/mcp",
+      "headers": { "Authorization": "Bearer mr2_your_key_here" }
+    }
+  }
+}
+```
+
+Codex reads `~/.codex/config.toml`: `codex mcp add mindrouter --url https://mindrouter.uidaho.edu/mcp --bearer-token-env-var MINDROUTER_API_KEY` adds the entry, with the key read from `MINDROUTER_API_KEY`.
+
+Client authors: send `Accept: application/json, text/event-stream` (other values get `406`). The server issues no `Mcp-Session-Id` and sends no server-initiated messages.
+
+Clients that cannot speak Streamable HTTP can run the local stdio server in `agentic_ai/mcp/search/`. Setup for every client, including the Claude Desktop extension (version 2.0.0 and later uses `/mcp`), is in [`agentic_ai/mcp/README.md`](../agentic_ai/mcp/README.md).
+
 ### Health & Metrics Endpoints
 
 These endpoints are unauthenticated and intended for monitoring infrastructure.
@@ -906,7 +963,7 @@ These endpoints are unauthenticated and intended for monitoring infrastructure.
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | GET | `/healthz` | None | Liveness probe (always 200 if app is running) |
-| GET | `/readyz` | None | Readiness probe (checks DB + healthy backends) |
+| GET | `/readyz` | None | Readiness probe (checks the database, that its schema is at this release's revision, and healthy backends) |
 | GET | `/metrics` | None | Prometheus metrics (text format) |
 | GET | `/status` | None | Cluster status summary (JSON) |
 | GET | `/api/cluster/throughput` | None | Token throughput (last 10 seconds) |
@@ -924,7 +981,7 @@ These endpoints are unauthenticated and intended for monitoring infrastructure.
 ```json
 {
   "status": "ready",
-  "checks": {"database": true, "backends": true},
+  "checks": {"database": true, "schema": true, "backends": true},
   "timestamp": "2026-03-01T12:00:00+00:00"
 }
 ```
@@ -1298,7 +1355,7 @@ These names are only a starting point -- they are ordinary rows, and a deploymen
 
 Seeded groups get `api_key_expiry_days = 45` and `max_api_keys = 8` (the column defaults added by migration `020`); groups created afterwards through the admin UI or API get `max_api_keys = 16` from the model default.
 
-Group settings are editable through the admin UI or API. The per-role environment variables (e.g., `DEFAULT_TOKEN_BUDGET_STUDENT`, `SCHEDULER_WEIGHT_STAFF`) are **deprecated** and serve only as fallbacks for environments that have not migrated to database-driven groups.
+Group settings are editable through the admin UI or API. The per-role environment variables are **deprecated**: nothing reads `DEFAULT_TOKEN_BUDGET_*` or `DEFAULT_RPM_*` any more, and `SCHEDULER_WEIGHT_*` applies only to a user whose group has a scheduler weight of 0.
 
 > **Per-user weight override:** Admins can override an individual user's scheduler weight via the user detail page (`/admin/users/{id}`). When set, the user's `weight_override` takes precedence over their group's `scheduler_weight`. An empty or null `weight_override` means the user inherits the group default. This allows fine-grained fair-share tuning for specific users without changing group-wide settings.
 
@@ -1925,7 +1982,7 @@ The blog editor includes:
 
 ## Configuration Reference
 
-All settings are loaded from environment variables or `.env` / `.env.prod` files. Variable names are case-insensitive. Inside Docker, whether a variable actually reaches the process depends on which Compose file you run -- see [Docker Compose env var passthrough](#docker-compose-env-var-passthrough).
+All settings are loaded from environment variables (and from `.env` / `.env.prod` files in the working directory when run outside Docker). Variable names are case-insensitive. Under Docker Compose they come from the host `.env` next to the compose file, and whether a variable actually reaches the process depends on which Compose file you run -- see [Docker Compose env var passthrough](#docker-compose-env-var-passthrough).
 
 Per-model and per-feature runtime tunables (chat defaults, voice, video presets and quotas, branding, retention windows) are **not** environment variables -- they live as rows in the `app_config` table and are edited from the Admin Dashboard. See [Runtime AppConfig](#runtime-appconfig-database-driven).
 
@@ -1935,9 +1992,10 @@ Per-model and per-feature runtime tunables (chat defaults, voice, video presets 
 |----------|------|---------|-------------|
 | `APP_NAME` | str | `MindRouter` | Application name |
 | `APP_VERSION` | str | (from `pyproject.toml`) | Application version |
-| `APP_BASE_URL` | str | `https://your-domain.example.com` (placeholder -- **no usable default**) | Public HTTPS origin of *this* deployment, scheme + host, no trailing path. **Must be set per deployment.** SSO redirect URIs (Azure/Google/OIDC) and SAML `Destination`/`Recipient` validation are derived from it rather than from request headers, so a wrong value sends users to another host and fails as `redirect_uri_mismatch`. `docker-compose.yml` passes it through with an *empty* default (`${APP_BASE_URL:-}`), so leaving it out of `.env` reaches the app as an empty string and the code falls back to the request's own scheme and `Host` header |
-| `MCP_SERVER_URL` | str | `http://127.0.0.1:8001` | Upstream address of the standalone single-worker MCP server that the mounted `/mcp/*` proxy forwards to |
-| `RUN_MIGRATIONS` | bool | `false` | When true, the app runs `alembic upgrade head` at startup before serving, so a fresh or unmigrated database does not crash-loop. Opt-in; run single-worker on first boot |
+| `APP_BASE_URL` | str | `https://your-domain.example.com` (placeholder -- **no usable default**) | Public HTTPS origin of *this* deployment, scheme + host, no trailing path. **Must be set per deployment.** SSO redirect URIs (Azure/Google/OIDC) and SAML `Destination`/`Recipient` validation are derived from it rather than from request headers, so a wrong value sends users to another host and fails as `redirect_uri_mismatch`. `docker-compose.yml` passes it through with an *empty* default (`${APP_BASE_URL:-}`), so leaving it out of `.env` reaches the app as an empty string, and every SSO login is then refused with an error banner (`sso_app_base_url_missing` in the log); nothing is derived from request headers. Under `docker-compose.prod.yml` a key missing from `.env` means the placeholder above |
+| `MCP_STREAMABLE_ENABLED` | bool | `true` | Serve MCP (the Streamable HTTP transport) at `POST /mcp` from the main app. `false` turns MCP off entirely. The legacy HTTP+SSE transport (`/mcp/sse`) and its separate single-worker service were removed in 2.9.122; those paths answer `410 Gone` with directions to `POST /mcp`, and `MCP_SERVER_URL` is no longer read |
+| `MCP_STREAMABLE_JSON_RESPONSE` | bool | `false` | `false` returns each MCP reply SSE-framed inside the POST response (the spec default); `true` returns a single `application/json` body. Set `true` if a fronting proxy buffers the streamed reply |
+| `RUN_MIGRATIONS` | bool | `false` | When true, the app runs `alembic upgrade head` at startup before serving, so a fresh or unmigrated database does not crash-loop. Opt-in; concurrent workers wait on a database lock, so one applies it. Under `docker-compose.prod.yml` it is read from `.env` or the shell (blank means `false`), never from `.env.prod` |
 | `DEBUG` | bool | `false` | Enable debug mode |
 | `RELOAD` | bool | `false` | Auto-reload on code changes (development) |
 | `MALLOC_ARENA_MAX` | int | `2` | glibc malloc arenas per process, read at process start (set in the image; compose passes it through to the app so `.env` can change it). glibc's default is 8 per CPU, and memory freed in a thread's arena is seldom returned to the OS; 2 limits how many copies of a busy moment's memory a worker can keep. `0` restores glibc's default. See docs/malloc-arena-deploy-notes.md |
@@ -1963,9 +2021,9 @@ Per-model and per-feature runtime tunables (chat defaults, voice, video presets 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `SECRET_KEY` | str | `dev-secret-key-...` | JWT/session signing key (**change in production**) |
-| `JWT_ALGORITHM` | str | `HS256` | JWT signing algorithm |
-| `JWT_EXPIRATION_HOURS` | int | `24` | JWT token lifetime |
-| `SESSION_COOKIE_NAME` | str | `mindrouter_session` | Session cookie name |
+| `JWT_ALGORITHM` | str | `HS256` | Not used: nothing reads it |
+| `JWT_EXPIRATION_HOURS` | int | `24` | Not used: nothing reads it |
+| `SESSION_COOKIE_NAME` | str | `mindrouter_session` | Not used: nothing reads it |
 | `SESSION_COOKIE_SECURE` | bool | `false` | HTTPS-only cookies |
 | `SESSION_COOKIE_HTTPONLY` | bool | `true` | JavaScript-inaccessible cookies |
 | `SESSION_COOKIE_SAMESITE` | str | `lax` | SameSite cookie policy |
@@ -1979,8 +2037,8 @@ MindRouter supports four SSO providers: **Azure AD / Entra ID**, **Google**, **g
 - **Any subset can be enabled simultaneously.** The login page renders **one button per enabled provider**, in this fixed order: Azure AD, SAML, generic OIDC, Google.
 - **Local username/password accounts are always available.** SSO never disables the local login form (it is collapsed behind a "Sign in with a local account" toggle when SSO buttons are present). With no provider configured, `/login` is just the local login form.
 - **Restart after any change.** Settings are process-level and `lru_cache`d per worker; OIDC discovery documents and SAML IdP metadata are cached in-process for 1 hour. Recreate the container (`docker compose up -d`) after editing any SSO variable.
-- **`APP_BASE_URL` must be your public HTTPS origin.** OIDC redirect URIs and the SAML `Destination`/`Recipient` checks are derived from it rather than from request headers; if it is left blank the code falls back to the request's own scheme and `Host` header -- and the two paths differ, since the OIDC driver honors `X-Forwarded-Proto` while the SAML adapter does not, so behind a TLS-terminating proxy a blank value yields `http://` SAML URLs. Keep it set.
-- **SSO variables must actually reach the container**, and how that works differs between the two shipped stacks: `docker-compose.yml` forwards only the variables named in its `environment:` block (all SSO variables are already listed there), while `docker-compose.prod.yml` uses `env_file: .env.prod` and forwards every key in that file. See [Docker Compose env var passthrough](#docker-compose-env-var-passthrough). Secrets belong in the host `.env` / `.env.prod`, never in the repository.
+- **`APP_BASE_URL` must be your public HTTPS origin.** OIDC redirect URIs and the SAML `Destination`/`Recipient` checks are built from it, never from request headers (which a client controls). If it is blank, every SSO login is refused with an error banner and `sso_app_base_url_missing` in the log. Keep it set.
+- **SSO variables must actually reach the container**, and how that works differs between the two shipped stacks: `docker-compose.yml` forwards only the variables named in its `environment:` block (all SSO variables are already listed there), while `docker-compose.prod.yml` hands every key in `.env` to the container (and in `.env.prod`, on installs from before 2.9.124). See [Docker Compose env var passthrough](#docker-compose-env-var-passthrough). Secrets belong in the host `.env`, never in the repository.
 - **Database:** migration `068` adds `users.sso_provider` and `users.sso_subject`. Run `alembic upgrade head` after upgrading.
 
 For step-by-step IdP-side setup (Azure portal, Google Cloud console, Okta/Keycloak, Shibboleth, CILogon registration), see **[sso-configuration.md](sso-configuration.md)**.
@@ -2144,7 +2202,7 @@ Colors, organization name, and logo selections are `branding.*` rows in `app_con
 
 ### Quotas (Deprecated)
 
-> **Note:** These per-role environment variables are **deprecated**. Use database-driven Groups instead (see [Groups](#groups)). These variables serve as fallbacks only.
+> **Note:** These per-role environment variables are **deprecated and not used**: nothing in the app reads them. Quotas and rate limits come from database-driven Groups (see [Groups](#groups)).
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
@@ -2258,8 +2316,8 @@ Colors, organization name, and logo selections are `branding.*` rows in `app_con
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `METRICS_ENABLED` | bool | `true` | Enable Prometheus metrics |
-| `METRICS_PREFIX` | str | `mindrouter` | Metrics name prefix |
+| `METRICS_ENABLED` | bool | `true` | Not used: `/metrics` is always served, without authentication |
+| `METRICS_PREFIX` | str | `mindrouter` | Not used: nothing reads it |
 | `OTEL_ENABLED` | bool | `false` | Enable OpenTelemetry |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | str | `None` | OpenTelemetry exporter endpoint |
 | `OTEL_SERVICE_NAME` | str | `mindrouter` | Value reported as `service.name` on exported traces |
@@ -2434,9 +2492,9 @@ Blog posts use soft deletion -- a `deleted_at` timestamp is set rather than remo
 
 ## Deployment
 
-MindRouter is designed for deployment on Linux servers with NVIDIA GPUs. The full deployment guide covers:
+MindRouter is designed for deployment on Linux servers with NVIDIA GPUs: one gateway host runs the production stack, and GPU nodes run the inference engines and a sidecar agent. Install the gateway with the installer ([installer guide](installer.md)) or by hand ([deploy/DEPLOYMENT.md](../deploy/DEPLOYMENT.md)); [Installing on a server](#installing-on-a-server) compares the two. The installer does the guide's Steps 3, 5, 7, 8 and 10 (settings, certificate, build and start, first admin, verification) and its upgrades. The full deployment guide covers:
 
-- Rocky Linux 8 prerequisites and dependency installation
+- Docker and Git prerequisites (commands for Rocky Linux 8)
 - SSL/TLS configuration (self-signed and Let's Encrypt)
 - Reverse proxy: the production stack ships its own **nginx** container for TLS termination on ports 80/443, so no host web server is required. An external Apache reverse proxy is documented as an alternative
 - Firewall and SELinux configuration
@@ -2450,22 +2508,34 @@ For step-by-step production deployment instructions, see **[../deploy/DEPLOYMENT
 
 ### Docker Compose env var passthrough
 
-The repository ships **two different Compose stacks**, and they get their configuration in two different ways. `pydantic-settings` reads `.env` / `.env.prod` only from *inside* the container, and neither file is mounted into the image -- so how a variable reaches the process depends on which file you run:
+The repository ships **two different Compose stacks**, and they get their configuration in two different ways. `pydantic-settings` reads `.env` / `.env.prod` only from *inside* the container, and neither file is mounted into the image -- so how a variable reaches the process depends on which file you run. Both stacks are configured in the host `.env` next to the compose file:
 
 | | `docker-compose.yml` (development / host-network stack) | `docker-compose.prod.yml` (guide's production stack) |
 |---|---|---|
-| Mechanism | `environment:` block, one `- VAR=${VAR:-default}` line per variable | `env_file: - .env.prod` |
-| Passthrough | **Only variables explicitly listed** reach the container. Anything absent from the block is invisible to the app no matter what the host `.env` says | **Every key in `.env.prod`** reaches the container; no per-variable edit needed |
-| Adding a new setting | Add the setting to `settings.py` **and** add a matching `- NEW_VAR=${NEW_VAR:-}` line here | Add the key to `.env.prod` on the host |
+| Mechanism | `environment:` block, one `- VAR=${VAR:-default}` line per variable | `env_file:` `.env` (plus `.env.prod` when present, from installs before 2.9.124; `.env` wins when both set a key) |
+| Passthrough | **Only variables explicitly listed** reach the container. Anything absent from the block is invisible to the app no matter what the host `.env` says | **Every key in `.env`** reaches the container; no per-variable edit needed. Compose also reads `.env` for the `${...}` values in the compose file itself (`REDIS_PASSWORD`, the `*_HOST_PATH` directories, `UVICORN_WORKERS`, `RUN_MIGRATIONS`, `INSTALL_LIBREOFFICE`); those are never read from `.env.prod` |
+| Adding a new setting | Add the setting to `settings.py` **and** add a matching `- NEW_VAR=${NEW_VAR:-}` line here | Add the key to `.env` on the host |
 
 Consequences worth knowing:
 
 - `docker-compose.yml` currently forwards the database/Redis/secret basics, all SSO variables (including the `SAML_SP_*` key pair), `APP_BASE_URL`, `BRAVE_SEARCH_API_KEY`, OTel, MCP, `RESPONSES_API_ENABLED`, `RUN_MIGRATIONS`, the `AUDIT_LOG_*` capture toggles, and the full `VIDEO_*` and `BRANDING_*` blocks. Settings **not** in that list -- `THINKING_OFF_BY_DEFAULT`, `FIELD_VALIDATION`, the `SCHEDULER_*` and `BACKEND_*` tunables, the `RESPONSES_STORE_*` / `CONVERSATIONS_*` caps -- run at their `settings.py` defaults under that stack until a passthrough line is added.
-- `APP_BASE_URL` is forwarded with an **empty** default (`${APP_BASE_URL:-}`), so an unset value does not fall back to the `settings.py` placeholder; the app sees an empty string and derives URLs from request headers instead.
-- A bare `docker compose up -d` on a host deployed from the guide starts the *other* stack alongside the running one. Pass `-f docker-compose.prod.yml` on every command, or export `COMPOSE_FILE=docker-compose.prod.yml` in the deployment shell.
-- Secrets belong only in the host `.env` / `.env.prod`. Never commit them.
+- `APP_BASE_URL` is forwarded with an **empty** default (`${APP_BASE_URL:-}`), so an unset value does not fall back to the `settings.py` placeholder; the app sees an empty string and refuses SSO logins until it is set.
+- Both files sit in the same directory, so Compose gives them the same project name, and their services have the same names. On a host deployed from the guide, a bare `docker compose up -d` (without `COMPOSE_FILE`) therefore **replaces** the running production containers with `docker-compose.yml`'s definitions; it does not start a second stack. Pass `-f docker-compose.prod.yml` on every command, or keep `COMPOSE_FILE=docker-compose.prod.yml` in `.env` (as `.env.prod.example` does).
+- Secrets belong only in the host `.env` (or a legacy `.env.prod`). Never commit them.
 
-> **Database migrations:** MindRouter uses Alembic for schema migrations. Run `alembic upgrade head` inside the app container after deployment, or set `RUN_MIGRATIONS=1` to have the app apply them at startup before serving (run single-worker on first boot). When writing new migrations, note that MariaDB DDL is non-transactional -- a failed migration leaves partial state requiring manual cleanup. Always drop foreign key constraints before dropping their backing indexes (MariaDB error 1553).
+> **Database migrations:** MindRouter uses Alembic for schema migrations. Run `alembic upgrade head` in a one-off app container before the new app starts (`docker compose run --rm app alembic upgrade head`; see `deploy/DEPLOYMENT.md`), or set `RUN_MIGRATIONS=1` to have the app apply them at startup before serving (concurrent workers wait on a database lock, so one applies them). When writing new migrations, note that MariaDB DDL is non-transactional -- a failed migration leaves partial state requiring manual cleanup. Always drop foreign key constraints before dropping their backing indexes (MariaDB error 1553).
+
+### Install-time commands
+
+`python -m backend.app.bootstrap` (2.9.125) has three commands, run in a one-off app container. Each exits non-zero on a problem, and `--help` lists the exit statuses.
+
+| Command | What it does |
+|---------|--------------|
+| `check` | Checks the configuration without a database (`run --rm --no-deps`): example secrets, a `SECRET_KEY` the app would refuse, the shape of `APP_BASE_URL`, database and Redis URLs that disagree with `MYSQL_*` / `REDIS_PASSWORD`, SSO redirect URIs on another origin, `SameSite=strict` with SSO, invalid values. Prints setting names, never values. `--json` for scripts |
+| `schema` | Says whether the database schema matches this release: `current` (exit 0), `behind` or `missing` (1, run `alembic upgrade head`), `ahead` (5, a newer release migrated it), unreachable (6). `--json` for scripts |
+| `admin` | Creates the first admin account (password read from the terminal or the first line of stdin, at least 12 characters), its quota and an API key, and prints only the key on stdout. Changes nothing and exits 3 if any admin exists. Replaces `scripts/seed_dev_data.py` for production |
+
+The app runs the schema check at startup (`schema_current`, or `schema_behind` / `schema_missing` / `schema_ahead` with the revisions and the fix) and in `/readyz`.
 
 ---
 

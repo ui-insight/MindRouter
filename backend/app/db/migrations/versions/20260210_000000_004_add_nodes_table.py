@@ -31,6 +31,27 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _drop_foreign_keys(table: str, column: str) -> None:
+    """Drop the foreign keys on table.column, whatever the server named them.
+
+    Migration 001 created these keys without names, so the server chose one:
+    ``<table>_ibfk_<n>`` up to MariaDB 11, plain ``1``, ``2``, ... from
+    MariaDB 12. Dropping by the old name failed on 12 (error 1091), so a new
+    install could not get past this migration. Databases already past it
+    never run it again, so changing it alters nothing for them.
+    """
+    names = op.get_bind().execute(
+        sa.text(
+            "SELECT DISTINCT CONSTRAINT_NAME FROM information_schema.KEY_COLUMN_USAGE "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table "
+            "AND COLUMN_NAME = :column AND REFERENCED_TABLE_NAME IS NOT NULL"
+        ),
+        {"table": table, "column": column},
+    ).scalars().all()
+    for name in names:
+        op.drop_constraint(name, table, type_='foreignkey')
+
+
 def upgrade() -> None:
     # 1. Create nodes table
     op.create_table(
@@ -101,7 +122,7 @@ def upgrade() -> None:
 
     # 6. Drop old gpu_devices.backend_id FK and column, make node_id NOT NULL
     # Drop the FK constraint first (MariaDB won't drop an index backing an FK)
-    op.drop_constraint('gpu_devices_ibfk_1', 'gpu_devices', type_='foreignkey')
+    _drop_foreign_keys('gpu_devices', 'backend_id')
     op.drop_index('ix_gpu_devices_backend_index', table_name='gpu_devices')
     op.drop_column('gpu_devices', 'backend_id')
 
@@ -111,7 +132,7 @@ def upgrade() -> None:
     op.create_index('ix_gpu_devices_node_index', 'gpu_devices', ['node_id', 'gpu_index'], unique=True)
 
     # 7. Drop gpu_device_telemetry.backend_id column and index
-    op.drop_constraint('gpu_device_telemetry_ibfk_2', 'gpu_device_telemetry', type_='foreignkey')
+    _drop_foreign_keys('gpu_device_telemetry', 'backend_id')
     op.drop_index('ix_gpu_device_telemetry_backend_time', table_name='gpu_device_telemetry')
     op.drop_column('gpu_device_telemetry', 'backend_id')
 

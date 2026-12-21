@@ -343,9 +343,10 @@ class TestCallerEnforcement:
     def test_all_gap_sites_invoke_rejection_predicate(self):
         # Every verify_api_key caller outside authenticate_request must apply
         # the same gate — the fast path's safety argument depends on it.
-        # Both MCP transports share one authenticator, _resolve_auth, so the
-        # gate is asserted there — and then that neither transport can reach
-        # the tools without going through it.
+        # MCP authenticates through one helper, _resolve_auth, so the gate is
+        # asserted there, and then that the transport cannot reach the tools
+        # without going through it. (The legacy SSE transport was removed in
+        # 2.9.122; Streamable HTTP is the only one.)
         mcp = (_APP_DIR / "api" / "mcp_server.py").read_text()
         body = mcp[mcp.index("async def _resolve_auth"):]
         body = body[: body.index("\nclass StreamableHTTPEndpoint")]
@@ -353,12 +354,10 @@ class TestCallerEnforcement:
             body.index("api_key_rejection_reason(api_key)")
             > body.index("await verify_api_key(db, api_key_str)")
         )
-        # Legacy SSE transport
-        sse = mcp[mcp.index("async def _handle_sse"):]
-        assert "_resolve_auth(" in sse[: sse.index("connect_sse")]
+        assert "SseServerTransport" not in mcp
         # Streamable HTTP transport: authenticated before the SDK sees the scope
         streamable = mcp[mcp.index("class StreamableHTTPEndpoint"):]
-        streamable = streamable[: streamable.index("async def _handle_sse")]
+        streamable = streamable[: streamable.index("\n# --- Streamable HTTP (the transport)")]
         assert (
             streamable.index("_resolve_auth(")
             < streamable.index("handle_request(scope, receive, send)")
@@ -489,6 +488,7 @@ class TestSourceContracts:
             "api/apps_api.py",
             "api/device_linking.py",
             "dashboard/apps_routes.py",
+            "bootstrap/first_admin.py",
         ],
     )
     def test_callers_store_both_columns(self, rel_path):
@@ -507,7 +507,7 @@ class TestSourceContracts:
         callers.discard("scripts/seed_dev_data.py")
         assert callers == {
             "dashboard/routes.py", "api/admin_api.py", "api/apps_api.py",
-            "dashboard/apps_routes.py", "api/device_linking.py",
+            "dashboard/apps_routes.py", "bootstrap/first_admin.py",
         }, (
             f"generate_api_key() callers changed: {sorted(callers)} — update the "
             "parametrize list above so each new caller is checked."
