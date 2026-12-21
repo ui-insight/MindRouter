@@ -17,6 +17,13 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        # true (default) or false. LibreOffice lets /v1/ocr and /v1/ocrmd read
+        # Office documents (DOCX, PPTX, XLSX, DOC, PPT, XLS); false leaves it
+        # out for a much smaller image, and those endpoints then read images
+        # and PDFs only. Build time only: set it in the shell or .env and
+        # rebuild.
+        INSTALL_LIBREOFFICE: ${INSTALL_LIBREOFFICE:-true}
     network_mode: host
     # Resolve through the host's local unbound cache first, then fall back to
     # the campus resolvers if unbound is down (a refused connection on loopback
@@ -128,7 +135,6 @@ services:
       - OTEL_ENABLED=${OTEL_ENABLED:-false}
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       - OTEL_SERVICE_NAME=${OTEL_SERVICE_NAME:-mindrouter}
-      - MCP_SERVER_URL=${MCP_SERVER_URL:-http://127.0.0.1:8001}
       - MCP_STREAMABLE_ENABLED=${MCP_STREAMABLE_ENABLED:-true}
       - MCP_STREAMABLE_JSON_RESPONSE=${MCP_STREAMABLE_JSON_RESPONSE:-false}
       - RESPONSES_API_ENABLED=${RESPONSES_API_ENABLED:-true}
@@ -195,7 +201,13 @@ services:
     restart: unless-stopped
 
   mariadb:
-    image: mariadb:11.2
+    # Stays on 11.2 (end of life) by default because the maintainers'
+    # production runs this stack: changing the tag here would upgrade its
+    # databases at the next `up -d app`, which also recreates changed
+    # dependencies. That upgrade is a planned maintenance (deploy/DEPLOYMENT.md,
+    # "Upgrading MariaDB"). For a new development stack, set
+    # MARIADB_IMAGE_TAG=12.3 in .env, the version docker-compose.prod.yml uses.
+    image: mariadb:${MARIADB_IMAGE_TAG:-11.2}
     network_mode: host
     environment:
       - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:-root_password}
@@ -216,7 +228,7 @@ services:
     restart: unless-stopped
 
   mariadb-archive:
-    image: mariadb:11.2
+    image: mariadb:${MARIADB_IMAGE_TAG:-11.2}
     network_mode: host
     environment:
       - MYSQL_ROOT_PASSWORD=${MYSQL_ARCHIVE_ROOT_PASSWORD:-archive_root_password}
@@ -250,37 +262,8 @@ services:
     restart: unless-stopped
     # Redis requires a password. The default matches REDIS_URL above so a local
     # `docker compose up` works out of the box; set REDIS_PASSWORD in .env to
-    # override (keep it in sync with the app/mcp REDIS_URL).
+    # override (keep it in sync with the app's REDIS_URL).
     command: redis-server --appendonly yes --port 6379 --requirepass ${REDIS_PASSWORD:-mindrouter_dev_redis}
-
-  # Standalone MCP SSE server (single worker for session affinity)
-  mcp:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    network_mode: host
-    environment:
-      - DATABASE_URL=mysql+pymysql://mindrouter:${MYSQL_PASSWORD:-mindrouter_password}@127.0.0.1:3306/mindrouter
-      - REDIS_URL=redis://:${REDIS_PASSWORD:-mindrouter_dev_redis}@127.0.0.1:6379/0
-      - SECRET_KEY=${SECRET_KEY:-dev-secret-key-change-in-production}
-      - LOG_LEVEL=${LOG_LEVEL:-INFO}
-      - BRAVE_SEARCH_API_KEY=${BRAVE_SEARCH_API_KEY:-}
-      - OTEL_ENABLED=${OTEL_ENABLED:-false}
-      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
-      - OTEL_SERVICE_NAME=${OTEL_SERVICE_NAME:-mindrouter}-mcp
-    depends_on:
-      mariadb:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8001/healthz"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
-    restart: unless-stopped
-    command: ["uvicorn", "backend.app.mcp_entrypoint:app", "--host", "0.0.0.0", "--port", "8001", "--workers", "1", "--timeout-graceful-shutdown", "30"]
 
   # GPU sidecar agent for per-GPU hardware metrics
   gpu-sidecar:

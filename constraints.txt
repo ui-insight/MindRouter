@@ -1,4 +1,4 @@
-# Dependency lock for the MindRouter image (app + mcp share it).
+# Dependency lock for the MindRouter image.
 #
 # Every pin here is a version that has RUN in production. pyproject.toml
 # declares floors ("fastapi>=0.109"); this file turns them into exact

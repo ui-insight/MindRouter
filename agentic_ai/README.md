@@ -7,6 +7,7 @@ Tools, skills, and servers that let AI coding agents and agentic systems use Min
 | Component | Directory | Description |
 |-----------|-----------|-------------|
 | **Hosted MCP Server** | *(built into MindRouter)* | Streamable HTTP MCP endpoint — no local setup needed |
+| **Claude Desktop Extension** | [`mcp/desktop-extension/`](mcp/desktop-extension/) | One-click install for the Claude Desktop app ([`mcp/mindrouter.mcpb`](mcp/mindrouter.mcpb)); bridges to the hosted endpoint |
 | **Local MCP Server** | [`mcp/`](mcp/) | [Model Context Protocol](https://modelcontextprotocol.io/) stdio server for local use |
 | **Agent Skills** | [`skills/`](skills/) | Markdown-based skill definitions for AI coding agents |
 
@@ -44,10 +45,13 @@ claude mcp add --transport http \
   mindrouter https://mindrouter.uidaho.edu/mcp
 ```
 
-> **Legacy SSE endpoint.** The deprecated HTTP+SSE transport is still served at
-> `https://mindrouter.uidaho.edu/mcp/sse` (`--transport sse`, `"type": "sse"`)
-> for older clients, and will be removed in a future release. See
-> [`mcp/README.md`](mcp/README.md).
+> **The legacy SSE endpoint was removed in MindRouter 2.9.122.** MindRouter now
+> speaks only the MCP Streamable HTTP transport. `https://mindrouter.uidaho.edu/mcp/sse`
+> returns `410 Gone`. If your client is set up with `--transport sse` or
+> `"type": "sse"`, switch it to `"type": "http"` and
+> `https://mindrouter.uidaho.edu/mcp`, as above. In Claude Code, run
+> `claude mcp remove mindrouter` first, then the command above (with the same
+> `--scope` as the old entry, if you gave it one). See [`mcp/README.md`](mcp/README.md).
 
 ### Option 2: Local MCP Server (stdio)
 
@@ -81,7 +85,7 @@ See [`skills/README.md`](skills/README.md) for installation with other agent too
 ```
 User / Agent
   |
-  |-- MCP tool call (SSE)         --> MindRouter SSE MCP Server (hosted) --> Search backend
+  |-- MCP tool call (HTTP)        --> POST /mcp on MindRouter (hosted) --> Search backend
   |
   |-- MCP tool call (stdio)       --> MCP Server (local)  --> MindRouter /v1/search
   |
@@ -95,9 +99,9 @@ All paths authenticate with your MindRouter API key and deduct a small token cos
 
 ## Available Tools
 
-| Tool | Skill | MCP Tool | Hosted SSE Endpoint | REST API |
+| Tool | Skill | MCP Tool | Hosted MCP Endpoint | REST API |
 |------|-------|----------|---------------------|----------|
-| **Web Search** | `web-search` | `web_search` | `GET /mcp/sse` | `POST /v1/search` |
+| **Web Search** | `web-search` | `web_search` | `POST /mcp` | `POST /v1/search` |
 
 ## Environment Variables
 

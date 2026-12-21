@@ -76,6 +76,28 @@ class _StubRegistry:
         return self._backends
 
 
+def _schema_status(state):
+    from backend.app.db.schema_version import SchemaStatus
+
+    return SchemaStatus(state, ("090",) if state != "current" else ("092",), ("092",))
+
+
+@pytest.fixture(autouse=True)
+def schema_current(health_mod, monkeypatch):
+    """The schema check (2.9.125) reads alembic_version over its own
+    connection; the tests above are about the other checks, so it reports
+    current unless a test says otherwise."""
+    calls = []
+
+    async def _check():
+        calls.append(1)
+        return _schema_status("current")
+
+    monkeypatch.setattr(health_mod, "check_schema", _check)
+    monkeypatch.setattr(health_mod, "_last_schema_state", "current")
+    return calls
+
+
 @pytest.mark.asyncio
 async def test_readyz_database_check_passes_with_healthy_db(
     health_mod, sqlalchemy_bits, monkeypatch
@@ -189,3 +211,83 @@ async def test_healthz_is_independent_of_database_and_backends(health_mod):
 
     assert result["status"] == "alive"
     assert "timestamp" in result
+
+
+@pytest.mark.asyncio
+async def test_readyz_not_ready_when_the_schema_is_behind(
+    health_mod, sqlalchemy_bits, monkeypatch
+):
+    """A database that answers but has not been migrated is not ready: the
+    first query that touches a new column would fail."""
+    ArgumentError, TextClause = sqlalchemy_bits
+    monkeypatch.setattr(
+        health_mod, "AsyncSessionLocal", _session_factory([], ArgumentError, TextClause)
+    )
+    monkeypatch.setattr(health_mod, "get_registry", lambda: _StubRegistry([object()]))
+
+    async def _behind():
+        return _schema_status("behind")
+
+    monkeypatch.setattr(health_mod, "check_schema", _behind)
+
+    result = await health_mod.readiness_probe()
+
+    assert result["checks"] == {"database": True, "schema": False, "backends": True}
+    assert result["status"] == "not_ready"
+
+
+@pytest.mark.asyncio
+async def test_readyz_skips_the_schema_check_when_the_database_is_down(
+    health_mod, sqlalchemy_bits, monkeypatch, schema_current
+):
+    ArgumentError, TextClause = sqlalchemy_bits
+    monkeypatch.setattr(
+        health_mod,
+        "AsyncSessionLocal",
+        _session_factory([], ArgumentError, TextClause, fail_with=OSError("db down")),
+    )
+    monkeypatch.setattr(health_mod, "get_registry", lambda: _StubRegistry([object()]))
+
+    result = await health_mod.readiness_probe()
+
+    assert result["checks"]["schema"] is False
+    assert schema_current == [], "no schema query against a database that did not answer"
+
+
+@pytest.mark.asyncio
+async def test_readyz_logs_a_schema_problem_once_per_change(
+    health_mod, sqlalchemy_bits, monkeypatch
+):
+    """A probe polled every few seconds must not log the same problem on
+    every request."""
+    ArgumentError, TextClause = sqlalchemy_bits
+    logged = []
+
+    class _StubLogger:
+        def warning(self, event, **kw):
+            logged.append((event, kw))
+
+        def __getattr__(self, _name):
+            return lambda *a, **k: None
+
+    state = {"now": "behind"}
+
+    async def _check():
+        return _schema_status(state["now"])
+
+    monkeypatch.setattr(
+        health_mod, "AsyncSessionLocal", _session_factory([], ArgumentError, TextClause)
+    )
+    monkeypatch.setattr(health_mod, "get_registry", lambda: _StubRegistry([object()]))
+    monkeypatch.setattr(health_mod, "logger", _StubLogger())
+    monkeypatch.setattr(health_mod, "check_schema", _check)
+
+    for _ in range(3):
+        await health_mod.readiness_probe()
+    state["now"] = "ahead"
+    await health_mod.readiness_probe()
+    state["now"] = "current"
+    await health_mod.readiness_probe()
+
+    schema_events = [kw["state"] for event, kw in logged if event == "readyz_schema_check_failed"]
+    assert schema_events == ["behind", "ahead"]

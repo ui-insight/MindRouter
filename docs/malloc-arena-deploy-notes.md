@@ -1,5 +1,7 @@
 # 2.9.101 (MALLOC_ARENA_MAX) Deploy Notes
 
+> **Since 2.9.122 there is no `mcp` service** (MCP is served by the app at `POST /mcp`). Skip any `docker compose restart mcp` step below.
+
 No `.env` change and no migration. The image sets `MALLOC_ARENA_MAX=2`, and it
 takes effect when the app is rebuilt and recreated (a normal deploy). The `mcp`
 container is built from the same Dockerfile, so it gets the setting once it is
