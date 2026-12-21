@@ -112,6 +112,16 @@ class Settings(BaseSettings):
     azure_ad_tenant_id: Optional[str] = None
     azure_ad_redirect_uri: str = "https://your-domain.example.com/login/azure/authorized"
     azure_ad_default_group: str = "other"
+    # Entra APPLICATION ROLES → MindRouter group, for sign-in group
+    # classification. Format: "role1=group1;role2=group2" (pairs separated by
+    # ';', role and group by '='; both sides trimmed and lowercased). A user's
+    # roles claim (from the id_token when the app registration defines App
+    # Roles) is matched against these keys; the first match wins. When unset,
+    # or when no role matches, classification falls back to the jobTitle
+    # substring rules, then azure_ad_default_group — so this is strictly
+    # additive. Role names are arbitrary strings set in Entra, unlike jobTitle
+    # text, so exact matching (not substring guessing) is the safe default.
+    azure_ad_app_role_group_map: Optional[str] = None
 
     # Google SSO (OIDC; set client id+secret to enable)
     google_sso_client_id: Optional[str] = None

@@ -137,14 +137,25 @@ Responses worth handling:
 
 ## Group classification
 
-MindRouter assigns a user's group from the Azure `jobTitle` attribute, which it
-reads from Microsoft Graph at sign-in. **An `id_token` does not carry
-`jobTitle`**, so a user an app creates lands in the default group.
+MindRouter assigns a user's group from two directory signals, in this
+precedence:
+
+1. **Entra application roles** — when `AZURE_AD_APP_ROLE_GROUP_MAP` is
+   configured (`role1=group1;role2=group2`) and the user's token carries a
+   matching `roles` claim, that mapping wins. Roles are an explicit assignment
+   in Entra, so they outrank an inferred attribute.
+2. **The Graph `jobTitle` attribute** — matched case-insensitively
+   ("student" → students, "faculty"/"professor" → faculty, "staff" → staff).
+3. **The default group** (`AZURE_AD_DEFAULT_GROUP`, default `other`).
+
+**An `id_token` does not carry `jobTitle`**, so a user an app creates lands in
+the default group. An app-credential session carries neither signal.
 
 Rather than let the app assert a group — it should not be trusted to — those
 accounts are marked unclassified, and their group is settled automatically the
 first time they sign in to MindRouter directly, where the full directory
-profile is available. Until then they hold default limits.
+profile (jobTitle) and the id_token's app roles are available. Until then they
+hold default limits.
 
 Two rules keep that from ever *removing* privilege. Only accounts an app
 genuinely created are marked unclassified — an account that already existed and
@@ -152,8 +163,10 @@ was merely linked by email keeps its group, which matters because the local
 bootstrap admin is exactly such an account. And reclassification never touches
 a user who is in an admin or auditor group, because `jobTitle` maps to only
 four group names and `admin` is not one of them: a deliberate placement
-outranks an inferred one. Setting a user's group from Admin → Users also
-settles the flag permanently.
+outranks an inferred one. (An app-role mapping *can* name a privileged group
+if the operator configures one — the privileged-group rule still protects
+against reclassification, so a deliberate admin placement is never overridden.)
+Setting a user's group from Admin → Users also settles the flag permanently.
 
 **Admin → Applications** lists who is waiting. Note that app users are ordinary
 MindRouter users in ordinary groups: many people will be both API users and app

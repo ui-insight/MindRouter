@@ -66,6 +66,111 @@ def _map_job_title_to_group(job_title: Optional[str]) -> str:
     return settings.azure_ad_default_group
 
 
+def _roles_from_id_token(id_token: Optional[str]) -> Optional[list]:
+    """Read the `roles` claim (Entra application roles) from an id_token.
+
+    The token arrives straight from the token endpoint over TLS in response to
+    MindRouter's own client-authenticated request — the same trust basis as
+    sso/oidc.py's _decode_id_token_claims, which is documented safe there.
+    Only the group-classification mapping is decided from these values; if the
+    registration defines no App Roles the claim is absent and classification
+    falls back to jobTitle exactly as before. Never relax
+    security/entra_tokens.py's roles-refusal on the strength of this: that
+    module verifies tokens a THIRD PARTY forwards, where a `roles` claim marks
+    an access token, not a sign-in assertion.
+    """
+    if not id_token:
+        return None
+    import base64
+    import json as _json
+
+    try:
+        payload = id_token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)  # restore base64url padding
+        decoded = _json.loads(base64.urlsafe_b64decode(payload))
+    except Exception:
+        return None
+    if not isinstance(decoded, dict):
+        return None
+    roles = decoded.get("roles")
+    if isinstance(roles, str):
+        roles = [roles]
+    if not isinstance(roles, list):
+        return None
+    return [r for r in roles if isinstance(r, str) and r]
+
+
+def _parse_app_role_group_map(raw: Optional[str]) -> dict:
+    """Parse AZURE_AD_APP_ROLE_GROUP_MAP into {role: group}.
+
+    Format: "role1=group1;role2=group2" — pairs separated by ';', role and
+    group separated by '='. Both sides are trimmed and lowercased. Malformed
+    pairs are skipped (logged once at debug) rather than failing the login:
+    a typo in one mapping must not take down sign-in for everyone.
+    """
+    if not raw:
+        return {}
+    mapping: dict = {}
+    for pair in raw.split(";"):
+        pair = pair.strip()
+        if not pair:
+            continue
+        if "=" not in pair:
+            logger.debug("azure_app_role_map_pair_skipped pair=%r", pair)
+            continue
+        role, _, group = pair.partition("=")
+        role = role.strip().lower()
+        group = group.strip().lower()
+        if not role or not group:
+            logger.debug("azure_app_role_map_pair_skipped pair=%r", pair)
+            continue
+        mapping[role] = group
+    return mapping
+
+
+def _map_app_roles_to_group(app_roles: Optional[list]) -> Optional[str]:
+    """Map Entra application roles to a MindRouter group name, or None.
+
+    Exact, case-insensitive matching against AZURE_AD_APP_ROLE_GROUP_MAP —
+    NOT substring guessing like jobTitle. Role names are arbitrary strings
+    the operator defines in Entra ("ai.faculty", "research-staff", ...), so
+    a substring rule would silently mis-map them; the env var exists precisely
+    so the operator states the mapping. First configured role that matches
+    wins (mapping order, not role order, decides when several match).
+    Returns None when nothing is configured or nothing matches, so the caller
+    falls through to jobTitle and then the default group.
+    """
+    if not app_roles:
+        return None
+    mapping = _parse_app_role_group_map(get_settings().azure_ad_app_role_group_map)
+    if not mapping:
+        return None
+    for role in app_roles:
+        if not isinstance(role, str):
+            continue
+        group = mapping.get(role.strip().lower())
+        if group:
+            return group
+    return None
+
+
+def _resolve_group_from_directory(
+    app_roles: Optional[list], job_title: Optional[str]
+) -> str:
+    """Decide a MindRouter group name from the directory signals at hand.
+
+    Precedence: Entra application roles (when AZURE_AD_APP_ROLE_GROUP_MAP is
+    configured and a role matches) beat jobTitle, which beats the default
+    group. Roles are an explicit assignment in Entra; jobTitle is an inferred
+    attribute — the explicit one wins, consistent with the rule that a
+    deliberate placement outranks an inferred one.
+    """
+    mapped = _map_app_roles_to_group(app_roles)
+    if mapped:
+        return mapped
+    return _map_job_title_to_group(job_title)
+
+
 def _map_group_to_role(group_name: str) -> UserRole:
     """Map group name to UserRole enum."""
     mapping = {
@@ -102,15 +207,14 @@ async def azure_login(request: Request):
     redirect_url = f"{authorize_url}?{urlencode(params)}"
 
     response = RedirectResponse(url=redirect_url, status_code=302)
-    # Store state in cookie for validation on callback
-    response.set_cookie(
-        key="azure_oauth_state",
-        value=signed_state,
-        httponly=True,
-        samesite="lax",
-        secure=settings.session_cookie_secure,
-        max_age=600,  # 10 minutes
-    )
+    # Store state in cookie for validation on callback. SameSite=None (never
+    # Lax): the return hop from Entra/MSAL is cross-site and browsers withhold
+    # Lax state cookies on non-GET returns or behind an SSO intermediary,
+    # which would fail state validation and bounce the user to /login. See
+    # sso/base.py::set_state_cookie.
+    from backend.app.dashboard.sso.base import set_state_cookie
+
+    set_state_cookie(response, "azure_oauth_state", signed_state)
     return response
 
 
@@ -174,6 +278,16 @@ async def azure_callback(
                 url="/login?error=No+access+token+received", status_code=302
             )
 
+        # The id_token may carry the `roles` claim (Entra application roles)
+        # when MindRouter's own app registration defines App Roles. Read it
+        # for group classification. This token arrives straight from the token
+        # endpoint over TLS in response to MindRouter's own client-authenticated
+        # request — the same trust precedent as sso/oidc.py's
+        # _decode_id_token_claims (documented safe there). It is NOT
+        # attacker-supplied, unlike the tokens security/entra_tokens.py
+        # verifies for registered apps, whose roles-refusal must stay intact.
+        app_roles = _roles_from_id_token(tokens.get("id_token"))
+
         # Fetch user profile from Microsoft Graph
         graph_response = await client.get(
             GRAPH_ME_URL,
@@ -185,6 +299,8 @@ async def azure_callback(
             )
 
         profile = graph_response.json()
+        if app_roles:
+            profile["appRoles"] = app_roles
 
     # Log only the minimal claims the login flow uses — never the full Graph
     # /me object, which carries phone, job title, office location and other
@@ -216,12 +332,19 @@ async def azure_callback(
     target = "/dashboard/agreement" if await _needs_agreement(db, user) else "/dashboard"
     response = RedirectResponse(url=target, status_code=302)
     set_session_cookie(response, user.id)
-    # Clear the OAuth state cookie
-    response.delete_cookie(key="azure_oauth_state")
+    # Clear the OAuth state cookie (SameSite=None + Secure, matching how it was
+    # set — a plain delete_cookie would emit no Secure flag).
+    from backend.app.dashboard.sso.base import delete_state_cookie
+
+    delete_state_cookie(response, "azure_oauth_state")
     return response
 
 
-async def find_or_create_azure_user(db: AsyncSession, profile: dict, direct: bool = True):
+async def find_or_create_azure_user(
+    db: AsyncSession,
+    profile: dict,
+    direct: bool = True,
+):
     """Find or create a user from Azure AD profile (JIT provisioning).
 
     Profile fields from Microsoft Graph /me:
@@ -232,7 +355,10 @@ async def find_or_create_azure_user(db: AsyncSession, profile: dict, direct: boo
     - jobTitle: Job title (used to map to group)
     - department: Department name
     - officeLocation: Office/college location
-    
+    - appRoles: optional list of Entra application roles (the token's `roles`
+      claim). When AZURE_AD_APP_ROLE_GROUP_MAP is configured, a matching role
+      decides the group ahead of jobTitle.
+
     ``direct`` says whether a person is signing in to MindRouter itself (the
     web sign-in, the default) or a registered app is provisioning the account
     on their behalf (``direct=False``). Only a direct sign-in stamps
@@ -245,6 +371,7 @@ async def find_or_create_azure_user(db: AsyncSession, profile: dict, direct: boo
     job_title = profile.get("jobTitle")
     department = profile.get("department")
     college = profile.get("officeLocation")
+    app_roles = profile.get("appRoles")
 
     if not azure_oid or not email:
         return None
@@ -282,25 +409,34 @@ async def find_or_create_azure_user(db: AsyncSession, profile: dict, direct: boo
         if college:
             user.college = college
 
-        # Settle the group for accounts provisioned WITHOUT jobTitle — a
-        # registered app provisions from an id_token, which does not carry it,
-        # so those users land in the default group. This sign-in is the first
-        # point where Graph data is available. Groups are otherwise never
-        # re-evaluated, and deliberately so: this runs only for accounts
-        # explicitly marked unclassified, never for anyone else.
+        # Settle the group for accounts provisioned WITHOUT a directory
+        # attribute — a registered app provisions from an id_token, which
+        # carries neither jobTitle nor app roles, so those users land in the
+        # default group. This sign-in is the first point where Graph data
+        # (jobTitle) and the id_token's roles claim are available. Groups are
+        # otherwise never re-evaluated, and deliberately so: this runs only
+        # for accounts explicitly marked unclassified, never for anyone else.
         #
         # NEVER out of a privileged group. jobTitle maps to exactly four names
-        # and "admin" is not among them, so an administrator who reached
-        # MindRouter through an app first would be demoted here on their first
-        # direct sign-in — silently, since losing admin produces no error, only
-        # 403s later. A deliberate placement outranks an inferred one.
+        # and "admin" is not among them, and neither is an app role that maps
+        # to a privileged group unless the operator configured one — so an
+        # administrator who reached MindRouter through an app first would be
+        # demoted here on their first direct sign-in, silently, since losing
+        # admin produces no error, only 403s later. A deliberate placement
+        # outranks an inferred one.
         current_group = user.group
         privileged = bool(
             current_group
             and (current_group.is_admin or current_group.has_admin_read)
         )
-        if not getattr(user, "group_classified", True) and job_title and not privileged:
-            mapped_name = _map_job_title_to_group(job_title)
+        # Reclassify when EITHER directory signal is present: an app role
+        # (mapped through AZURE_AD_APP_ROLE_GROUP_MAP) or a jobTitle. The
+        # resolver applies the precedence — roles beat jobTitle, then the
+        # default group — so a mapped role that resolves to the default group
+        # still settles the flag rather than leaving the account unclassified.
+        directory_signal = bool(app_roles) or bool(job_title)
+        if not getattr(user, "group_classified", True) and directory_signal and not privileged:
+            mapped_name = _resolve_group_from_directory(app_roles, job_title)
             mapped = await crud.get_group_by_name(db, mapped_name)
             if mapped:
                 previous = user.group_id
@@ -316,8 +452,9 @@ async def find_or_create_azure_user(db: AsyncSession, profile: dict, direct: boo
                     quota.rpm_limit = mapped.rpm_limit
                 logger.info(
                     "user_group_classified user_id=%s from_group=%s to_group=%s"
-                    " job_title=%s rpm_limit=%s",
-                    user.id, previous, mapped_name, job_title, mapped.rpm_limit,
+                    " job_title=%s app_roles=%s rpm_limit=%s",
+                    user.id, previous, mapped_name, job_title, app_roles,
+                    mapped.rpm_limit,
                 )
         elif not getattr(user, "group_classified", True) and privileged:
             # Settle the flag so this never fires later, and record why.
@@ -335,7 +472,7 @@ async def find_or_create_azure_user(db: AsyncSession, profile: dict, direct: boo
         return user
 
     # 3. Create new user via JIT provisioning
-    group_name = _map_job_title_to_group(job_title)
+    group_name = _resolve_group_from_directory(app_roles, job_title)
     group = await crud.get_group_by_name(db, group_name)
 
     # Fallback to "other" group if mapped group doesn't exist

@@ -900,6 +900,8 @@ The shipped `nginx/nginx.conf` already sends `Strict-Transport-Security`, `X-Fra
 
 Keep `SESSION_COOKIE_SECURE=true` in `.env` for HTTPS deployments, so session cookies are only transmitted over TLS, and `SESSION_COOKIE_SAMESITE=lax` (see [Single sign-on](#single-sign-on-optional)).
 
+Keep `SESSION_COOKIE_SAMESITE=Lax` (the default). Do **not** set it to `Strict`: SSO sign-in completes on a 302 redirect from the identity provider to `/dashboard` or `/dashboard/agreement`, and browsers do not attach `SameSite=Strict` cookies to that cross-site redirect hop — every SSO login would bounce back to the login page until the user navigated to another page (the Status page) for the session cookie to be sent. `Lax` sends the cookie on top-level redirects (including the IdP callback hop) while still blocking it on cross-site subrequests, so it provides most of Strict's CSRF protection without breaking SSO. The SSO CSRF state cookies are always `SameSite=None; Secure` regardless of this setting, so they survive the IdP round trip on every provider.
+
 ---
 
 ## Alternative: External Apache Reverse Proxy
