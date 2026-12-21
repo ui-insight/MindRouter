@@ -44,7 +44,7 @@ from backend.app.core.quota_budget import (
     parse_budget_override,
 )
 from backend.app.db import crud, chat_crud
-from backend.app.db.models import ApiKeyStatus, BackendEngine, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole
+from backend.app.db.models import ApiKeyStatus, BackendEngine, DeviceLinkRequestStatus, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole
 from backend.app.db.session import get_async_db, get_async_db_context
 from backend.app.services.inference import InferenceService
 from backend.app.logging_config import get_logger
@@ -668,8 +668,18 @@ def _login_page(request: Request, error: Optional[str] = None):
 
 
 @dashboard_router.get("/login", response_class=HTMLResponse)
-async def login_form(request: Request, error: Optional[str] = None):
-    """Display login form."""
+async def login_form(
+    request: Request,
+    error: Optional[str] = None,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Display login form, or send a signed-in visitor on to the dashboard
+    (which also resumes a pending device link). An error is always shown."""
+    user_id = get_session_user_id(request)
+    if user_id and not error:
+        user = await crud.get_user_by_id(db, user_id)
+        if user and user.is_active:
+            return RedirectResponse(url="/dashboard", status_code=302)
     return _login_page(request, error)
 
 
@@ -878,6 +888,10 @@ async def user_dashboard(
     # Check agreement (skip for admin masquerade)
     if not masquerade_user and await _needs_agreement(db, user):
         return RedirectResponse(url="/dashboard/agreement", status_code=302)
+
+    resume = _resume_device_link(request)
+    if resume:
+        return resume
 
     # Get user's API keys
     api_keys = await crud.get_user_api_keys(db, effective_id, include_revoked=True)
@@ -7687,3 +7701,311 @@ async def admin_search_config_post(
         )
 
     return RedirectResponse(url="/admin/search-config", status_code=302)
+
+
+# ---------------------------------------------------------------------------
+# Device Linking Routes
+# ---------------------------------------------------------------------------
+
+
+# Where to go after signing in. Read by /dashboard, which every sign-in (local or
+# SSO) and the use agreement end at, so no login path has to carry it.
+_DEVICE_LINK_COOKIE = "mindrouter_device_link"
+_DEVICE_LINK_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _login_for_device_link(approval_token: str) -> Response:
+    """Send an anonymous visitor to sign in, remembering the request."""
+    response = RedirectResponse(url="/login", status_code=302)
+    if _DEVICE_LINK_TOKEN.fullmatch(approval_token):
+        settings = get_settings()
+        response.set_cookie(
+            key=_DEVICE_LINK_COOKIE,
+            value=approval_token,
+            httponly=True,
+            samesite="lax",
+            secure=settings.session_cookie_secure,
+            max_age=600,
+        )
+    return response
+
+
+def _resume_device_link(request: Request) -> Optional[Response]:
+    """A redirect to the device link the visitor was sent to sign in for. Only
+    a token is taken from the cookie, so it cannot redirect anywhere else."""
+    token = request.cookies.get(_DEVICE_LINK_COOKIE)
+    if not token:
+        return None
+    if not _DEVICE_LINK_TOKEN.fullmatch(token):
+        return None
+    response = RedirectResponse(url=f"/dashboard/device-link/{token}", status_code=302)
+    response.delete_cookie(key=_DEVICE_LINK_COOKIE)
+    return response
+
+
+def _device_link_page(request: Request, page: str, status_code: int = 200, **context) -> Response:
+    return templates.TemplateResponse(
+        f"device_link_{page}.html", {"request": request, **context}, status_code=status_code
+    )
+
+
+async def _reviewable_device_link(request: Request, db, approval_token: str, for_update: bool = False):
+    """(request row, None) while it can still be reviewed, else (None, page)."""
+    from backend.app.api.device_linking import is_past
+
+    req = await crud.get_device_link_request_by_token(db, approval_token, for_update=for_update)
+    if not req:
+        return None, _device_link_page(
+            request, "error", status_code=404, error="This device link request does not exist."
+        )
+    if req.status == DeviceLinkRequestStatus.PENDING and is_past(req.expires_at):
+        await crud.expire_device_link_request(db, req.id)
+        await db.commit()
+        return None, _device_link_page(request, "expired", device_name=req.device_name)
+    if req.status != DeviceLinkRequestStatus.PENDING:
+        return None, _device_link_page(request, req.status.value, device_name=req.device_name)
+    return req, None
+
+
+@dashboard_router.get("/dashboard/device-link/{approval_token}")
+async def device_link_approval_page(
+    request: Request,
+    approval_token: str,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Show the device link approval page, signing the visitor in first."""
+    user_id = get_session_user_id(request)
+    user = await crud.get_user_by_id(db, user_id) if user_id else None
+    if not user:
+        return _login_for_device_link(approval_token)
+
+    req, page = await _reviewable_device_link(request, db, approval_token)
+    if page:
+        return page
+    return _device_link_page(
+        request, "approval", user=user, req=req, approval_token=approval_token
+    )
+
+
+@dashboard_router.post("/dashboard/device-link/{approval_token}/approve")
+async def approve_device_link(
+    request: Request,
+    approval_token: str,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Approve a device link request. The client then claims its own key, so
+    the key is neither created nor shown here."""
+    from backend.app.api.device_linking import DEVICE_LINK_CLAIM_SECONDS
+
+    user_id = get_session_user_id(request)
+    user = await crud.get_user_by_id(db, user_id) if user_id else None
+    if not user:
+        return _login_for_device_link(approval_token)
+
+    req, page = await _reviewable_device_link(request, db, approval_token, for_update=True)
+    if page:
+        return page
+
+    # Checked again at claim time; here so the user hears about it.
+    max_keys = user.group.max_api_keys if user.group else 16
+    if await crud.count_user_active_api_keys(db, user_id) >= max_keys:
+        return _device_link_page(
+            request, "error", user=user,
+            error="You have reached the maximum number of API keys. Please revoke an existing key first.",
+        )
+
+    device_name = req.device_name
+    await crud.approve_device_link_request(
+        db, req.id, user_id,
+        claim_expires_at=datetime.now(timezone.utc) + timedelta(seconds=DEVICE_LINK_CLAIM_SECONDS),
+    )
+    await crud.log_admin_action(
+        db, user_id=user_id, action="device_link.approve",
+        entity_type="device_link_request", entity_id=str(req.id),
+        ip_address=get_client_ip(request),
+        detail=f"device_name={device_name}",
+    )
+    await db.commit()
+    return _device_link_page(request, "approved", user=user, device_name=device_name)
+
+
+@dashboard_router.post("/dashboard/device-link/{approval_token}/deny")
+async def deny_device_link(
+    request: Request,
+    approval_token: str,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Deny a device link request."""
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return _login_for_device_link(approval_token)
+
+    req, page = await _reviewable_device_link(request, db, approval_token, for_update=True)
+    if page:
+        return page
+
+    device_name = req.device_name
+    await crud.deny_device_link_request(db, req.id, user_id)
+    await crud.log_admin_action(
+        db, user_id=user_id, action="device_link.deny",
+        entity_type="device_link_request", entity_id=str(req.id),
+        ip_address=get_client_ip(request),
+        detail=f"device_name={device_name}",
+    )
+    await db.commit()
+    return _device_link_page(request, "denied", device_name=device_name)
+
+
+# ---------------------------------------------------------------------------
+# Admin: Device Link Apps Management
+# ---------------------------------------------------------------------------
+
+
+@dashboard_router.get("/admin/device-link-apps", response_class=HTMLResponse)
+async def admin_device_link_apps(
+    request: Request,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Manage allowed device link apps."""
+    from backend.app.core.client_ip import get_client_ip
+
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    # Get all allowed device apps
+    apps = await crud.get_allowed_device_apps(db, active_only=False)
+
+    masq = await _admin_masquerade_context(request, user, db)
+    return templates.TemplateResponse(
+        "admin/device_link_apps.html",
+        {
+            "request": request,
+            "user": user,
+            **masq,
+            "apps": apps,
+        },
+    )
+
+
+@dashboard_router.post("/admin/device-link-apps/create")
+async def admin_create_device_link_app(
+    request: Request,
+    app_slug: str = Form(...),
+    app_name: str = Form(...),
+    description: str = Form(""),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Create a new allowed device link app."""
+    from backend.app.core.client_ip import get_client_ip
+
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    # Check if slug already exists
+    existing = await crud.get_allowed_device_app_by_slug(db, app_slug)
+    if existing:
+        return RedirectResponse(
+            url=f"/admin/device-link-apps?error=slug_exists", status_code=302
+        )
+
+    # Create the app
+    await crud.create_allowed_device_app(
+        db=db,
+        app_slug=app_slug,
+        app_name=app_name,
+        description=description.strip() or None,
+        created_by=user_id,
+    )
+
+    await crud.log_admin_action(
+        db, user_id=user_id, action="device_link_app.create",
+        entity_type="allowed_device_app", entity_id=app_slug,
+        ip_address=get_client_ip(request),
+        detail=f"app_name={app_name}",
+    )
+
+    await db.commit()
+    return RedirectResponse(url="/admin/device-link-apps?success=created", status_code=302)
+
+
+@dashboard_router.post("/admin/device-link-apps/{app_id}/toggle")
+async def admin_toggle_device_link_app(
+    request: Request,
+    app_id: int,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Toggle an allowed device link app's active status."""
+    from backend.app.core.client_ip import get_client_ip
+
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    # Get current app
+    apps = await crud.get_allowed_device_apps(db, active_only=False)
+    app = next((a for a in apps if a.id == app_id), None)
+    if not app:
+        return RedirectResponse(url="/admin/device-link-apps", status_code=302)
+
+    # Toggle active status
+    await crud.update_allowed_device_app(db, app_id, is_active=not app.is_active)
+
+    await crud.log_admin_action(
+        db, user_id=user_id, action="device_link_app.toggle",
+        entity_type="allowed_device_app", entity_id=str(app_id),
+        ip_address=get_client_ip(request),
+        detail=f"app_slug={app.app_slug} is_active={not app.is_active}",
+    )
+
+    await db.commit()
+    return RedirectResponse(url="/admin/device-link-apps?success=toggled", status_code=302)
+
+
+@dashboard_router.post("/admin/device-link-apps/{app_id}/delete")
+async def admin_delete_device_link_app(
+    request: Request,
+    app_id: int,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Delete an allowed device link app."""
+    from backend.app.core.client_ip import get_client_ip
+
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    # Get app before deleting
+    apps = await crud.get_allowed_device_apps(db, active_only=False)
+    app = next((a for a in apps if a.id == app_id), None)
+    if not app:
+        return RedirectResponse(url="/admin/device-link-apps", status_code=302)
+
+    await crud.delete_allowed_device_app(db, app_id)
+
+    await crud.log_admin_action(
+        db, user_id=user_id, action="device_link_app.delete",
+        entity_type="allowed_device_app", entity_id=str(app_id),
+        ip_address=get_client_ip(request),
+        detail=f"app_slug={app.app_slug}",
+    )
+
+    await db.commit()
+    return RedirectResponse(url="/admin/device-link-apps?success=deleted", status_code=302)

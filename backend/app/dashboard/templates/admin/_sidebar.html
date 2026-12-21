@@ -66,6 +66,11 @@
             </a>
         </li>
         <li class="nav-item">
+            <a class="nav-link {% if active == 'device_link_apps' %}active{% endif %}" href="/admin/device-link-apps" {% if active == 'device_link_apps' %}aria-current="page"{% endif %}>
+                <i class="bi bi-device-hdd"></i> Device Link Apps
+            </a>
+        </li>
+        <li class="nav-item">
             <a class="nav-link {% if active == 'requests' %}active{% endif %}{% if pending_requests_total %} text-danger fw-bold{% endif %}" href="/admin/requests" {% if active == 'requests' %}aria-current="page"{% endif %}>
                 <i class="bi bi-inbox{% if pending_requests_total %}-fill{% endif %}"></i> Requests
                 {% if pending_requests_total %}

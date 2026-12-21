@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+
+{% block title %}Request Expired - {{ brand.app_name }}{% endblock %}
+
+{% block content %}
+<div class="container py-5">
+    <div class="row justify-content-center">
+        <div class="col-md-8 col-lg-6">
+            <div class="card">
+                <div class="card-header bg-warning text-dark">
+                    <h4 class="mb-0">
+                        <i class="bi bi-clock-history"></i> Request Expired
+                    </h4>
+                </div>
+                <div class="card-body text-center">
+                    <div class="mb-4">
+                        <i class="bi bi-clock-history text-warning" style="font-size: 4rem;"></i>
+                    </div>
+                    <h5 class="card-title">Device link request has expired</h5>
+                    <p class="card-text text-muted">
+                        The request for "{{ device_name }}" was not reviewed within 1 hour and has expired.
+                    </p>
+                    <p class="text-muted">
+                        <small>If you still need to link this device, please restart the device linking process from your CLI or application.</small>
+                    </p>
+                </div>
+            </div>
+
+            <div class="text-center mt-3">
+                <a href="/dashboard" class="btn btn-outline-primary">
+                    <i class="bi bi-speedometer2"></i> Go to Dashboard
+                </a>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
