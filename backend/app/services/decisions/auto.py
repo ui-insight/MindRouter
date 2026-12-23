@@ -32,6 +32,7 @@ Design: docs/anthropic-auto-design.md.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from dataclasses import dataclass, field
@@ -210,6 +211,141 @@ def candidate_models(cfg: dict, registry, chat_models: set[str]) -> list[str]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Conversation stickiness
+# ---------------------------------------------------------------------------
+#
+# An agent's turns are the same conversation grown: turn N's request carries
+# turn N-1's messages plus the reply and the tool results. Deciding from
+# scratch every turn costs 0.2-0.7 s and can flip the answering model
+# mid-conversation — the prompt cache is lost and tool-use behavior goes
+# incoherent between turns. So the decision is made once, on the first turn
+# that carries a user message, and remembered for the conversation.
+#
+# The key is a keyed hash of (api key id, decision model, candidate set,
+# first user message text):
+#   * first user message — the task. It is constant across the conversation's
+#     turns, so every later turn finds the same key. A compacted conversation
+#     (Claude Code rewrites the history into a summary) has a different first
+#     message, so it decides fresh — correct, a compacted conversation is a
+#     new conversation.
+#   * decision model and candidate set — changing either orphans the old
+#     decisions instead of serving a winner that is no longer a candidate.
+#   * api key id — two keys never share a decision, matching the affinity
+#     system's rule.
+# The first user message is keyed, not the whole history, so the lookup is O(1)
+# and a long conversation does not need its whole prefix re-hashed each turn.
+
+
+def _sticky_key(api_key_id: int, decision_model: str, candidates: list[str], messages: list) -> Optional[str]:
+    """The conversation-stickiness key for this request, or None when the
+    conversation has no user message to key on (then decide fresh, uncache-
+    able). Keyed with the server secret so a key cannot be forged from
+    outside; nothing reversible is stored."""
+    from backend.app.core.scheduler.affinity import _hash_key
+
+    first_user = _first_user_message(messages)
+    if first_user is None:
+        return None
+    candidates_hash = hashlib.blake2b(
+        "\x00".join(sorted(candidates)).encode(), digest_size=16
+    ).hexdigest()
+    digest = hashlib.blake2b(
+        f"{api_key_id}\x00{decision_model}\x00{candidates_hash}\x00{first_user}".encode(),
+        key=_hash_key(),
+        digest_size=32,
+    ).hexdigest()
+    return digest
+
+
+def _first_user_message(messages: list) -> Optional[str]:
+    """The text of the first user message, or None when the conversation has
+    none (a request that is all system, or all tool results). This is the
+    task the decision is made on; later turns carry it unchanged."""
+    for msg in messages or []:
+        role = getattr(msg, "role", None) if not isinstance(msg, dict) else msg.get("role")
+        role_value = getattr(role, "value", role)
+        if role_value != "user":
+            continue
+        content = getattr(msg, "content", None) if not isinstance(msg, dict) else msg.get("content")
+        text = _content_text(content)
+        if text and text.strip():
+            return text
+    return None
+
+
+async def _cached_winner(key: str, candidates: list[str]) -> Optional[str]:
+    """The remembered winner for a stickiness key, when it is still a
+    candidate. None on a miss, a Redis outage, or a winner that is no longer
+    offered (all mean "decide fresh")."""
+    from backend.app.core import redis_client
+
+    winner = await redis_client.get_auto_decision(key)
+    if winner is not None and winner in candidates:
+        return winner
+    return None
+
+
+async def _remember_winner(key: str, winner: str) -> None:
+    """Remember a fresh decision for the conversation. Best-effort: a Redis
+    outage costs stickiness, never correctness."""
+    from backend.app.core import redis_client
+
+    await redis_client.set_auto_decision(key, winner)
+
+
+# ---------------------------------------------------------------------------
+# Images
+# ---------------------------------------------------------------------------
+#
+# The decision model may see the conversation's images (the System One
+# ``images`` extension), so an auto request about a screenshot is decided on
+# the screenshot and not on its text alone. Up to MAX_IMAGES of the NEWEST
+# images participate — the most recent is what "what should answer this" is
+# about — each checked by images.normalize_images exactly as a /v1/systemone
+# caller's images are. A decision backend that cannot take images (an
+# upstream without ``images: true``, or letter scoring on a non-vision model)
+# decides on the text alone rather than failing: the images are an enhancement
+# to the decision, never a requirement for it.
+
+
+def _collect_images(messages: list, limit: int) -> list[str]:
+    """The conversation's images as base64 data URLs, newest first, capped at
+    ``limit``. Only base64 images participate: a remote image URL is not
+    fetched on the caller's behalf (the gateway's rule for /v1/systemone),
+    and the decision model is shown what the caller already sent inline."""
+    from backend.app.services.decisions.images import normalize_images
+
+    out: list[str] = []
+    for msg in reversed(messages or []):
+        content = getattr(msg, "content", None) if not isinstance(msg, dict) else msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if isinstance(block, dict):
+                if block.get("type") == "image" and isinstance(block.get("source"), dict):
+                    src = block["source"]
+                    if src.get("type") == "base64" and src.get("data"):
+                        media = src.get("media_type", "image/png")
+                        out.append(f"data:{media};base64,{src['data']}")
+            else:
+                btype = getattr(block, "type", None)
+                if btype == "image_base64":
+                    data = getattr(block, "data", None)
+                    media = getattr(block, "media_type", "image/png")
+                    if data:
+                        out.append(f"data:{media};base64,{data}")
+        if len(out) >= limit:
+            break
+    if not out:
+        return []
+    try:
+        return normalize_images(out[:limit])
+    except Exception as e:  # ImageError and anything else: decide on text.
+        logger.warning("auto_decision_images_unusable", error=str(e)[:160])
+        return []
+
+
 async def decide_auto_model(
     db: AsyncSession,
     *,
@@ -286,6 +422,26 @@ async def decide_auto_model(
             404, f"The auto decision model '{requested}' is not offered on this server"
         )
 
+    # Conversation stickiness: an agent's later turns carry the same first
+    # user message, so they reuse the first turn's decision instead of
+    # re-deciding (and possibly flipping the answering model mid-conversation).
+    # A miss decides fresh below; the fresh winner is remembered at the end.
+    sticky_key = _sticky_key(api_key.id, name, candidates, messages)
+    if sticky_key is not None:
+        remembered = await _cached_winner(sticky_key, candidates)
+        if remembered is not None:
+            logger.info(
+                "auto_decision_reused", endpoint=endpoint, model=name, winner=remembered,
+                model_requested=requested, candidates=len(candidates),
+            )
+            return AutoDecision(
+                model=remembered,
+                backend_name="auto_sticky",
+                probability=None,
+                decision_id=None,
+                extras={"reused": True},
+            )
+
     state_text = render_conversation(messages, system)
     state_text, truncated = _truncate_front(state_text, int(cfg.get("max_state_chars", MAX_STATE_CHARS)))
     if not state_text.strip():
@@ -318,6 +474,13 @@ async def decide_auto_model(
     }
     body = {"state": state_text, "questions": questions}
 
+    # The conversation's images, shown to the decision model when it can take
+    # them (an upstream with ``images: true``, or letter scoring on a vision
+    # replica). When it cannot, _prepare drops them and the decision runs on
+    # the text alone.
+    from backend.app.services.decisions.images import MAX_IMAGES
+    images = _collect_images(messages, MAX_IMAGES)
+
     # Audit capture: the caller's ORIGINAL conversation (before any DLP
     # redaction), under the same policy as /v1/systemone. Built only when a
     # row is written.
@@ -326,9 +489,10 @@ async def decide_auto_model(
     request_started = time.perf_counter()
     fallback: dict | None = None
     try:
-        target = await _prepare(name, cfg=cfg, wire_body=body, registry=registry, db=db)
+        target = await _prepare(name, cfg=cfg, wire_body=body, registry=registry, db=db, images=images)
     except _Unavailable as unavailable:
-        target = await _prepare_fallback(name, cfg=cfg, wire_body=body, registry=registry, db=db)
+        target = await _prepare_fallback(name, cfg=cfg, wire_body=body, registry=registry, db=db,
+                                         images=images)
         if target is None:
             raise AutoModelError(unavailable.status_code, unavailable.detail, unavailable.headers) from None
         fallback = {"requested": name, "reason": unavailable.reason}
@@ -374,6 +538,7 @@ async def decide_auto_model(
                 answered = await backend.answer(
                     target.upstream, body["state"], body["questions"],
                     concurrency=cfg["backend_concurrency"],
+                    images=images if target.takes_images else None,
                 )
                 outcome = None
             elif dreq is None:
@@ -409,7 +574,8 @@ async def decide_auto_model(
         # The decision model failed. If an alternative is configured and can
         # take the request, it answers; its row is separate from the failed
         # one, so each model's record stays true.
-        alternative = await _prepare_fallback(name, cfg=cfg, wire_body=body, registry=registry, db=db) \
+        alternative = await _prepare_fallback(name, cfg=cfg, wire_body=body, registry=registry, db=db,
+                                              images=images) \
             if failed.retryable and fallback is None else None
         if alternative is None:
             raise AutoModelError(failed.status_code, failed.detail) from None
@@ -459,6 +625,10 @@ async def decide_auto_model(
         scoring_tokens=counts["scoring"], cached_tokens=counts["cached"],
         charged_tokens=token_cost, latency_ms=latency_ms,
     )
+    # Remember the winner for this conversation's later turns (stickiness).
+    # Best-effort: a Redis outage costs stickiness, never the answer.
+    if sticky_key is not None:
+        await _remember_winner(sticky_key, winner)
     return AutoDecision(
         model=winner,
         backend_name=backend.name,
@@ -513,16 +683,28 @@ class _Target:
     upstream: Any = None
     plan: Any = None
     monitor_id: Optional[int] = None
+    # Whether this target can be shown the conversation's images. An upstream
+    # only when it is configured ``images: true``; letter scoring only when a
+    # vision-capable replica serves the decision model (checked in _prepare).
+    # False means the decision runs on the text alone — images enhance the
+    # decision, they never gate it.
+    takes_images: bool = False
 
 
-async def _prepare(name: str, *, cfg, wire_body, registry, db) -> _Target:
+async def _prepare(name: str, *, cfg, wire_body, registry, db, images: Optional[list[str]] = None) -> _Target:
     """Check that ``name`` can answer the decision request and return how to
     call it. Raises AutoModelError(422) when the request itself is the
-    problem for this model, and _Unavailable when the model is down."""
+    problem for this model, and _Unavailable when the model is down.
+
+    ``images`` (already-normalized data URLs) is shown to the decision model
+    when it can take them; when it cannot, the decision runs on the text
+    alone rather than failing — see ``takes_images`` on the target."""
     # Deferred: api.model_availability pulls in the api package, which
     # imports this module's route (circular).
     from backend.app.api.model_availability import AVAILABLE, model_availability, openai_error
+    from backend.app.services.decisions.images import MAX_IMAGES
 
+    images = images or []
     upstream = cfg["upstreams"].get(name)
     if upstream is not None:
         try:
@@ -533,24 +715,56 @@ async def _prepare(name: str, *, cfg, wire_body, registry, db) -> _Target:
         if problem:
             raise _Unavailable(503, f"decision model '{name}' is unavailable ({problem})",
                                {"Retry-After": "15"}, reason=problem)
-        return _Target(name=name, model=name, backend=get_upstream_backend(), upstream=upstream, monitor_id=monitor_id)
+        # An upstream that does not accept the images extension would answer
+        # about the text alone with nothing to say the image went unseen; the
+        # decision still runs, on the text.
+        takes_images = bool(images) and bool(getattr(upstream, "images", False))
+        return _Target(name=name, model=name, backend=get_upstream_backend(), upstream=upstream,
+                       monitor_id=monitor_id, takes_images=takes_images)
 
     model, _alias = registry.resolve_alias(name)
     allowed = {registry.resolve_alias(m)[0] for m in cfg["allowed_models"]}
     if model not in allowed:
         raise AutoModelError(404, f"The auto decision model '{name}' is not offered on this server")
+    wire = wire_body
+    if images:
+        # Letter scoring shows the images to the model only through a vision
+        # replica; without one it decides on the text (takes_images stays
+        # False and the images are dropped from the wire body).
+        wire = {**wire_body, "images": images[:MAX_IMAGES]}
     try:
-        plan = compile_plan(validate_wire(wire_body), cfg["permutations"])
+        plan = compile_plan(validate_wire(wire), cfg["permutations"])
     except SystemOneValidationError as e:
         raise AutoModelError(422, _first_msg(e.detail)) from None
     availability = await model_availability(registry, model)
     if availability != AVAILABLE:
         code, detail, headers = openai_error(model, availability)
         raise _Unavailable(code, detail["error"]["message"], headers, reason="no healthy replica")
-    return _Target(name=name, model=model, backend=get_decision_backend(), plan=plan)
+    takes_images = False
+    if images:
+        try:
+            from backend.app.db.models import BackendEngine
+            vision = await registry.pick_available_backend(
+                model, engine=BackendEngine.VLLM, multimodal=True
+            )
+            takes_images = vision is not None
+        except Exception as e:
+            logger.warning("auto_decision_vision_check_failed", model=name, error_type=type(e).__name__)
+            takes_images = False
+    if not takes_images and images:
+        # Drop the images from the plan so letter scoring does not try to
+        # show them to a non-vision replica; the decision runs on the text.
+        wire = {k: v for k, v in wire_body.items() if k != "images"}
+        try:
+            plan = compile_plan(validate_wire(wire), cfg["permutations"])
+        except SystemOneValidationError as e:
+            raise AutoModelError(422, _first_msg(e.detail)) from None
+    return _Target(name=name, model=model, backend=get_decision_backend(), plan=plan,
+                   takes_images=takes_images)
 
 
-async def _prepare_fallback(name: str, *, cfg, wire_body, registry, db) -> Optional[_Target]:
+async def _prepare_fallback(name: str, *, cfg, wire_body, registry, db,
+                            images: Optional[list[str]] = None) -> Optional[_Target]:
     """The configured alternative for ``name``, ready to call, or None when
     there is none or it cannot take the request either."""
     fallbacks = cfg.get("fallbacks", {})
@@ -558,7 +772,8 @@ async def _prepare_fallback(name: str, *, cfg, wire_body, registry, db) -> Optio
     if not alternative:
         return None
     try:
-        return await _prepare(alternative, cfg=cfg, wire_body=wire_body, registry=registry, db=db)
+        return await _prepare(alternative, cfg=cfg, wire_body=wire_body, registry=registry, db=db,
+                              images=images)
     except (AutoModelError, _Unavailable):
         return None
     except Exception as e:

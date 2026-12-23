@@ -36,9 +36,14 @@ from backend.app.core.translators.anthropic_in import AnthropicInTranslator
 from backend.app.db.models import ApiKey, User
 from backend.app.db.session import get_async_db
 from backend.app.logging_config import bind_request_context, get_logger
-from backend.app.services.decisions import AUTO_MODEL_ID, decide_auto_model
+from backend.app.services.decisions import AUTO_MODEL_ID, decide_auto_model, get_decisions_config
 from backend.app.services.decisions.auto import DECISION_HEADER
-from backend.app.services.inference import InferenceService
+from backend.app.services.inference import (
+    InferenceService,
+    count_request_text_chars,
+    prefilter_reasoning_history,
+)
+from backend.app.settings import get_settings
 
 logger = get_logger(__name__)
 router = APIRouter(tags=["anthropic"])
@@ -209,6 +214,95 @@ async def messages(
         if decision_headers:
             return JSONResponse(content=body, headers=decision_headers)
         return body
+
+
+@router.post("/anthropic/v1/messages/count_tokens")
+@router.post("/v1/messages/count_tokens")
+async def count_tokens(
+    request: Request,
+    db: AsyncSession = Depends(get_async_db),
+    auth: Tuple[User, ApiKey] = Depends(authenticate_request),
+):
+    """Anthropic token-counting endpoint: ``{"input_tokens": N}``, no generation.
+
+    Counts the exact tokens a ``/v1/messages`` request would send for the named
+    model (chat template and tools applied through the backend's tokenizer,
+    tiktoken estimate otherwise). ``model: "auto"`` is counted against the
+    configured auto decision model — a representative candidate the caller
+    could be routed to — since the winner is not known until generation.
+
+    Admission control mirrors ``/tokenize``: the RPM limit applies (this can
+    round-trip the backend tokenizer) and an input too large to count cheaply
+    is a 413. No token-cost quota is debited — counting is not billed generation.
+    """
+    user, api_key = auth
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON body")
+
+    # Translate to canonical format first (same validator as /v1/messages).
+    try:
+        canonical = AnthropicInTranslator.translate_messages_request(body)
+    except Exception as e:
+        logger.warning("anthropic_count_tokens_translation_error", error=str(e))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid request format: {str(e)}",
+        )
+
+    registry = get_registry()
+
+    # Claude Code's picker may name a reversible claude-router-<hex> id; decode
+    # it exactly as /v1/messages does before the model is read.
+    if claude_code_ids.looks_listed(canonical.model):
+        decoded = claude_code_ids.decode(canonical.model)
+        if decoded is not None:
+            canonical.model = decoded
+
+    # Auto mode: count against the decision model, a representative the caller
+    # could be routed to. The winner is not known until generation, and a count
+    # that flips per turn would be useless for budgeting.
+    if canonical.model == AUTO_MODEL_ID:
+        cfg = await get_decisions_config(db)
+        canonical.model = cfg.get("auto_model") or cfg.get("default_model")
+
+    canonical.model, _ = registry.resolve_alias(canonical.model)
+
+    _availability = await model_availability(registry, canonical.model)
+    if _availability != AVAILABLE:
+        _unavailable = _availability == UNAVAILABLE
+        return _anthropic_error(
+            status.HTTP_503_SERVICE_UNAVAILABLE if _unavailable else status.HTTP_404_NOT_FOUND,
+            "overloaded_error" if _unavailable else "not_found_error",
+            unavailable_message(canonical.model, _availability),
+            {"Retry-After": str(RETRY_AFTER_SECONDS)} if _unavailable else None,
+        )
+
+    service = InferenceService(db)
+    await service._check_quota(user, api_key)
+
+    settings = get_settings()
+    max_chars = getattr(settings, "tokenize_max_input_chars", 2_000_000)
+    # Reasoning that can't be forwarded to this model doesn't count toward the
+    # size gate (it is never sent).
+    await prefilter_reasoning_history(canonical)
+    if count_request_text_chars(canonical) > max_chars:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Input too large to tokenize",
+        )
+
+    backends = await registry.get_backends_with_model(canonical.model)
+    if not backends:
+        return _anthropic_error(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "overloaded_error",
+            "No healthy backends available for this model",
+        )
+
+    count, _is_estimate = await service._count_input_tokens(canonical, backends[0])
+    return {"input_tokens": count}
 
 
 def _decision_header_value(decision_meta: dict) -> str:

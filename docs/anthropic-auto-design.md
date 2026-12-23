@@ -47,11 +47,11 @@ them.
 
 It sits on `/v1/messages` (and its `/anthropic/v1/messages` twin — the same
 handler, `backend/app/api/anthropic_api.py`), because that is the Anthropic
-surface clients already point at MindRouter with. It does **not** change
-`/v1/chat/completions`: OpenAI clients keep exact-match model names and the
-alias convention (`default-llm`, `default-coder`, …) for pinning intent. One
-reserved id on one surface, decided by one model, is the smallest honest
-version of the feature.
+surface clients already point at MindRouter with. It also works on
+`/v1/chat/completions`: an OpenAI client that names `"auto"` gets the same
+conversation-stable routing, decided by the same model. Aliases remain the way
+to pin intent (`default-llm`, `default-coder`, …); `auto` is the per-request
+decision, and both can coexist.
 
 **What auto is not:** it is not a replacement for aliases. An alias is a
 static name an operator points at a model; `auto` is a per-request decision
@@ -267,10 +267,10 @@ assistant: <assistant reply>
 user: …
 ```
 
-- Only **text** content participates. A message with image blocks contributes
-  its text only; the decision model is not shown images in v1 (see §5 — the
-  upstream `images` extension exists, but forwarding a user's images to a
-  decision server under the gateway's credential needs its own decision).
+- The **text** of every message participates. A message with image blocks also
+  contributes its newest base64 images to the decision model through the System
+  One `images` extension (see §5); a decision backend that cannot take images
+  decides on the text alone.
 - The render is capped at `decisions.max_state_chars`, exactly like a
   `/v1/systemone` state; an over-long conversation is truncated from the
   front (the newest turns matter most for "what should answer this") and the
@@ -423,6 +423,36 @@ x-mindrouter-decision: model=qwen/qwen3.8-27b; p=0.83; backend=vllm_logprobs
   caller on a tight RPM limit sees auto mode cost them two requests — that is
   truthful and documented.
 
+### 3.8 Conversation stickiness
+
+An agent's turns are the same conversation grown: turn N's request carries
+turn N-1's messages plus the reply and the tool results. Deciding from scratch
+every turn costs the decision latency and can flip the answering model
+mid-conversation. So the decision is made once and remembered.
+
+- **The key** is a keyed hash (the server secret, so nothing is forgeable from
+  outside) of `(api key id, decision model, candidate set, first user message
+  text)`. The first user message is the task: it is constant across the
+  conversation's turns, so every later turn finds the same key. Keying the
+  first message rather than the whole history keeps the lookup O(1) — a long
+  conversation does not re-hash its whole prefix each turn.
+- **The winner is cached** in Redis (`mr:auto:<key>`, TTL 6 h — a long agent
+  session outlives 30 minutes). A later turn that finds a remembered winner
+  that is still a candidate reuses it and returns without a decision call, an
+  audit row, or a quota charge (`backend_name="auto_sticky"`).
+- **A miss decides fresh**, and the fresh winner is remembered at the end. A
+  failed decision is *not* remembered — a 502 must not pin a conversation to
+  garbage.
+- **Invalidation is built in:** changing the decision model, the candidate
+  set, or the api key orphans the old decisions instead of serving a winner
+  that is no longer offered. A remembered winner that is no longer a candidate
+  is ignored (decide fresh).
+- **Redis is best-effort:** an outage costs stickiness (every turn decides
+  fresh), never correctness or the answer.
+- **A compacted conversation decides fresh.** Claude Code rewrites the history
+  into a summary on compaction, so the first user message changes and the key
+  changes — correct, a compacted conversation is a new conversation.
+
 ## 4. The settings controller: `decisions.auto_model`
 
 One new `app_config` key, saved on the **existing** Admin → Settings
@@ -456,19 +486,28 @@ rides `decisions.enabled` — one feature, one switch), a per-user override
 a different decision model per request (that would be a wire extension, not
 a settings row — and `auto` already means "the admin's choice").
 
-## 5. Limits and known risks (v1)
+## 5. Limits and known risks
 
-- **Images do not participate.** A message with image blocks contributes its
-  text to the state; the decision model never sees the images. Forwarding
-  them to the decision model (the System One `images` extension, Clef only)
-  is a later, separate decision — it changes what the decision model is
-  trusted to see, and it needs the image checks from
-  `services/decisions/images.py` on the Anthropic path.
-- **One decision per message.** Every `auto` request pays the decision
-  latency (p50 ~0.2–0.7 s on the fleet, [decisions-api.md#benchmarks](decisions-api.md#benchmarks))
-  before the chat starts. There is no caching of decisions across requests:
-  the same conversation re-decides every turn. (A future `auto` cache keyed
-  on the state hash is possible but is its own design.)
+- **Images participate, when the decision model can take them.** The
+  conversation's newest base64 images (up to `MAX_IMAGES`) are shown to the
+  decision model through the System One `images` extension, so an auto request
+  about a screenshot is decided on the screenshot and not on its text alone.
+  Each image is checked by `services/decisions/images.py` exactly as a
+  `/v1/systemone` caller's images are; a remote image URL is not fetched. A
+  decision backend that cannot take images (an upstream without
+  `images: true`, or letter scoring on a non-vision replica) decides on the
+  text alone rather than failing — the images are an enhancement to the
+  decision, never a requirement for it.
+- **The decision is conversation-stable, not per-message.** Re-deciding every
+  turn costs the decision latency (p50 ~0.2–0.7 s on the fleet,
+  [decisions-api.md#benchmarks](decisions-api.md#benchmarks)) and can flip the
+  answering model mid-conversation — the prompt cache is lost and tool-use
+  behavior goes incoherent between turns. So the decision is made once, on the
+  first turn that carries a user message, and remembered for the conversation
+  (§3.8). A later turn of the same conversation reuses the winner without a
+  decision call; a compacted conversation (a rewritten history) has a
+  different first message, so it decides fresh — correct, a compacted
+  conversation is a new conversation.
 - **The decision model leans cautious** (the benchmark's known bias: it
   over-picks the conservative option). For model selection that bias is
   harmless — picking the *general* model for an ambiguous task is the safe
@@ -495,8 +534,11 @@ a settings row — and `auto` already means "the admin's choice").
 |---|---|---|
 | Anthropic list projection | `api/models_api.py` (`anthropic_model_list()`), called from `api/anthropic_api.py` | new code, no migration |
 | Claude Code picker view | `core/claude_code_ids.py` (encode/decode/`looks_listed`/user-agent), wired into `models_api.anthropic_model_list(..., claude_code_view=…)` and decoded in `anthropic_api.messages` | new code, no migration |
-| Auto decision helper | `services/decisions/auto.py`: state render, candidate list, choice-question build, `decide()`/`answer()` call, winner resolution, audit row, quota, DLP, fallbacks | new code; imports the existing engine |
+| Auto decision helper | `services/decisions/auto.py`: state render, candidate list, choice-question build, `decide()`/`answer()` call, winner resolution, audit row, quota, DLP, fallbacks, conversation stickiness (§3.8), images (§5) | new code; imports the existing engine |
+| Decision cache | `core/redis_client.py` (`get_auto_decision`/`set_auto_decision`, `mr:auto:` prefix, 6 h TTL) | new functions |
 | Auto branch in the messages handler | `api/anthropic_api.py`: `model == "auto"` → helper → set `canonical.model` → existing path; `x-mindrouter-decision` header on both paths | small edit |
+| Auto branch on the OpenAI surface | `api/v1_openai.py`: `model == "auto"` on `/v1/chat/completions` → the same helper → set `canonical.model`; `_auto_error` reshapes a refusal into the OpenAI envelope | small edit |
+| Token counting | `api/anthropic_api.py`: `/v1/messages/count_tokens` → `{"input_tokens": N}`; `model: "auto"` counts against the decision model | new route |
 | Config key | `services/decisions/__init__.py` (`get_decisions_config`: `auto_model`, defaulting to `default_model`) — **no migration** (`app_config` is key/value) | one line + save path |
 | Settings controller | `dashboard/routes.py` (`set_decisions`), `templates/admin/settings.html` | edit, same pattern as `default_model` |
 | Docs | `docs/decisions-api.md`, `docs/index.md`, in-app `/documentation` | edit |
@@ -509,10 +551,15 @@ place" property the decisions API was built with.
 
 ## 7. Open questions for review
 
-1. **Should `auto` also work on `/v1/chat/completions`?** The design says no
-   (§1) — OpenAI clients have aliases for pinning intent. If the answer is
-   yes, the trigger and the state render are shared, but the reserved-id
-   surface doubles and the OpenAI error shapes need their own table.
+1. **Should `auto` also work on `/v1/chat/completions`?** **Yes — built.** The
+   trigger and the state render are shared with `/v1/messages`; an OpenAI
+   client that names `"auto"` gets the same conversation-stable routing. The
+   reserved-id surface does *not* double: the OpenAI surface has no
+   Claude-Code-style picker, so there is no reversible id to decode, and the
+   OpenAI error shapes are handled by `_auto_error` (the decision leg's status
+   is already the right HTTP code; it is only given the OpenAI error body). The
+   Responses API is not wired yet — a caller that wants auto on that surface
+   pins a model.
 2. **Should the decision be a `score` over "capability fit" instead of a
    `choice` over model names?** A `choice` is directly interpretable (the
    winner is the answer) and needs no mapping layer; a `score` over

@@ -240,9 +240,9 @@
                                     <div class="form-text">Answers <code>jev-latest</code>, <code>jev-preview</code> and requests that name no model. A vLLM model or an upstream name.</div>
                                 </div>
                                 <div class="mb-3">
-                                    <label for="decisions_auto_model" class="form-label">Auto model (for <code>/v1/messages</code> auto mode)</label>
+                                    <label for="decisions_auto_model" class="form-label">Auto model (for auto mode)</label>
                                     <input type="text" class="form-control" id="decisions_auto_model" name="decisions_auto_model" value="{{ decisions_auto_model }}" placeholder="defaults to the default model">
-                                    <div class="form-text">The decision model that answers <code>"model": "auto"</code> requests on the Anthropic Messages endpoint: it picks which catalog model answers the conversation. Must be one of the models above. Leave empty to use the default model.</div>
+                                    <div class="form-text">The decision model that answers <code>"model": "auto"</code> requests on <code>/v1/messages</code> and <code>/v1/chat/completions</code>: it picks which catalog model answers the conversation. Must be one of the models above. Leave empty to use the default model.</div>
                                 </div>
                                 <div class="mb-3">
                                     <label for="decisions_allowed_models" class="form-label">vLLM models (comma-separated)</label>

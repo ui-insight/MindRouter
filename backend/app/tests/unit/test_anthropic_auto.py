@@ -43,6 +43,9 @@ from backend.app.services.decisions import DecisionOutcome
 from backend.app.services.decisions import auto
 from backend.app.services.decisions.auto import (
     AutoModelError,
+    _collect_images,
+    _first_user_message,
+    _sticky_key,
     candidate_models,
     decide_auto_model,
     render_conversation,
@@ -376,6 +379,334 @@ class TestDecisionLeg:
         assert decision.backend_name == "systemone_upstream"
         assert decision.probability == 0.9
         assert crud.create_request.call_args.kwargs["model"] == "laya"
+
+
+# ---------------------------------------------------------------------------
+# 3b. conversation stickiness and images
+# ---------------------------------------------------------------------------
+
+def _user_msg(text):
+    return MagicMock(role=MagicMock(value="user"), content=text)
+
+
+def _img_b64(color="red"):
+    """A real 1x1 PNG as a data URL, so normalize_images accepts it."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1, 1), color).save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def _img_msg(data_url, color="red"):
+    from backend.app.core.canonical_schemas import ImageBase64Content, TextContent
+
+    b64 = data_url.split("base64,", 1)[1]
+    return MagicMock(role=MagicMock(value="user"),
+                     content=[TextContent(text="what is this"), ImageBase64Content(data=b64)])
+
+
+class TestStickyKey:
+    def test_same_first_user_message_gives_the_same_key(self):
+        msgs = [_user_msg("summarize this repo"), _user_msg("now in French")]
+        k1 = _sticky_key(2, "qwen/qwen3.8-27b", ["qwen/qwen3.8-27b", "llama3.2"], msgs)
+        # A later turn carries the same first user message.
+        k2 = _sticky_key(2, "qwen/qwen3.8-27b", ["qwen/qwen3.8-27b", "llama3.2"], msgs + [_user_msg("more")])
+        assert k1 is not None and k1 == k2
+
+    def test_a_different_conversation_gets_a_different_key(self):
+        a = _sticky_key(2, "qwen/qwen3.8-27b", ["qwen/qwen3.8-27b", "llama3.2"], [_user_msg("hello")])
+        b = _sticky_key(2, "qwen/qwen3.8-27b", ["qwen/qwen3.8-27b", "llama3.2"], [_user_msg("goodbye")])
+        assert a != b
+
+    def test_a_different_api_key_gets_a_different_key(self):
+        msgs = [_user_msg("hello")]
+        a = _sticky_key(2, "qwen/qwen3.8-27b", ["qwen/qwen3.8-27b", "llama3.2"], msgs)
+        b = _sticky_key(3, "qwen/qwen3.8-27b", ["qwen/qwen3.8-27b", "llama3.2"], msgs)
+        assert a != b
+
+    def test_a_changed_candidate_set_invalidates_the_key(self):
+        msgs = [_user_msg("hello")]
+        a = _sticky_key(2, "qwen/qwen3.8-27b", ["qwen/qwen3.8-27b", "llama3.2"], msgs)
+        b = _sticky_key(2, "qwen/qwen3.8-27b", ["qwen/qwen3.8-27b"], msgs)
+        assert a != b
+
+    def test_candidate_order_does_not_matter(self):
+        msgs = [_user_msg("hello")]
+        a = _sticky_key(2, "qwen/qwen3.8-27b", ["qwen/qwen3.8-27b", "llama3.2"], msgs)
+        b = _sticky_key(2, "qwen/qwen3.8-27b", ["llama3.2", "qwen/qwen3.8-27b"], msgs)
+        assert a == b
+
+    def test_no_user_message_is_none(self):
+        # An all-system or all-tool-result conversation cannot be keyed.
+        assert _sticky_key(2, "m", ["a", "b"], [MagicMock(role=MagicMock(value="system"), content="x")]) is None
+
+    def test_first_user_message_skips_a_leading_empty(self):
+        msgs = [MagicMock(role=MagicMock(value="user"), content=""), _user_msg("real question")]
+        assert _first_user_message(msgs) == "real question"
+
+
+class TestStickyDecision:
+    async def test_a_remembered_winner_is_reused_without_deciding(self):
+        with patch("backend.app.core.redis_client.get_auto_decision",
+                   AsyncMock(return_value="llama3.2")), \
+             patch("backend.app.core.redis_client.set_auto_decision", AsyncMock()) as setter:
+            decision, (backend, crud, _, _) = await _decide()
+        assert decision.model == "llama3.2"
+        assert decision.backend_name == "auto_sticky"
+        assert decision.extras == {"reused": True}
+        backend.decide.assert_not_awaited()      # no decision model called
+        crud.create_request.assert_not_awaited()  # no audit row, no quota
+        setter.assert_not_awaited()               # nothing new to remember
+
+    async def test_a_fresh_winner_is_remembered(self):
+        with patch("backend.app.core.redis_client.get_auto_decision", AsyncMock(return_value=None)), \
+             patch("backend.app.core.redis_client.set_auto_decision", AsyncMock()) as setter:
+            decision, _ = await _decide(outcome=_outcome(answer="llama3.2"))
+        assert decision.model == "llama3.2"
+        setter.assert_awaited_once()
+        assert setter.call_args.args[1] == "llama3.2"
+
+    async def test_a_remembered_winner_outside_the_candidates_is_ignored(self):
+        # The model was removed from the pool: decide fresh, do not answer with it.
+        with patch("backend.app.core.redis_client.get_auto_decision",
+                   AsyncMock(return_value="gpt-oss-120b")), \
+             patch("backend.app.core.redis_client.set_auto_decision", AsyncMock()):
+            decision, (backend, _, _, _) = await _decide()
+        assert decision.backend_name != "auto_sticky"
+        backend.decide.assert_awaited_once()
+
+    async def test_a_redis_outage_decides_fresh(self):
+        # get_auto_decision returns None on an outage; the decision proceeds.
+        with patch("backend.app.core.redis_client.get_auto_decision", AsyncMock(return_value=None)), \
+             patch("backend.app.core.redis_client.set_auto_decision", AsyncMock()):
+            decision, (backend, _, _, _) = await _decide(outcome=_outcome(answer="llama3.2"))
+        assert decision.model == "llama3.2"
+        backend.decide.assert_awaited_once()
+
+    async def test_a_failed_decision_is_not_remembered(self):
+        # Only a winner is cached; a 502 must not pin a conversation to garbage.
+        with patch("backend.app.core.redis_client.get_auto_decision", AsyncMock(return_value=None)), \
+             patch("backend.app.core.redis_client.set_auto_decision", AsyncMock()) as setter:
+            with pytest.raises(AutoModelError):
+                await _decide(decide=Exception("boom"))
+        setter.assert_not_awaited()
+
+
+class TestImageCollection:
+    def test_a_base64_image_is_collected_as_a_data_url(self):
+        data_url = _img_b64()
+        out = _collect_images([_img_msg(data_url)], limit=4)
+        assert out == [data_url]
+
+    def test_an_anthropic_style_image_block_is_collected(self):
+        # A dict content block as the Anthropic translator emits it.
+        import base64
+        import io
+
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (1, 1), "blue").save(buf, format="PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode()
+        msg = {"role": "user", "content": [
+            {"type": "text", "text": "look"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
+        ]}
+        out = _collect_images([msg], limit=4)
+        assert len(out) == 1 and out[0].startswith("data:image/png;base64,")
+
+    def test_the_newest_images_come_first_and_are_capped(self):
+        msgs = [_img_msg(_img_b64("red")), _img_msg(_img_b64("green")), _img_msg(_img_b64("blue"))]
+        out = _collect_images(msgs, limit=2)
+        assert len(out) == 2
+
+    def test_no_images_is_an_empty_list(self):
+        assert _collect_images([_user_msg("plain text")], limit=4) == []
+
+    def test_an_unreadable_image_falls_back_to_no_images(self):
+        # A data URL that is not a real image: the decision runs on text alone.
+        msg = MagicMock(role=MagicMock(value="user"), content=[
+            MagicMock(type="image_base64", data="not-an-image", media_type="image/png"),
+        ])
+        assert _collect_images([msg], limit=4) == []
+
+
+# ---------------------------------------------------------------------------
+# 3c. /v1/messages/count_tokens
+# ---------------------------------------------------------------------------
+
+class TestCountTokens:
+    """The Anthropic counting endpoint: {"input_tokens": N}, no generation.
+    The handler is called directly with the registry, service and decisions
+    config patched — it is a route, but its shape is what matters here."""
+
+    @staticmethod
+    async def _call(body, *, count=42, available_model="qwen/qwen3.8-27b",
+                    auto_model=None, cfg_enabled=True):
+        from backend.app.api import anthropic_api
+        from backend.app.api.model_availability import AVAILABLE
+
+        reg = MagicMock()
+        reg.resolve_alias = MagicMock(side_effect=lambda m: (m, None))
+        reg.get_backends_with_model = AsyncMock(return_value=[MagicMock(id=1, engine=None)])
+
+        service = MagicMock()
+        service._check_quota = AsyncMock()
+        service._count_input_tokens = AsyncMock(return_value=(count, False))
+
+        cfg = {"enabled": cfg_enabled, "auto_model": auto_model, "default_model": "qwen/qwen3.8-27b"}
+
+        request = MagicMock()
+        request.json = AsyncMock(return_value=body)
+
+        with (
+            patch.object(anthropic_api, "get_registry", return_value=reg),
+            patch.object(anthropic_api, "model_availability", AsyncMock(return_value=AVAILABLE)),
+            patch.object(anthropic_api, "InferenceService", return_value=service),
+            patch.object(anthropic_api, "get_decisions_config", AsyncMock(return_value=cfg)),
+            patch.object(anthropic_api, "prefilter_reasoning_history", AsyncMock()),
+            patch.object(anthropic_api, "count_request_text_chars", MagicMock(return_value=10)),
+            patch.object(anthropic_api, "get_settings", MagicMock(return_value=MagicMock(tokenize_max_input_chars=2_000_000))),
+        ):
+            result = await anthropic_api.count_tokens(
+                request, db=MagicMock(), auth=(MagicMock(id=1), MagicMock(id=2)),
+            )
+        return result, service, reg
+
+    async def test_returns_the_anthropic_shape(self):
+        result, _, _ = await self._call(
+            {"model": "qwen/qwen3.8-27b", "messages": [{"role": "user", "content": "hi"}]}, count=99)
+        assert result == {"input_tokens": 99}
+
+    async def test_auto_counts_against_the_decision_model(self):
+        # model: "auto" is counted against the configured auto_model, not
+        # resolved to a winner (the winner is not known until generation).
+        result, service, reg = await self._call(
+            {"model": "auto", "messages": [{"role": "user", "content": "hi"}]},
+            auto_model="qwen/qwen3.8-27b")
+        assert result == {"input_tokens": 42}
+        counted_model = service._count_input_tokens.call_args.args[0].model
+        assert counted_model == "qwen/qwen3.8-27b"
+
+    async def test_auto_falls_back_to_the_default_model(self):
+        _, service, _ = await self._call(
+            {"model": "auto", "messages": [{"role": "user", "content": "hi"}]},
+            auto_model=None)
+        counted_model = service._count_input_tokens.call_args.args[0].model
+        assert counted_model == "qwen/qwen3.8-27b"
+
+    async def test_invalid_json_is_400(self):
+        from backend.app.api import anthropic_api
+
+        request = MagicMock()
+        request.json = AsyncMock(side_effect=ValueError("bad"))
+        with pytest.raises(HTTPException) as e:
+            await anthropic_api.count_tokens(
+                request, db=MagicMock(), auth=(MagicMock(id=1), MagicMock(id=2)))
+        assert e.value.status_code == 400
+
+    async def test_unavailable_model_is_503(self):
+        from backend.app.api import anthropic_api
+        from backend.app.api.model_availability import UNAVAILABLE
+
+        reg = MagicMock()
+        reg.resolve_alias = MagicMock(side_effect=lambda m: (m, None))
+        request = MagicMock()
+        request.json = AsyncMock(return_value={
+            "model": "qwen/qwen3.8-27b", "messages": [{"role": "user", "content": "hi"}]})
+        with (
+            patch.object(anthropic_api, "get_registry", return_value=reg),
+            patch.object(anthropic_api, "model_availability", AsyncMock(return_value=UNAVAILABLE)),
+        ):
+            from fastapi.responses import JSONResponse
+
+            result = await anthropic_api.count_tokens(
+                request, db=MagicMock(), auth=(MagicMock(id=1), MagicMock(id=2)))
+        # _anthropic_error returns a JSONResponse with the Anthropic error body.
+        assert isinstance(result, JSONResponse)
+        assert result.status_code == 503
+
+
+# ---------------------------------------------------------------------------
+# 3d. auto on the OpenAI surface (/v1/chat/completions)
+# ---------------------------------------------------------------------------
+
+class TestOpenAISurfaceAuto:
+    """"auto" on /v1/chat/completions routes through the same decision leg as
+    /v1/messages. The handler is called directly with the translator, registry,
+    service and decision leg patched."""
+
+    @staticmethod
+    async def _call(model="auto", *, decision=None, decide_exc=None, available=True):
+        from backend.app.api import v1_openai
+        from backend.app.api.model_availability import AVAILABLE, UNAVAILABLE
+
+        # The handler reads canonical.model and canonical.messages; a mock is
+        # enough (CanonicalChatRequest would validate the message shape).
+        canonical = MagicMock()
+        canonical.model = model
+        canonical.stream = False
+        canonical.messages = [MagicMock(role=MagicMock(value="user"), content="hi")]
+        request = MagicMock()
+        request.json = AsyncMock(return_value={"model": model, "messages": [
+            {"role": "user", "content": "hi"}]})
+
+        reg = MagicMock()
+        reg.resolve_alias = MagicMock(side_effect=lambda m: (m, None))
+        service = MagicMock()
+        service.enforce_prompt_dlp = AsyncMock()
+        service.chat_completion = AsyncMock(return_value={"ok": True})
+
+        with (
+            patch.object(v1_openai, "OpenAIInTranslator") as translator,
+            patch.object(v1_openai, "get_registry", return_value=reg),
+            patch.object(v1_openai, "model_availability",
+                         AsyncMock(return_value=AVAILABLE if available else UNAVAILABLE)),
+            patch.object(v1_openai, "InferenceService", return_value=service),
+            patch.object(v1_openai, "decide_auto_model",
+                         AsyncMock(side_effect=decide_exc) if decide_exc else
+                         AsyncMock(return_value=decision)) as decide,
+        ):
+            translator.translate_chat_request = MagicMock(return_value=canonical)
+            result = await v1_openai.chat_completions(
+                request, db=MagicMock(), auth=(MagicMock(id=1), MagicMock(id=2)))
+        return result, canonical, decide, service
+
+    async def test_auto_routes_to_the_decision_winner(self):
+        from backend.app.services.decisions.auto import AutoDecision
+
+        decision = AutoDecision(model="llama3.2", backend_name="vllm_logprobs",
+                                probability=0.7, decision_id="1")
+        _, canonical, decide, service = await self._call(decision=decision)
+        decide.assert_awaited_once()
+        assert decide.call_args.kwargs["endpoint"] == "/v1/chat/completions"
+        assert canonical.model == "llama3.2"          # the winner answers
+        service.chat_completion.assert_awaited_once()
+
+    async def test_a_non_auto_model_never_runs_the_decision(self):
+        _, canonical, decide, _ = await self._call(model="qwen/qwen3.8-27b")
+        decide.assert_not_awaited()
+        assert canonical.model == "qwen/qwen3.8-27b"
+
+    async def test_an_auto_error_is_reshaped_into_the_openai_envelope(self):
+        from backend.app.services.decisions.auto import AutoModelError
+
+        with pytest.raises(HTTPException) as e:
+            await self._call(decide_exc=AutoModelError(404, "Auto mode is not enabled"))
+        assert e.value.status_code == 404
+        assert e.value.detail["error"]["code"] == "model_not_found"
+
+    async def test_an_auto_503_carries_retry_after(self):
+        from backend.app.services.decisions.auto import AutoModelError
+
+        with pytest.raises(HTTPException) as e:
+            await self._call(decide_exc=AutoModelError(503, "busy", {"Retry-After": "30"}))
+        assert e.value.status_code == 503
+        assert e.value.headers.get("Retry-After") == "30"
 
 
 # ---------------------------------------------------------------------------

@@ -46,6 +46,7 @@ from backend.app.db.models import ApiKey, BackendEngine, Modality, RequestStatus
 from backend.app.db.session import get_async_db
 from backend.app.logging_config import bind_request_context, get_logger
 from backend.app.services.image_policy import CATEGORY_OK
+from backend.app.services.decisions import AUTO_MODEL_ID, decide_auto_model
 from backend.app.services.inference import (
     InferenceService,
     apply_reasoning_history_policy,
@@ -56,6 +57,25 @@ from backend.app.settings import get_settings
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/v1", tags=["openai"])
+
+
+def _auto_error(e) -> Tuple[int, Dict[str, Any], Optional[Dict[str, str]]]:
+    """An AutoModelError from the decision leg, reshaped into the OpenAI error
+    envelope. The decision leg's status is already the right HTTP code; here it
+    is only given the OpenAI error body. A Retry-After from the leg (503s) is
+    carried through."""
+    headers = dict(e.headers) if e.headers else None
+    if e.status_code == 503:
+        code = "model_unavailable"
+        etype = "service_unavailable"
+    else:
+        code = "model_not_found" if e.status_code == 404 else "invalid_request_error"
+        etype = "invalid_request_error" if e.status_code in (400, 422) else "api_error"
+    return (
+        e.status_code,
+        {"error": {"message": e.detail, "type": etype, "code": code}},
+        headers,
+    )
 
 
 @router.post("/chat/completions")
@@ -100,6 +120,32 @@ async def chat_completions(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid request format: {str(e)}",
         )
+
+    # Auto mode: a decision model picks which catalog model answers the
+    # conversation (services/decisions/auto.py). The same decision leg that
+    # serves "auto" on /v1/messages runs here — enabled gate, candidates,
+    # availability, quota, audit row, DLP, fallbacks — and its winner becomes
+    # canonical.model for the normal inference path below. A caller that names
+    # "auto" on the OpenAI surface gets the same conversation-stable routing.
+    if canonical.model == AUTO_MODEL_ID:
+        try:
+            decision = await decide_auto_model(
+                db,
+                user=user,
+                api_key=api_key,
+                request=request,
+                messages=canonical.messages,
+                system=None,
+                endpoint="/v1/chat/completions",
+            )
+        except Exception as e:
+            from backend.app.services.decisions.auto import AutoModelError
+
+            if not isinstance(e, AutoModelError):
+                raise
+            _code, _detail, _headers = _auto_error(e)
+            raise HTTPException(status_code=_code, detail=_detail, headers=_headers)
+        canonical.model = decision.model
 
     # Early model validation — reject unknown models before queuing
     registry = get_registry()

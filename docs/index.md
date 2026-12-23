@@ -38,7 +38,7 @@ the in-app [`/documentation`](#api-reference) page):
 - [Voice (TTS / STT)](voice-api.md) — `/v1/audio/speech`, `/v1/audio/transcriptions`
 - [Media studio integration guide](media-studio-integration.md) — end-to-end recipe: images → video keyframes → clips → stitch → narration (for building a storyboarding / ad-mockup app)
 - [Decisions API / System One (experimental)](decisions-api.md) — `/v1/systemone` (alias `/v1/decisions`): TypeSafe's System One wire format (Jev) for typed `noul` / `choice` / `score` decisions with probabilities; `model` selects letter scoring on a vLLM model or an upstream decision server such as Laya
-- [Anthropic auto mode & model discovery](anthropic-auto-design.md) — `"model": "auto"` on `/v1/messages` (a decision model picks the answering model, reusing the System One engine), the Anthropic-shaped `/anthropic/v1/models` list, the Claude Code `/model` picker view (`claude-router-<hex>` ids so non-Claude models appear), and the `decisions.auto_model` setting. Design and implementation notes
+- [Anthropic auto mode & model discovery](anthropic-auto-design.md) — `"model": "auto"` on `/v1/messages` and `/v1/chat/completions` (a decision model picks the answering model, reusing the System One engine; conversation-stable via a Redis decision cache, with the conversation's images shown to the decision model), `/v1/messages/count_tokens`, the Anthropic-shaped `/anthropic/v1/models` list, the Claude Code `/model` picker view (`claude-router-<hex>` ids so non-Claude models appear), and the `decisions.auto_model` setting. Design and implementation notes
 - [Extraction API / System One: Extract](extract-api.md) — `/v1/systemone/extract` (alias `/v1/extract`): Cloudflare Clairic's wire format for typed values (text, numbers, dates, lists, estimates, forecasts) from text, JSON, images and PDFs, each with a confidence and a null probability; DLP under the site policy
 
 ### Operator / admin guides
@@ -686,6 +686,7 @@ This endpoint accepts and returns data in the Anthropic Messages API format. Ant
 |--------|------|------|-------------|
 | POST | `/anthropic/v1/messages` | API Key | Anthropic Messages API (streaming and non-streaming). `"model": "auto"` is answered by a decision model that picks which catalog model answers — see [auto mode](#auto-mode) |
 | POST | `/v1/messages` | API Key | Same handler, also mounted at the OpenAI base path for clients that append `/v1/messages` to a bare host |
+| POST | `/v1/messages/count_tokens` | API Key | Count a messages request's input tokens (`{"input_tokens": N}`), no generation; also `/anthropic/v1/messages/count_tokens`. `"model": "auto"` is counted against the decision model |
 | GET | `/anthropic/v1/models` | API Key | Model list at the Anthropic base path, in Anthropic's list shape (`{data: [{name, …}]}`), projected from `/v1/models`; includes `auto` when auto mode is enabled |
 
 #### Messages
@@ -764,18 +765,22 @@ message = client.messages.create(
 
 #### Auto mode
 
-`"model": "auto"` on either messages path is answered by a decision model
-first (the System One engine, `decisions.auto_model`, defaulting to
-`decisions.default_model`): the conversation is rendered into one state, the
-decision model answers one `choice` question over the candidate chat models
+`"model": "auto"` on either messages path (or `/v1/chat/completions`) is
+answered by a decision model first (the System One engine,
+`decisions.auto_model`, defaulting to `decisions.default_model`): the
+conversation is rendered into one state, the decision model answers one
+`choice` question over the candidate chat models
 (`decisions.allowed_models` ∪ `decisions.upstreams`, chat-capable only, at
 most 20), and the winner answers the conversation. The response's `model`
 names the winner, and the `x-mindrouter-decision` header carries it with its
 probability and the deciding backend; streaming carries no new SSE events
-(`message_start.model` names the winner). Off unless `decisions.enabled`
-(404 when off). The decision is metered and audited like a `/v1/systemone`
-request; the chat completion is charged once through the normal path,
-including the paid-model gate. Full design and limits:
+(`message_start.model` names the winner). The decision is conversation-stable:
+made once on the first turn that carries a user message and remembered
+(Redis, 6 h), so later turns reuse it; the conversation's newest base64 images
+are shown to the decision model when it can take them. Off unless
+`decisions.enabled` (404 when off). The decision is metered and audited like a
+`/v1/systemone` request; the chat completion is charged once through the
+normal path, including the paid-model gate. Full design and limits:
 [anthropic-auto-design.md](anthropic-auto-design.md).
 
 #### Claude Code model picker
