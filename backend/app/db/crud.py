@@ -3348,10 +3348,22 @@ async def review_service_key_request(
     reviewer_id: int,
     approved: bool,
     review_notes: Optional[str] = None,
+    allow_ghost_creation: bool = False,
+    forwarded_allowed_ips: Optional[str] = None,
+    forwarded_allowed_domains: Optional[str] = None,
 ) -> Optional[ServiceKeyRequest]:
     """Approve or deny a service key request.
 
-    If approved, promotes the associated API key to service status.
+    If approved, promotes the associated API key to service status and sets the
+    ghost-creation toggle — the whole forwarded-user attribution switch for the
+    key (on: the email header is read and the request attributed to that user;
+    off: the header is ignored and the request lands on the key's owner).
+
+    The two allowlists (migration 097) narrow the toggle-ON path: comma-separated
+    CIDRs the header may be honoured from, and comma-separated email domain
+    suffixes. Both are mandatory while allow_ghost_creation is on — the
+    approval handler refuses to persist a key missing either; auth.py
+    refuses 403 at request time for any key that somehow has one unset.
     """
     result = await db.execute(
         select(ServiceKeyRequest)
@@ -3377,6 +3389,13 @@ async def review_service_key_request(
         key.promoted_at = datetime.now(timezone.utc)
         key.promoted_by = reviewer_id
         key.expires_at = None  # Service keys never expire
+        # Ghost-creation toggle: the attribution switch for this service key.
+        key.allow_ghost_creation = bool(allow_ghost_creation)
+        # Attribution allowlists (migration 097): mandatory while
+        # allow_ghost_creation is on — auth.py refuses 403 when either is
+        # unset, and the approval handler refuses to persist such a key.
+        key.forwarded_allowed_ips = forwarded_allowed_ips.strip() or None
+        key.forwarded_allowed_domains = forwarded_allowed_domains.strip() or None
 
     await db.flush()
     return req

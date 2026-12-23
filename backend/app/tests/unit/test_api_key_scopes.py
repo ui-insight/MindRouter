@@ -184,7 +184,12 @@ class TestInferenceScopeIsEnforced:
     def test_the_shared_inference_dependency_demands_the_scope(self):
         src = self._auth_src()
         i = src.index("async def authenticate_request(")
-        block = src[i:i + 1800]
+        # 3000 chars: the docstring documents the signed-identity and ghost
+        # controls (Vuln 1 follow-up), which pushed the scope check past the
+        # old 1800 window. The migration-097 allowlist doc pushed it past
+        # 3000, so the bound is now the next function: the assertion stays
+        # inside authenticate_request either way.
+        block = src[i:src.index("async def require_role(", i)]
         assert "_deny_unscoped(api_key, SCOPE_INFERENCE)" in block, (
             "authenticate_request must require the inference scope — it is the "
             "one dependency every inference endpoint shares"

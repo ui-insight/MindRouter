@@ -1741,9 +1741,24 @@ async def approve_service_key_request(
     request: Request,
     request_id: int,
     review_notes: str = Form(""),
+    allow_ghost_creation: str = Form(""),
+    forwarded_allowed_ips: str = Form(""),
+    forwarded_allowed_domains: str = Form(""),
     db: AsyncSession = Depends(get_async_db),
 ):
-    """Approve a service key request."""
+    """Approve a service key request.
+
+    Promotes the key and sets the ghost-creation toggle — the whole
+    forwarded-user attribution switch for the key. With the toggle on, the
+    X-OpenWebUI-User-Email header is read and the request attributed to that
+    user (existing account, or a ghost minted for an unseen email); with it
+    off, the header is ignored and the request lands on the key's owner.
+
+    Both allowlists are mandatory while the toggle is on: the handler
+    refuses to persist a key missing either, and auth.py refuses 403 at
+    request time for any key that somehow has one unset. The fields are
+    only optional when the toggle is off, where the header is ignored.
+    """
     user_id = get_session_user_id(request)
     if not user_id:
         return RedirectResponse(url="/login", status_code=302)
@@ -1752,20 +1767,41 @@ async def approve_service_key_request(
     if not user or (not user.group or not user.group.is_admin):
         return RedirectResponse(url="/dashboard", status_code=302)
 
+    # Attribution is impersonation: with the toggle on, both allowlists are
+    # mandatory. Refuse the approval rather than persist a key whose header
+    # is honoured from any address for any domain — the runtime check
+    # (auth.py) would 403 every request, but a silently-broken approval
+    # should never reach the database. The fields are optional only when
+    # the toggle is off, where the header is ignored anyway.
+    if allow_ghost_creation == "on" and (
+        not forwarded_allowed_ips.strip() or not forwarded_allowed_domains.strip()
+    ):
+        return RedirectResponse(
+            url="/admin/requests?error=Forwarded-user+attribution+requires+both+source+IPs+and+email+domains",
+            status_code=302,
+        )
+
     await crud.review_service_key_request(
         db=db,
         request_id=request_id,
         reviewer_id=user_id,
         approved=True,
         review_notes=review_notes.strip() or None,
+        allow_ghost_creation=(allow_ghost_creation == "on"),
+        forwarded_allowed_ips=forwarded_allowed_ips.strip() or None,
+        forwarded_allowed_domains=forwarded_allowed_domains.strip() or None,
     )
     await crud.log_admin_action(
         db, user_id=user_id, action="service_key.approve",
         entity_type="service_key_request", entity_id=str(request_id),
+        detail=(
+            f"allow_ghost_creation={allow_ghost_creation == 'on'} "
+            f"forwarded_allowed_ips={forwarded_allowed_ips.strip() or '(none)'} "
+            f"forwarded_allowed_domains={forwarded_allowed_domains.strip() or '(none)'}"
+        ),
         ip_address=get_client_ip(request),
     )
     await db.commit()
-
     return RedirectResponse(url="/admin/requests", status_code=302)
 
 
