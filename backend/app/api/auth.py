@@ -170,6 +170,18 @@ async def authenticate_request(
       * toggle OFF — the email header is IGNORED entirely: the request is
         attributed to the key's owner, as if no forwarded identity were present.
 
+    Two per-key allowlists (migration 097, set by the admin at approval time)
+    narrow the toggle-ON path. Both are MANDATORY while the toggle is on:
+    a key with either one unset is refused 403 before any header is read,
+    and the approval handler refuses to persist such a key. They are
+    only meaningful with the toggle on; with it off the header is ignored.
+
+      * ``forwarded_allowed_ips`` — CIDRs the header may be honoured from;
+        a request from outside the list is refused 403.
+      * ``forwarded_allowed_domains`` — email domain suffixes; a suffix
+        matches the domain and every subdomain. A forwarded email outside
+        the list is refused 403.
+
     The email header is NOT authenticated — it rides in a plain header the key
     holder can set to any address. That is the accepted trade for the
     trusted-app path: the service-key promotion IS the trust decision (the
@@ -195,8 +207,12 @@ async def authenticate_request(
     if not getattr(api_key, "is_service", False):
         return user, api_key
 
+    from backend.app.core.client_ip import get_client_ip
     from backend.app.security.forwarded_user import (
+        email_domain_allowed,
         get_forwarded_email,
+        ip_in_allowlist,
+        parse_csv,
         resolve_forwarded_user,
     )
 
@@ -205,11 +221,66 @@ async def authenticate_request(
     if not bool(getattr(api_key, "allow_ghost_creation", False)):
         return user, api_key
 
+    # Attribution is impersonation: a key holder who can name any account
+    # becomes that account for the request. Both allowlists (migration 097)
+    # are therefore MANDATORY while the toggle is on — a key approved with
+    # either one unset has a misconfigured trust boundary, and failing open
+    # would hand the header back to anyone who holds the key. Refuse 403
+    # before any header is read, so a missing list can never be masked by
+    # an absent or malformed header.
+    allowed_ips = parse_csv(getattr(api_key, "forwarded_allowed_ips", None))
+    allowed_domains = parse_csv(getattr(api_key, "forwarded_allowed_domains", None))
+    if not allowed_ips or not allowed_domains:
+        logger.warning(
+            "forwarded_user_allowlists_missing",
+            path=request.url.path,
+            key_id=api_key.id,
+            has_ips=bool(allowed_ips),
+            has_domains=bool(allowed_domains),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This service key has no forwarded-user allowlists configured",
+        )
+
+    # Source-IP allowlist: the header may be honoured only from these
+    # addresses. This is the check that turns a leaked key into a
+    # non-issue for attribution — the caller must also be the app. An
+    # unresolvable client IP fails closed (403), never open.
+    if not ip_in_allowlist(get_client_ip(request), allowed_ips):
+        logger.warning(
+            "forwarded_user_ip_refused",
+            path=request.url.path,
+            key_id=api_key.id,
+            client_ip=get_client_ip(request),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This service key does not attribute from this source address",
+        )
+
     email = get_forwarded_email(request.headers)
     if not email:
         # A service key with the toggle on but no forwarded identity: attribute
         # to the key's owner, as before.
         return user, api_key
+
+    # Email-domain allowlist: only these domain suffixes may be named. A
+    # suffix matches the domain and every subdomain, so "montana.edu"
+    # covers "student.montana.edu" and "msu.montana.edu". Outside the list
+    # the request is refused, so the key cannot attribute to (or mint
+    # ghosts for) accounts outside the institution.
+    if not email_domain_allowed(email, allowed_domains):
+        logger.warning(
+            "forwarded_user_domain_refused",
+            path=request.url.path,
+            key_id=api_key.id,
+            email=email,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="The forwarded email is outside this key's allowed domains",
+        )
 
     # Ghost creation is part of the same toggle: with attribution ON, an unseen
     # email mints a ghost; an existing account is used as-is.

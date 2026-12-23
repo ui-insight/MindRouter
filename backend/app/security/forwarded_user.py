@@ -61,9 +61,34 @@ promotion gate plus the toggle is the control, and the static per-key secret
 it required was operational overhead with no proportional benefit. If a
 deployment ever needs cryptographic proof of the key holder, that is the
 point to reintroduce it — not before.
+
+TWO FURTHER CONTROLS ON TOP OF THE GATE — per-key allowlists
+(migration 097), set by the admin at approval time. Both are
+MANDATORY while the toggle is on: a key with either list unset is
+refused 403 at request time and refused at approval time, because
+attribution is impersonation and an unset list would make the header
+honest from any address for any domain. The helpers below still
+return True for an empty list — that is the pure-function contract —
+but auth.py never calls them with an empty list: it checks
+presence first and fails closed.
+
+  * ``api_keys.forwarded_allowed_ips`` — CIDR ranges the email header
+    may be honoured from. A request from outside the list is refused
+    403, so a leaked service key alone is not enough to name an
+    account: the caller must also be on the app's address(es).
+  * ``api_keys.forwarded_allowed_domains`` — email domain suffixes.
+    A suffix matches the domain and every subdomain, so
+    ``montana.edu`` covers ``student.montana.edu`` and
+    ``msu.montana.edu``. A forwarded email outside the list is refused
+    403, so the key cannot attribute to (or mint ghosts for) accounts
+    outside the institution.
+
+With the toggle off the header is ignored, so the allowlists are
+meaningless and may stay unset.
 """
 
-from typing import Optional, Tuple
+import ipaddress
+from typing import Iterable, Optional, Tuple
 
 from backend.app.logging_config import get_logger
 from backend.app.settings import get_settings
@@ -91,6 +116,69 @@ def get_forwarded_email(headers, header_name: str = FORWARDED_USER_EMAIL_HEADER)
     if not email or "@" not in email or len(email) > 255:
         return None
     return email
+
+
+def parse_csv(value: Optional[str]) -> Tuple[str, ...]:
+    """Split a comma-separated allowlist value, normalizing each entry.
+
+    Returns an empty tuple for NULL/empty — the callers treat that as
+    "no restriction". Entries are lowercased, trimmed, and empties are
+    dropped, so an admin's ``"  Montana.EDU , student.montana.edu "``
+    parses the same as the clean form.
+    """
+    if not value:
+        return ()
+    return tuple(
+        entry.strip().lower() for entry in value.split(",") if entry.strip()
+    )
+
+
+def email_domain_allowed(email: str, allowed_domains: Iterable[str]) -> bool:
+    """True when ``email``'s domain is inside the allowlist.
+
+    A suffix matches the domain itself and every subdomain:
+    ``montana.edu`` allows ``a@montana.edu``, ``a@student.montana.edu``
+    and ``a@msu.montana.edu``, but not ``a@notmontana.edu`` (the suffix
+    must sit on a dot boundary). An empty allowlist allows everything
+    at this level; auth.py requires a non-empty list before calling.
+    """
+    domains = tuple(suffix.strip().lower() for suffix in allowed_domains)
+    if not domains:
+        return True
+    domain = email.rsplit("@", 1)[-1].lower()
+    if not domain:
+        return False
+    return any(domain == suffix or domain.endswith("." + suffix) for suffix in domains)
+
+
+def ip_in_allowlist(ip: Optional[str], allowed_cidrs: Iterable[str]) -> bool:
+    """True when ``ip`` falls inside one of the CIDR allowlist entries.
+
+    An empty allowlist allows every address at this level; auth.py
+    requires a non-empty list before calling. Bare
+    addresses are accepted as host routes (``/32`` or ``/128``). An
+    unparseable entry is skipped rather than failing open or closed —
+    a typo in one range must not silently disable the whole list, and
+    the admin who saved it can see the value in the dashboard. An
+    unparseable ``ip`` (including None) never matches a non-empty list.
+    """
+    cidrs = tuple(allowed_cidrs)
+    if not cidrs:
+        return True
+    if not ip:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip.strip())
+    except ValueError:
+        return False
+    for entry in cidrs:
+        try:
+            network = ipaddress.ip_network(entry.strip(), strict=False)
+        except ValueError:
+            continue
+        if addr.version == network.version and addr in network:
+            return True
+    return False
 
 
 async def resolve_forwarded_user(

@@ -197,6 +197,12 @@
                                     {% else %}
                                     <span class="badge bg-secondary ms-1" title="This service key ignores the email header; requests land on the key's owner">attribution: off</span>
                                     {% endif %}
+                                    {% if sk.forwarded_allowed_ips %}
+                                    <span class="badge bg-info ms-1" title="Attribution source IPs">IPs: {{ sk.forwarded_allowed_ips }}</span>
+                                    {% endif %}
+                                    {% if sk.forwarded_allowed_domains %}
+                                    <span class="badge bg-info ms-1" title="Attribution email domains">Domains: {{ sk.forwarded_allowed_domains }}</span>
+                                    {% endif %}
                                 </div>
                                 <div class="d-flex gap-2">
                                     {% if not is_read_only and sk.status.value == 'active' %}

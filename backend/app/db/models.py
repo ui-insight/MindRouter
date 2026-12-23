@@ -388,6 +388,19 @@ class ApiKey(Base, TimestampMixin):
     allow_ghost_creation: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("0")
     )
+    # Forwarded-user attribution allowlists (migration 097), set by the
+    # admin at approval time alongside the ghost toggle. Both are
+    # comma-separated TEXT and both are MANDATORY while
+    # allow_ghost_creation is on (auth.py refuses 403 when either is
+    # unset; the approval handler refuses to persist such a key):
+    #   * forwarded_allowed_ips — CIDR ranges (bare IPs allowed) from
+    #     which the email header may be honoured; a request from outside
+    #     the list is refused 403.
+    #   * forwarded_allowed_domains — email domain suffixes; a suffix
+    #     matches the domain and every subdomain, so "montana.edu"
+    #     covers "student.montana.edu" and "msu.montana.edu".
+    forwarded_allowed_ips: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    forwarded_allowed_domains: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     # Expiry-reminder watermarks: set when the early/urgent email is sent,
     # cleared on renewal so a renewed key is reminded again next cycle.
     reminder_early_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
