@@ -447,11 +447,22 @@ async def decide_auto_model(
     if not state_text.strip():
         raise AutoModelError(400, "The conversation has no text for the decision model to read")
 
+    # The conversation's images, shown to the decision model when it can take
+    # them (an upstream with ``images: true``, or letter scoring on a vision
+    # replica). When it cannot, _prepare drops them and the decision runs on
+    # the text alone. Collected before the DLP step so the audit row can count
+    # the media the DLP does not scan.
+    from backend.app.services.decisions.images import MAX_IMAGES
+    images = _collect_images(messages, MAX_IMAGES)
+
     # DLP on the caller's own text, under the site's policy (Admin -> DLP),
     # exactly as /v1/systemone screens its state. No Block/Redact severity on
-    # -> no scan; a scanner outage fails open.
+    # -> no scan; a scanner outage fails open. Images cannot be scanned; the
+    # count that goes unscanned is recorded in the audit row, as /v1/systemone
+    # records its dlp_unscanned_media.
     dlp_on = await systemone_dlp.dlp_enabled(db)
     dlp_text = systemone_dlp.decision_text(state_text, None) if dlp_on else ""
+    dlp_unscanned_media = len(images) if dlp_on and images else 0
     dlp_meta: dict | None = None
     screening = await systemone_dlp.screen(db, dlp_text) if dlp_on else None
     if screening is not None and screening.block is not None:
@@ -473,13 +484,6 @@ async def decide_auto_model(
         }
     }
     body = {"state": state_text, "questions": questions}
-
-    # The conversation's images, shown to the decision model when it can take
-    # them (an upstream with ``images: true``, or letter scoring on a vision
-    # replica). When it cannot, _prepare drops them and the decision runs on
-    # the text alone.
-    from backend.app.services.decisions.images import MAX_IMAGES
-    images = _collect_images(messages, MAX_IMAGES)
 
     # Audit capture: the caller's ORIGINAL conversation (before any DLP
     # redaction), under the same policy as /v1/systemone. Built only when a
@@ -522,6 +526,7 @@ async def decide_auto_model(
                 "state_chars": len(state_text),
                 "candidates": len(candidates),
                 "model_requested": requested,
+                **({"dlp_unscanned_media": dlp_unscanned_media} if dlp_unscanned_media else {}),
                 **({"dlp": "redacted"} if dlp_meta else {}),
                 **({"fallback_from": fallback["requested"], "fallback_reason": fallback["reason"]} if fallback else {}),
             },

@@ -263,9 +263,17 @@ async def count_tokens(
 
     # Auto mode: count against the decision model, a representative the caller
     # could be routed to. The winner is not known until generation, and a count
-    # that flips per turn would be useless for budgeting.
+    # that flips per turn would be useless for budgeting. The enabled gate is
+    # the messages path's: with auto mode off, "auto" is a 404 here too —
+    # otherwise this endpoint would probe the decision model's availability on
+    # servers that refuse auto requests.
     if canonical.model == AUTO_MODEL_ID:
         cfg = await get_decisions_config(db)
+        if not cfg.get("enabled"):
+            return _anthropic_error(
+                status.HTTP_404_NOT_FOUND, "not_found_error",
+                "Auto mode is not enabled on this server",
+            )
         canonical.model = cfg.get("auto_model") or cfg.get("default_model")
 
     canonical.model, _ = registry.resolve_alias(canonical.model)

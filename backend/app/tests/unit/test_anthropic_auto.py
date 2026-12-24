@@ -599,6 +599,19 @@ class TestCountTokens:
         counted_model = service._count_input_tokens.call_args.args[0].model
         assert counted_model == "qwen/qwen3.8-27b"
 
+    async def test_auto_is_a_404_when_decisions_are_disabled(self):
+        # The messages path refuses "auto" when auto mode is off; count_tokens
+        # must too — otherwise it would probe the decision model's availability
+        # on servers that never answer auto requests.
+        from fastapi.responses import JSONResponse
+
+        result, service, _ = await self._call(
+            {"model": "auto", "messages": [{"role": "user", "content": "hi"}]},
+            cfg_enabled=False)
+        assert isinstance(result, JSONResponse)
+        assert result.status_code == 404
+        service._count_input_tokens.assert_not_awaited()
+
     async def test_invalid_json_is_400(self):
         from backend.app.api import anthropic_api
 
