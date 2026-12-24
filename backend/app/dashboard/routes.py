@@ -42,6 +42,7 @@ from backend.app.core.quota_budget import (
     budget_source,
     effective_token_budget,
     parse_budget_override,
+    rpm_after_admin_edit,
 )
 from backend.app.db import crud, chat_crud
 from backend.app.db.models import ApiKeyStatus, BackendEngine, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole
@@ -4163,6 +4164,10 @@ async def edit_user(
         return RedirectResponse(url="/dashboard", status_code=302)
 
     try:
+        target = await crud.get_user_by_id(db, user_id)
+        previous_group_id = target.group_id if target else None
+        new_group = await crud.get_group_by_id(db, group_id)
+
         # Update user fields
         await crud.update_user(
             db, user_id,
@@ -4176,9 +4181,17 @@ async def edit_user(
         # Update quota if provided
         quota = await crud.get_user_quota(db, user_id)
         previous_override = quota.token_budget_override if quota else None
+        previous_rpm = quota.rpm_limit if quota else None
         if quota:
-            if rpm_limit is not None:
-                quota.rpm_limit = rpm_limit
+            # The RPM field arrives pre-filled with the current value, so a
+            # group change alone used to keep the old group's RPM.
+            quota.rpm_limit = rpm_after_admin_edit(
+                current_rpm=quota.rpm_limit,
+                previous_group_id=previous_group_id,
+                new_group_id=group_id,
+                new_group_rpm=new_group.rpm_limit if new_group else None,
+                submitted_rpm=rpm_limit,
+            )
             quota.weight_override = int(weight_override) if weight_override and weight_override.strip() else None
             # Blank inherits the group budget (NULL), 0 is unlimited, else the
             # budget in tokens. Validated loudly: a bad value redirects with
@@ -4189,9 +4202,14 @@ async def edit_user(
         await crud.log_admin_action(
             db, user_id=session_user_id, action="user.edit",
             entity_type="user", entity_id=str(user_id),
-            before_value={"token_budget_override": previous_override},
+            before_value={
+                "group_id": previous_group_id,
+                "rpm_limit": previous_rpm,
+                "token_budget_override": previous_override,
+            },
             after_value={
                 "group_id": group_id, "full_name": full_name,
+                "rpm_limit": quota.rpm_limit if quota else None,
                 "token_budget_override": quota.token_budget_override if quota else None,
             },
             ip_address=get_client_ip(request),
