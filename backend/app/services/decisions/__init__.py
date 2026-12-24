@@ -105,6 +105,10 @@ async def get_decisions_config(db) -> dict:
     cfg = {
         "enabled": bool(get("enabled", False)),
         "default_model": get("default_model", DEFAULT_MODEL),
+        # The decision model that answers ``auto`` requests on /v1/messages
+        # (services/decisions/auto.py). Defaults to the default model: a
+        # deployment that runs the decisions API gets auto mode for free.
+        "auto_model": get("auto_model", None),
         # Only models whose chat template and tokenizer this scoring recipe has
         # been validated on. Others are refused, not silently scored.
         "allowed_models": list(get("allowed_models", [DEFAULT_MODEL])),
@@ -128,6 +132,9 @@ async def get_decisions_config(db) -> dict:
     # What answers instead when a model is not working: model name -> model name.
     cfg["fallbacks"] = _checked_setting(
         "fallbacks", parse_fallbacks(get("fallbacks", {}), [*cfg["allowed_models"], *cfg["upstreams"]]))
+    # ``auto`` on /v1/messages: which decision model picks the answering model.
+    # Unset means the default model (the one jev-latest resolves to).
+    cfg["auto_model"] = cfg["auto_model"] or cfg["default_model"]
     return cfg
 
 
@@ -205,6 +212,14 @@ def get_decision_backend() -> DecisionBackend:
     return _backend
 
 
+def decide_auto_model(*args, **kwargs):
+    """Auto mode on /v1/messages: re-exported here so the route imports one
+    name from this package. See ``auto.py``."""
+    from .auto import decide_auto_model as _decide
+
+    return _decide(*args, **kwargs)
+
+
 __all__ = [
     "DecisionBackend",
     "DecisionBackendError",
@@ -213,7 +228,12 @@ __all__ = [
     "DecisionResult",
     "DecisionUsage",
     "DEFAULT_MODEL",
+    "AUTO_MODEL_ID",
     "get_decision_backend",
     "get_upstream_backend",
     "get_decisions_config",
+    "decide_auto_model",
 ]
+
+# The reserved model id that triggers auto mode on /v1/messages.
+AUTO_MODEL_ID = "auto"

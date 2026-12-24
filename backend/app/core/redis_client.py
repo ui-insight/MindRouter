@@ -801,6 +801,46 @@ async def set_affinity(prefix_hash: str, backend_id: int) -> bool:
 
 
 # ------------------------------------------------------------------
+# Auto-mode decision cache (services/decisions/auto.py)
+# ------------------------------------------------------------------
+# One key per conversation-start decision: the winner model for the first
+# user message of a conversation, so later turns reuse it instead of
+# re-deciding. Unlike the affinity hashes these are low-volume (one write
+# per conversation start, not one per routing decision), so they are plain
+# keys with a TTL rather than time-bucketed hashes. A miss (including Redis
+# being down) simply means the caller decides fresh — the cache is an
+# optimization, never a correctness dependency.
+
+_AUTO_DECISION_KEY_PREFIX = "mr:auto:"
+AUTO_DECISION_TTL_SECONDS = 6 * 3600  # a long agent session outlives 30 min
+
+
+async def get_auto_decision(key: str) -> Optional[str]:
+    """The remembered winner for an auto-decision key, or None (miss, or
+    Redis unavailable — both mean "decide fresh")."""
+    if not _available or _redis is None:
+        return None
+    try:
+        return await _redis.get(f"{_AUTO_DECISION_KEY_PREFIX}{key}")
+    except Exception:
+        logger.exception("redis_auto_decision_get_failed")
+        return None
+
+
+async def set_auto_decision(key: str, winner: str, ttl: int = AUTO_DECISION_TTL_SECONDS) -> bool:
+    """Remember the winner for an auto-decision key; False when Redis is
+    unavailable or the write failed (never raises)."""
+    if not _available or _redis is None:
+        return False
+    try:
+        await _redis.set(f"{_AUTO_DECISION_KEY_PREFIX}{key}", winner, ex=ttl)
+        return True
+    except Exception:
+        logger.exception("redis_auto_decision_set_failed")
+        return False
+
+
+# ------------------------------------------------------------------
 # RPM rate limiting (shared across all workers via Redis)
 # ------------------------------------------------------------------
 

@@ -336,11 +336,14 @@ class TestEveryCatalogAppliesTheFilter:
         assert "is_catalog_model" in src, "/api/tags must apply the same filter"
 
     def test_anthropic_models_delegates(self):
-        """It reuses list_models, so it inherits the filter — assert the
+        """It reuses the shared catalog, so it inherits the filter — assert the
         delegation rather than a duplicated filter."""
         src = (_APP / "api" / "anthropic_api.py").read_text()
         i = src.index("async def anthropic_models")
-        assert "list_models" in src[i:i + 600]
+        assert "anthropic_catalog(request, db)" in src[i:i + 1200]
+        models_src = (_APP / "api" / "models_api.py").read_text()
+        j = models_src.index("async def anthropic_catalog")
+        assert "_collect_catalog_models()" in models_src[j:j + 600]
 
     def test_no_other_endpoint_lists_all_backend_models(self):
         """Catch a fourth catalog appearing without the filter."""

@@ -6338,6 +6338,7 @@ async def admin_settings(
             "sampling_policies_json": sampling_policies_json,
             "decisions_enabled": decisions_cfg["enabled"],
             "decisions_default_model": decisions_cfg["default_model"],
+            "decisions_auto_model": decisions_cfg.get("auto_model") or "",
             "decisions_allowed_models": ", ".join(decisions_cfg["allowed_models"]),
             "decisions_upstreams_json": decisions_upstreams_json,
             "decisions_upstream_names": sorted(decisions_cfg["upstreams"]),
@@ -6611,10 +6612,24 @@ async def admin_settings_post(
                     "Decisions default model must be one of the vLLM models or upstream servers"),
                 status_code=302,
             )
+        # Auto mode on /v1/messages: the decision model that picks the
+        # answering model. Unset means the default model (see
+        # services/decisions/__init__.py).
+        auto_model = form.get("decisions_auto_model", "").strip()
+        if auto_model and auto_model not in [*allowed, *upstreams]:
+            return RedirectResponse(
+                url="/admin/settings?error=" + quote_plus(
+                    "Decisions auto model must be one of the vLLM models or upstream servers"),
+                status_code=302,
+            )
         await crud.set_config(db, "decisions.enabled", enabled, description="EXPERIMENTAL System One API on/off")
         await crud.set_config(
             db, "decisions.default_model", default_model,
             description="Model a System One request gets for jev-latest or no model",
+        )
+        await crud.set_config(
+            db, "decisions.auto_model", auto_model or None,
+            description="Decision model that answers auto requests on /v1/messages (empty = the default model)",
         )
         await crud.set_config(
             db, "decisions.allowed_models", allowed,
@@ -6639,7 +6654,8 @@ async def admin_settings_post(
         await crud.log_admin_action(
             db, user_id=user_id, action="settings.set_decisions", entity_type="config",
             # Names only: an upstream entry carries a credential.
-            detail=(f"enabled={enabled} default={default_model} vllm={allowed} upstreams={sorted(upstreams)} "
+            detail=(f"enabled={enabled} default={default_model} auto={auto_model or '(default)'} "
+                    f"vllm={allowed} upstreams={sorted(upstreams)} "
                     f"permutations={tuning['permutations']} temperature={tuning['temperature']} fallbacks={fallbacks}"),
             ip_address=_ip,
         )
