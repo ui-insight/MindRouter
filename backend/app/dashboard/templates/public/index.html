@@ -505,9 +505,10 @@ curl -X POST https://mindrouter.uidaho.edu/v1/ocr \
         <div class="col-lg-6">
             <span class="badge bg-info bg-opacity-10 text-info mb-2 px-3 py-2" style="font-size:0.8rem;"><i class="bi bi-file-earmark-text"></i> Document OCR</span>
             <h3 class="fw-bold mt-2">Optical Character Recognition (OCR)</h3>
-            <p class="text-muted">Convert PDFs, images, and Office documents to structured markdown or JSON using multimodal LLMs. Multi-page documents are automatically chunked with overlapping pages, processed in parallel, and merged deterministically.</p>
+            {% set _office_ocr = office_ocr_available is not defined or office_ocr_available %}
+            <p class="text-muted">Convert PDFs{% if _office_ocr %}, images, and Office documents{% else %} and images{% endif %} to structured markdown or JSON using multimodal LLMs. Multi-page documents are automatically chunked with overlapping pages, processed in parallel, and merged deterministically.</p>
             <ul class="list-unstyled text-muted">
-                <li class="mb-1"><i class="bi bi-check-circle-fill text-success me-2"></i>PDF, PNG, JPEG, WebP, DOCX, PPTX, XLSX support</li>
+                <li class="mb-1"><i class="bi bi-check-circle-fill text-success me-2"></i>{% if _office_ocr %}PDF, PNG, JPEG, WebP, DOCX, PPTX, XLSX support{% else %}PDF, PNG, JPEG, WebP, TIFF, BMP support{% endif %}</li>
                 <li class="mb-1"><i class="bi bi-check-circle-fill text-success me-2"></i>Overlapping chunks with deterministic merge</li>
                 <li class="mb-1"><i class="bi bi-check-circle-fill text-success me-2"></i>Preserves tables, headers, and layout</li>
                 <li class="mb-1"><i class="bi bi-check-circle-fill text-success me-2"></i>Parallel processing for fast throughput</li>

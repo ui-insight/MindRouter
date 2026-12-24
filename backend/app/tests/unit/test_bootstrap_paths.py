@@ -87,12 +87,11 @@ class TestRunMigrations:
         assert any(str(e).split("=")[0] == "RUN_MIGRATIONS" for e in entries), (
             "docker-compose.prod.yml must pass RUN_MIGRATIONS through"
         )
-        # Bare form: `environment:` beats `env_file:`, so a `${VAR:-false}`
-        # default here would clobber a value set in .env.prod.
-        assert "RUN_MIGRATIONS" in entries, (
-            "use the bare `- RUN_MIGRATIONS` form on the prod stack so it does "
-            "not override .env.prod"
-        )
+        # Interpolated from .env or the shell, as DEPLOYMENT.md documents
+        # (`RUN_MIGRATIONS=1 docker compose -f docker-compose.prod.yml up -d`).
+        # The bare `- RUN_MIGRATIONS` form read only the shell, so a value in
+        # .env never arrived; blank must mean false, not an empty string.
+        assert "RUN_MIGRATIONS=${RUN_MIGRATIONS:-false}" in entries
 
     def test_in_process_upgrade_does_not_reconfigure_logging(self):
         """alembic's env.py calls fileConfig(), which disables existing
@@ -153,5 +152,20 @@ class TestBootstrapDocumented:
         assert "DEPLOYMENT.md" in doc
 
     def test_admin_api_key_prefix_requirement_documented(self):
+        # The seeder (development) documents its ADMIN_API_KEY prefix rule in
+        # the README; production uses the bootstrap command (2.9.125), whose
+        # key the guide says starts with mr2_.
+        readme = (_REPO / "README.md").read_text()
+        assert "ADMIN_API_KEY" in readme and "must start with `mr2_`" in readme
         doc = (_REPO / "deploy" / "DEPLOYMENT.md").read_text()
-        assert "mr2_" in doc and "ADMIN_API_KEY" in doc
+        assert "mr2_" in doc
+
+    def test_production_guide_uses_the_bootstrap_command(self):
+        """The guide's first admin comes from the bootstrap command, which has
+        no default password, not from the development seeder (admin123)."""
+        doc = (_REPO / "deploy" / "DEPLOYMENT.md").read_text()
+        step8 = doc[doc.index("## Step 8:"):doc.index("### Making an SSO identity the admin")]
+        assert "python -m backend.app.bootstrap admin" in step8
+        assert "python scripts/seed_dev_data.py" not in doc
+        step7 = doc[doc.index("## Step 7:"):doc.index("## Step 8:")]
+        assert step7.index("bootstrap check") < step7.index("alembic upgrade head")

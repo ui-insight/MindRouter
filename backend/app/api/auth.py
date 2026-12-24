@@ -104,7 +104,7 @@ async def authenticate_credential(
         )
 
     # Post-verify gate — one source of truth (security/api_keys.py) shared
-    # with every other verify_api_key caller (MCP SSE, admin-or-session
+    # with every other verify_api_key caller (MCP Streamable HTTP, admin-or-session
     # wrappers, dashboard tts-voices) so status/expiry/user checks cannot
     # drift between call sites.
     rejection = api_key_rejection_reason(api_key)
