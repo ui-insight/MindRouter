@@ -47,6 +47,8 @@ help:
 	@echo "  make docker-up     - Start docker compose stack"
 	@echo "  make docker-down   - Stop docker compose stack"
 	@echo "  make docker-build  - Build docker images"
+	@echo "                      INSTALL_LIBREOFFICE=false (in .env or the shell) builds a smaller"
+	@echo "                      image without OCR of Office documents (see README)"
 	@echo "  make docker-logs   - View docker logs"
 	@echo "  make docker-dev    - Start with dev profile (includes mocks)"
 	@echo ""

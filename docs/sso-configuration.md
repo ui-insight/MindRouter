@@ -28,8 +28,9 @@ grounded in the actual implementation:
 - **Config is process-level.** `get_settings()` is `@lru_cache`d — each worker
   reads the environment once at startup. OIDC discovery documents and SAML IdP
   metadata are also cached in-process (1 hour TTL, per worker). After changing
-  any SSO env var, **restart the app** (`docker compose up -d` recreates the
-  container); do not expect a live reload.
+  any SSO env var, **restart the app** (`docker compose up -d`, or
+  `docker compose -f docker-compose.prod.yml up -d` on the production stack,
+  recreates the container); do not expect a live reload.
 
 Enablement rules (from the `settings.py` properties):
 
@@ -209,9 +210,9 @@ must be signed (`wantAssertionsSigned: true`) while a message-level signature is
 derives scheme and host from `APP_BASE_URL` rather than from
 `X-Forwarded-Proto` / `X-Forwarded-Host` — precisely so a client-supplied
 forwarded host cannot relax the Destination/Recipient validation that
-python3-saml performs against that value. (It falls back to the request scheme
-and `Host` header only when `APP_BASE_URL` is blank, which is why you should
-keep it set behind the nginx proxy.)
+python3-saml performs against that value. (When `APP_BASE_URL` is blank there is
+no header-derived fallback: the login is refused with an error banner and
+`sso_app_base_url_missing` in the log.)
 
 > **Decide first: do you need an SP key pair?** Without one MindRouter cannot
 > decrypt encrypted assertions or sign AuthnRequests, and its metadata carries
@@ -495,14 +496,14 @@ repo do it differently — check which one you are on before editing anything:
 
 | Stack | Put values in | How they reach the container |
 |---|---|---|
-| `docker-compose.yml` (host-networked stack; what a bare `docker compose` command starts) | `/opt/mindrouter/.env` on the host | Compose interpolates `${VAR:-}` into the service's `environment:` block. Every variable in the table above — including `AZURE_AD_DEFAULT_GROUP` — is **already wired through**, so setting it in the env file is enough. |
-| `docker-compose.prod.yml` (nginx/TLS stack; see [../deploy/DEPLOYMENT.md](../deploy/DEPLOYMENT.md)) | `.env.prod` in the deployment directory | The service declares `env_file:`, so the file is handed to the container wholesale. Any variable you add is picked up as-is. |
+| `docker-compose.yml` (host-networked stack; what a bare `docker compose` command starts unless `.env` sets `COMPOSE_FILE`) | `/opt/mindrouter/.env` on the host | Compose interpolates `${VAR:-}` into the service's `environment:` block. Every variable in the table above, including `AZURE_AD_DEFAULT_GROUP`, is **already wired through**, so setting it in the env file is enough. |
+| `docker-compose.prod.yml` (nginx/TLS stack; see [../deploy/DEPLOYMENT.md](../deploy/DEPLOYMENT.md)) | `.env` in the deployment directory (installs from before 2.9.124 may also have `.env.prod`, which is still read; `.env` wins) | The service declares `env_file:`, so the file is handed to the container wholesale. Any variable you add is picked up as-is. |
 
 - **No compose edit is needed for the variables in the table above** on either
   stack. If you add a variable that is *not* listed there and you run the
   `docker-compose.yml` stack, add a matching `- NEW_VAR=${NEW_VAR:-}` line to its
   `environment:` block; the `env_file:` stack needs no such edit.
-- **Secrets stay on the host.** `.env` / `.env.prod` are never committed — no
+- **Secrets stay on the host.** `.env` (and a legacy `.env.prod`) is never committed: no
   client secrets, no certificates, no private keys in the repo.
 - **Restart with the same Compose file the deployment was started with.**
   Settings are cached per process (see Overview), so a recreate is required:
@@ -515,17 +516,21 @@ repo do it differently — check which one you are on before editing anything:
   docker compose -f docker-compose.prod.yml up -d
   ```
 
-  These are not interchangeable. Running the bare command on a host started with
-  `-f docker-compose.prod.yml` does not reload your SSO settings — it starts the
-  *other* stack alongside the running one.
+  These are not interchangeable. The two files share a directory, so Compose
+  gives them one project name and their services have the same names: on a host
+  started with `-f docker-compose.prod.yml`, the bare command (without
+  `COMPOSE_FILE=docker-compose.prod.yml` in `.env`) **replaces** the running
+  containers with the other stack's definitions instead of reloading your SSO
+  settings.
 - **`APP_BASE_URL` must name this deployment's own public HTTPS origin** before
   any provider will work; redirect URIs and the SAML `Destination` check are
   derived from it. On the `docker-compose.yml` stack it is passed through as
   `${APP_BASE_URL:-}`, so leaving it unset delivers an **empty string** to the
-  app — the code then falls back to the request scheme and `Host` header, which
-  behind a TLS-terminating proxy yields an `http://` SAML `Destination` and a
-  failed validation at the IdP. Set it explicitly. See the Security notes
-  below.
+  app, and every SSO login is then refused with an error banner
+  (`sso_app_base_url_missing` in the log). On the `docker-compose.prod.yml`
+  stack a key missing from `.env` means the placeholder
+  `https://your-domain.example.com`, which fails at the IdP with a redirect URI
+  mismatch. Set it explicitly. See the Security notes below.
 
 ---
 
@@ -565,13 +570,10 @@ Behavior enforced by the shared framework (see `sso/base.py`, `sso/oidc.py`,
 - **Public URLs are derived from `APP_BASE_URL` rather than from request
   headers — keep `APP_BASE_URL` set.** OIDC redirect URIs and the SAML
   Destination/Recipient check are built from the configured base URL, so a
-  spoofed `X-Forwarded-Host` cannot influence them. If `APP_BASE_URL` is blank
-  the code falls back to the request's own scheme/Host headers — the OIDC path
-  reads `X-Forwarded-Proto` (`sso/oidc.py`), while the SAML request adapter
-  uses `request.url.scheme` plus the `Host` header and never consults
-  `X-Forwarded-Proto` (`sso/saml.py`), so behind a TLS-terminating proxy a
-  blank `APP_BASE_URL` yields an `http` SAML Destination. Which is exactly why
-  leaving it set matters. Point it at your public HTTPS origin.
+  spoofed `Host` or `X-Forwarded-Host` cannot influence them. If `APP_BASE_URL`
+  is blank, both paths fail closed (`public_base_url()` in `sso/base.py`): the
+  login is refused rather than built from client-controlled headers. Point it
+  at your public HTTPS origin.
 - **What the IdP must sign (SAML):** the **assertion**
   (`wantAssertionsSigned: true`). A message-level signature on the SAML
   `<Response>` is **not** required (`wantMessagesSigned: false`).

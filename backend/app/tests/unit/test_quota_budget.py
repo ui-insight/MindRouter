@@ -324,7 +324,7 @@ def test_validation_happens_before_any_row_is_mutated():
 
 
 # --------------------------------------------------------------------------
-# RPM after an admin edit (2.9.119)
+# RPM after an admin edit (2.9.130)
 #
 # RPM is copied into quotas.rpm_limit, not read from the group. Moving a user
 # to another group copied nothing, and the Edit User form posts its RPM field

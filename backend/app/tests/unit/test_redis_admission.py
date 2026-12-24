@@ -36,6 +36,9 @@ Covers:
   depths when the snapshot is None (routing spec-imported with
   backend.app.db* pre-mocked — see MEMORY.md "Import Chain Gotcha")
 - claim/release paths mirror into the shared counter
+- release is once per claim: retry-loop release + _fail_request, a
+  release then a completion, GC eviction then a late completion; a retry's
+  new claim is released normally
 - source contracts: GC eviction decrements, phantom reset zeroes,
   maintenance loop reconciles, socket_timeout bounds every command,
   lifespan cleanup ordering, compose stop_grace_period
@@ -514,6 +517,116 @@ async def test_completion_and_failure_release_redis_slot(routing_mod, monkeypatc
     assert router._backend_queue_depths == {7: 0}
     assert stub.decr_backend_inflight.await_count == 2
     router._try_complete_drain.assert_awaited_once_with(7)  # only at depth 0
+
+
+def _release_router(routing_mod, monkeypatch, depths):
+    router = routing_mod.BackendRouter()
+    router.fair_share = SimpleNamespace(on_job_completed=AsyncMock())
+    router.queue = SimpleNamespace(cancel_job=AsyncMock(return_value=False))
+    router._try_complete_drain = AsyncMock()
+    router._backend_queue_depths = dict(depths)
+    stub = _redis_stub({})
+    monkeypatch.setattr(routing_mod, "redis_client", stub)
+    return router, stub
+
+
+@pytest.mark.asyncio
+async def test_timeout_then_fail_request_releases_once(routing_mod, monkeypatch):
+    # The 504 path: the retry loop releases on the attempt timeout and
+    # raises; the caller's _fail_request releases again. Only the first
+    # counts, or each timeout lets one more request past max_concurrent.
+    router, stub = _release_router(routing_mod, monkeypatch, {77: 64})
+    job = _job()
+
+    await router.on_job_failed(job, 77)   # _proxy_with_retry
+    await router.on_job_failed(job, 77)   # _fail_request
+
+    assert router._backend_queue_depths == {77: 63}
+    stub.decr_backend_inflight.assert_awaited_once_with(77)
+    assert job.slot_released is True
+    assert router.queue.cancel_job.await_count == 2  # queue removal still idempotent
+
+
+@pytest.mark.asyncio
+async def test_completion_after_release_does_not_release_again(routing_mod, monkeypatch):
+    router, stub = _release_router(routing_mod, monkeypatch, {7: 3})
+    job = _job()
+
+    await router.on_job_failed(job, 7)
+    await router.on_job_completed(job, 7, tokens_used=10)
+
+    assert router._backend_queue_depths == {7: 2}
+    stub.decr_backend_inflight.assert_awaited_once_with(7)
+    router.fair_share.on_job_completed.assert_awaited_once()  # usage still counted
+
+
+@pytest.mark.asyncio
+async def test_retry_claim_owes_a_new_release(routing_mod, monkeypatch):
+    # Attempt 1 fails and releases; attempt 2 claims again through
+    # route_job and must be released normally when it ends.
+    router, stub = _release_router(routing_mod, monkeypatch, {7: 0})
+    score = SimpleNamespace(total_score=1.0, backend_id=7, failed_constraints=[])
+    router.scorer = CaptureScorer(scores=[score])
+    job = _job()
+    backends = [SimpleNamespace(id=7, name="b7")]
+
+    await router.route_job(job, backends, {})
+    await router.on_job_failed(job, 7)            # attempt 1 released
+    assert job.slot_released is True
+    await router.route_job(job, backends, {})     # attempt 2 claims
+    assert job.slot_released is False
+    await router.on_job_completed(job, 7, tokens_used=5)
+
+    assert router._backend_queue_depths == {7: 0}
+    assert stub.incr_backend_inflight.await_count == 2
+    assert stub.decr_backend_inflight.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_burst_of_timeouts_keeps_the_count_true(routing_mod, monkeypatch):
+    # 64 in flight, 30 of them time out: the count must read 34, not 4.
+    router, stub = _release_router(routing_mod, monkeypatch, {77: 64})
+    for i in range(30):
+        job = _job(request_id=f"r{i}")
+        await router.on_job_failed(job, 77)
+        await router.on_job_failed(job, 77)
+    assert router._backend_queue_depths == {77: 34}
+    assert stub.decr_backend_inflight.await_count == 30
+
+
+@pytest.mark.asyncio
+async def test_gc_eviction_then_late_completion_releases_once(routing_mod, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    router, stub = _release_router(routing_mod, monkeypatch, {7: 2})
+    old = _job(
+        assigned_backend_id=7,
+        time_submitted=datetime.now(timezone.utc) - timedelta(hours=3),
+    )
+    router.queue = SimpleNamespace(
+        get_all_jobs=AsyncMock(side_effect=[[old], [object()]]),
+        cancel_job=AsyncMock(return_value=True),
+    )
+    settings = SimpleNamespace(
+        backend_request_timeout=60, backend_request_timeout_per_attempt=60,
+        backend_retry_max_attempts=3, backend_stream_idle_timeout=600,
+    )
+    import backend.app.settings as settings_mod
+    monkeypatch.setattr(settings_mod, "get_settings", lambda: settings)
+
+    await router._gc_stale_jobs()                  # evicts, releases
+    await router.on_job_completed(old, 7, tokens_used=1)  # still finished later
+
+    assert router._backend_queue_depths == {7: 1}
+    stub.decr_backend_inflight.assert_awaited_once_with(7)
+
+
+def test_job_dataclass_defaults_slot_not_released():
+    from backend.app.core.scheduler.queue import Job, JobModality
+
+    job = Job(request_id="r", user_id=1, api_key_id=1, model="m",
+              modality=JobModality.CHAT)
+    assert job.slot_released is False
 
 
 # ===================================================================
