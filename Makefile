@@ -182,7 +182,7 @@ docker-build:
 lock:
 	docker compose build app
 	@{ sed -n '1,/^pip==/p' constraints.txt | sed '$$d'; \
-	   docker compose run --rm --no-deps -T app sh -c 'pip --version | cut -d" " -f2 | sed "s/^/pip==/"; pip freeze --exclude-editable | grep -v "^mindrouter" | sort -f'; } > constraints.txt.new \
+	   docker compose run --rm --no-deps -T app sh -c 'pip --version | cut -d" " -f2 | sed "s/^/pip==/"; pip freeze --exclude-editable | grep -v "^mindrouter" | sed "s/+cpu$$//" | sort -f'; } > constraints.txt.new \
 	   && mv constraints.txt.new constraints.txt
 	@echo "constraints.txt regenerated; review with: git diff constraints.txt"
 

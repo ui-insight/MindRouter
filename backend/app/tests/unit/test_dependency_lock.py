@@ -97,3 +97,38 @@ class TestDockerfileHonoursTheLock:
 @pytest.mark.parametrize("pkg", ["fastapi", "pydantic", "torch", "transformers", "alembic"])
 def test_load_bearing_packages_are_pinned(pkg):
     assert pkg in _pins()
+
+
+class TestTheGatewayImageHasNoCudaTorch:
+    """torch is in the gateway image for TrustMark and the GLiNER DLP fallback,
+    both on the CPU; the container has no GPU. PyPI's default Linux torch is the
+    CUDA build: in the 2.9.128 image its NVIDIA libraries, triton and CUDA torch
+    library were 5.3 GB of 6.9 GB unpacked, never loaded."""
+
+    CPU_STEP = "pip install --no-deps --index-url https://download.pytorch.org/whl/cpu torch torchvision"
+
+    def test_torch_comes_from_the_cpu_index_before_the_project(self):
+        text = DOCKERFILE.read_text()
+        step = text.find(self.CPU_STEP)
+        project = text.find("RUN pip install -e .[saml]")
+        env = text.find("ENV PIP_CONSTRAINT=/app/constraints.txt")
+        assert step != -1, "the CPU-only torch step is missing from the Dockerfile"
+        assert env < step < project, "torch must come from the CPU index, under the lock, before the project"
+
+    def test_the_build_fails_if_a_cuda_torch_gets_in(self):
+        runtime = DOCKERFILE.read_text().split("\nFROM ubuntu:24.04\n", 1)[1]
+        assert "assert torch.version.cuda is None" in runtime
+
+    def test_the_lock_has_no_gpu_packages(self):
+        gpu = [n for n in _pins() if n.startswith(("nvidia-", "cuda-")) or n == "triton"]
+        assert not gpu, f"GPU packages in constraints.txt: {gpu}"
+
+    def test_torch_is_still_pinned_without_a_local_label(self):
+        # torch==X matches the X+cpu wheel on amd64 and arm64 (PEP 440 ignores
+        # the local label); _pins() already refuses a "+" in any pin.
+        pins = _pins()
+        assert "torch" in pins and "torchvision" in pins
+
+    def test_make_lock_keeps_the_cpu_label_out_of_the_lock(self):
+        lock = (ROOT / "Makefile").read_text().split("\nlock:", 1)[1].split("\n\n", 1)[0]
+        assert 's/+cpu$$//' in lock
