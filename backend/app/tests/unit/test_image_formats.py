@@ -95,3 +95,17 @@ def test_a_later_frame_is_decoded_in_its_own_mode():
     assert first.mode == "L"
     assert second.mode == "RGB"
     assert all(abs(a - b) < 6 for a, b in zip(second.getpixel((30, 30)), (200, 10, 90)))
+
+
+def test_a_32_bit_greyscale_tiff_still_reads():
+    """Pillow 13 no longer saves mode "I" as PNG; values are clipped to 16 bits
+    as before."""
+    buf = io.BytesIO()
+    picture = Image.new("I", (20, 10), 1234)
+    picture.putpixel((0, 0), 70000)
+    picture.save(buf, "TIFF")
+    (page,) = _image_bytes_to_pages(buf.getvalue(), 10)
+    decoded = Image.open(io.BytesIO(page))
+    assert decoded.size == (20, 10)
+    assert decoded.getpixel((5, 5)) == 1234
+    assert decoded.getpixel((0, 0)) == 65535

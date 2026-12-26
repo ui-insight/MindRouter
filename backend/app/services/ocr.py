@@ -350,6 +350,10 @@ def _image_to_png_bytes(img: Image.Image, max_dim: int = 2048) -> bytes:
         img.thumbnail((max_dim, max_dim), Image.LANCZOS)
     if img.mode in ("RGBA", "P"):
         img = img.convert("RGB")
+    elif img.mode == "I":
+        # 32-bit greyscale (scientific TIFFs). PNG holds at most 16 bits;
+        # Pillow 13 refuses to save this mode where 12 clipped it silently.
+        img = img.convert("I;16")
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
