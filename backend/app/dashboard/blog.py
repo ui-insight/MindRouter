@@ -174,7 +174,7 @@ async def blog_index(
     posts = await crud.get_published_blog_posts(db)
 
     return templates.TemplateResponse(
-        "blog/index.html",
+        request, "blog/index.html",
         {"request": request, "user": user, "posts": posts},
     )
 
@@ -269,7 +269,7 @@ async def blog_post(
     content_html = _render_markdown(post.content)
 
     return templates.TemplateResponse(
-        "blog/post.html",
+        request, "blog/post.html",
         {"request": request, "user": user, "post": post, "content_html": content_html},
     )
 
@@ -318,7 +318,7 @@ async def admin_blog_list(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/blog.html",
+        request, "admin/blog.html",
         {"request": request, "user": user, **masq, "posts": posts, "active": "blog"},
     )
 
@@ -336,7 +336,7 @@ async def admin_blog_new(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/blog_edit.html",
+        request, "admin/blog_edit.html",
         {"request": request, "user": user, **masq, "post": None, "active": "blog", "error": error},
     )
 
@@ -409,7 +409,7 @@ async def admin_blog_edit(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/blog_edit.html",
+        request, "admin/blog_edit.html",
         {
             "request": request,
             "user": user,

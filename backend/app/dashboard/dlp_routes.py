@@ -302,7 +302,7 @@ async def admin_dlp_page(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/dlp.html",
+        request, "admin/dlp.html",
         {
             "request": request,
             "user": user,
@@ -524,7 +524,7 @@ async def dlp_alerts_partial(
     total_pages = max(1, (total + per_page - 1) // per_page)
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/_dlp_alerts_table.html",
+        request, "admin/_dlp_alerts_table.html",
         {
             "request": request,
             **masq,

@@ -103,7 +103,7 @@ async def video_page(request: Request, db: AsyncSession = Depends(get_async_db))
         masquerade_user = await crud.get_user_by_id(db, masq_id)
 
     return templates.TemplateResponse(
-        "user/video.html",
+        request, "user/video.html",
         {
             "request": request,
             "user": user,
