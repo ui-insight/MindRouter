@@ -1,3 +1,25 @@
+# MindRouter production stack: nginx (TLS) in front of the app, with MariaDB,
+# the archive MariaDB and Redis on a private network. Guide: deploy/DEPLOYMENT.md.
+#
+# Settings live in .env next to this file (start from .env.prod.example).
+# Compose reads .env twice: to fill in the ${VARIABLES} below, and as the
+# env_file each service gets. An install from before 2.9.124 may still have
+# its settings in .env.prod; that file is still read when present, and .env
+# wins when both set the same key. Needs Docker Compose 2.24 or later.
+
+x-logging: &default-logging
+  # Docker keeps container output (`docker compose logs`) in files that would
+  # otherwise grow without limit.
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
+x-env-files: &env-files
+  - path: .env.prod
+    required: false
+  - path: .env
+
 services:
   nginx:
     image: nginx:alpine
@@ -10,32 +32,71 @@ services:
     depends_on:
       app:
         condition: service_healthy
+        # nginx looks up the app's address once, at startup. Restart it
+        # whenever compose recreates the app, so it never keeps proxying to
+        # an address the app no longer has (502s until a manual restart).
+        restart: true
     restart: unless-stopped
+    logging: *default-logging
     networks:
       - mindrouter_network
+
+  # Docker creates a missing bind-mount directory owned by root, and the app
+  # runs as uid 1000, so it could not write there (a root-owned log directory
+  # even stops it from starting). This runs as root before the app and hands
+  # each app directory to uid 1000. Every host directory the app mounts must
+  # be listed here too.
+  storage-init:
+    image: busybox:1.36
+    user: "0:0"
+    network_mode: none
+    volumes:
+      - ${ARTIFACT_HOST_PATH:-/opt/mindrouter/artifacts}:/data/artifacts
+      - ${CHAT_FILES_HOST_PATH:-/opt/mindrouter/chat_files}:/data/chat_files
+      - ${VIDEO_HOST_PATH:-/opt/mindrouter/video}:/data/video
+      - ${MESH_HOST_PATH:-/opt/mindrouter/mesh}:/data/mesh
+      - ${LOG_HOST_PATH:-/opt/mindrouter/logs}:/var/log/mindrouter
+    command: chown 1000:1000 /data/artifacts /data/chat_files /data/video /data/mesh /var/log/mindrouter
+    restart: "no"
+    logging: *default-logging
 
   app:
     build:
       context: .
       dockerfile: Dockerfile
-    # No host port - nginx proxies on internal network
-    env_file:
-      - .env.prod
+      args:
+        # true (default) or false. LibreOffice lets /v1/ocr and /v1/ocrmd read
+        # Office documents (DOCX, PPTX, XLSX, DOC, PPT, XLS); false leaves it
+        # out for a much smaller image, and those endpoints then read images
+        # and PDFs only. A build setting: set it in .env (or the shell) and
+        # rebuild.
+        INSTALL_LIBREOFFICE: ${INSTALL_LIBREOFFICE:-true}
+    # The Dockerfile's command, with the worker count taken from .env.
+    command: ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "${UVICORN_WORKERS:-2}", "--timeout-graceful-shutdown", "60"]
+    # No host port: nginx reaches the app on the internal network.
+    env_file: *env-files
     environment:
-      # Opt-in `alembic upgrade head` at startup, for a fresh database.
-      # BARE form on purpose: `environment:` overrides `env_file:`, so the
-      # `${VAR:-false}` form would silently clobber a value set in
-      # .env.prod. Bare means "pass through from the host shell if set",
-      # which makes `RUN_MIGRATIONS=1 docker compose ... up -d` work while
-      # leaving .env.prod authoritative otherwise.
-      - RUN_MIGRATIONS
+      # Built from REDIS_PASSWORD, the only copy of the password, so the app
+      # and redis-server always agree. Overrides any REDIS_URL in the env files.
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379/0
+      # Opt-in `alembic upgrade head` at startup. Read from .env or the shell
+      # (RUN_MIGRATIONS=1 docker compose -f docker-compose.prod.yml up -d);
+      # this line overrides a value set only in .env.prod. Blank means false.
+      - RUN_MIGRATIONS=${RUN_MIGRATIONS:-false}
     volumes:
-      - /opt/mindrouter/artifacts:/data/artifacts
-      - /opt/mindrouter/chat_files:/data/chat_files
-      - /opt/mindrouter/logs:/var/log/mindrouter
+      # Host directories, from the *_HOST_PATH values in .env. The defaults
+      # are the fixed paths this stack used before 2.9.124, so an existing
+      # install keeps its data where it is.
+      - ${ARTIFACT_HOST_PATH:-/opt/mindrouter/artifacts}:/data/artifacts
+      - ${CHAT_FILES_HOST_PATH:-/opt/mindrouter/chat_files}:/data/chat_files
+      - ${VIDEO_HOST_PATH:-/opt/mindrouter/video}:/data/video
+      - ${MESH_HOST_PATH:-/opt/mindrouter/mesh}:/data/mesh
+      - ${LOG_HOST_PATH:-/opt/mindrouter/logs}:/var/log/mindrouter
       # Uploaded branding assets (logos/favicon) must outlive `up -d --build`
       - branding_data:/data/branding
     depends_on:
+      storage-init:
+        condition: service_completed_successfully
       mariadb:
         condition: service_healthy
       mariadb-archive:
@@ -48,41 +109,57 @@ services:
       timeout: 10s
       retries: 3
       start_period: 40s
-    # Allow in-flight requests to finish before hard-killing the container
+    # Longer than uvicorn's --timeout-graceful-shutdown 60, so in-flight
+    # requests finish and shutdown cleanup runs before Docker's SIGKILL.
     stop_grace_period: 65s
     restart: unless-stopped
+    logging: *default-logging
     networks:
       - mindrouter_network
 
   mariadb:
-    image: mariadb:11.2
-    env_file:
-      - .env.prod
+    # MariaDB 12.3, the current long-term release (supported until June
+    # 2029). Both databases use the same version. When the version changes,
+    # the image upgrades the system tables on the first start (backing them
+    # up first) and leaves the data alone: back up both databases before
+    # updating (deploy/DEPLOYMENT.md, "Upgrading MariaDB"). MARIADB_IMAGE_TAG
+    # in .env overrides the tag, for example to postpone an upgrade.
+    image: mariadb:${MARIADB_IMAGE_TAG:-12.3}
+    env_file: *env-files
+    environment:
+      MARIADB_AUTO_UPGRADE: "1"
     volumes:
-      - mariadb_data:/var/lib/mysql
+      # A Docker volume by default. Set MARIADB_HOST_PATH in .env to keep the
+      # database in a host directory instead; only on a new install, since an
+      # existing database stays in the volume.
+      - ${MARIADB_HOST_PATH:-mariadb_data}:/var/lib/mysql
       - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init.sql:ro
       - ./mariadb/custom.cnf:/etc/mysql/conf.d/custom.cnf:ro
-      - ./mariadb/encryption/primary:/etc/mysql/encryption:ro
     healthcheck:
       test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 30s
+    # Time for a clean InnoDB shutdown (Docker's default is 10 s, then kill):
+    # a large buffer pool can take minutes to flush, and a new MariaDB version
+    # should start from a clean shutdown.
+    stop_grace_period: 5m
     restart: unless-stopped
+    logging: *default-logging
     networks:
       - mindrouter_network
     # No external port exposure in production
 
   mariadb-archive:
-    image: mariadb:11.2
-    env_file:
-      - .env.prod
+    image: mariadb:${MARIADB_IMAGE_TAG:-12.3}
+    env_file: *env-files
+    environment:
+      MARIADB_AUTO_UPGRADE: "1"
     volumes:
-      # Host path for the archive DB (set ARCHIVE_DB_HOST_PATH in .env);
-      # defaults to a managed named volume so a fresh host works unmodified.
+      # Same as MARIADB_HOST_PATH, for the archive database (port 3307, see
+      # mariadb/archive.cnf). The app uses it once ARCHIVE_DATABASE_URL is set.
       - ${ARCHIVE_DB_HOST_PATH:-mariadb_archive_data}:/var/lib/mysql
-      - ./mariadb/encryption/archive:/etc/mysql/encryption:ro
       - ./mariadb/archive.cnf:/etc/mysql/conf.d/custom.cnf:ro
     healthcheck:
       test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
@@ -90,7 +167,9 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
+    stop_grace_period: 5m
     restart: unless-stopped
+    logging: *default-logging
     networks:
       - mindrouter_network
 
@@ -101,16 +180,16 @@ services:
     healthcheck:
       # Authenticated ping: with requirepass set, an unauthenticated PING is
       # rejected (NOAUTH), so the healthcheck must present the password.
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:?REDIS_PASSWORD required}", "ping"]
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}", "ping"]
       interval: 10s
       timeout: 5s
       retries: 3
     restart: unless-stopped
-    # REDIS_PASSWORD is mandatory in production: the `:?` form makes every
-    # `docker compose` command fail fast if it is unset, rather than silently
-    # falling back to a well-known default. Set it in the deployment .env and
-    # keep it in sync with REDIS_URL in .env.prod.
-    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD required}
+    # REDIS_PASSWORD is mandatory: the `:?` form makes every `docker compose`
+    # command stop with a clear message if it is not set in .env (or the
+    # shell), rather than falling back to a well-known default.
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+    logging: *default-logging
     networks:
       - mindrouter_network
     # No external port exposure in production

@@ -1791,3 +1791,52 @@ class TestDocs:
         assert "no averages are kept" not in docs
         assert "does not purge the averages already in the archive" in docs
         assert "That step is best effort" in docs
+
+
+class _TableExists(Exception):
+    """What pymysql raises for MariaDB's 1050."""
+
+
+class _RacingEngine:
+    """An archive engine whose worker loses the first `losses` CREATE TABLEs
+    to faster workers (MariaDB answers 1050), then finds nothing left to do."""
+
+    def __init__(self, losses, code=1050):
+        self.losses, self.code, self.calls = losses, code, 0
+
+    @contextlib.asynccontextmanager
+    async def begin(self):
+        yield self
+
+    async def run_sync(self, fn):
+        from sqlalchemy.exc import OperationalError
+        self.calls += 1
+        if self.calls <= self.losses:
+            raise OperationalError("CREATE TABLE archived_x", {}, _TableExists(self.code, "already exists"))
+
+
+class TestArchiveTablesOnAFreshInstall:
+    """A fresh install on Rocky Linux 10: four workers created the 13 archive
+    tables at once; three ran out of their three attempts while the winner was
+    still creating tables, and logged archive_db_init_failed."""
+
+    TABLES = len(archive_models.ArchiveBase.metadata.tables)
+
+    async def test_a_worker_that_loses_every_table_still_finishes(self):
+        assert self.TABLES >= 10  # the case three attempts could not cover
+        engine = _RacingEngine(losses=self.TABLES)
+        await archive_models.create_archive_tables(engine)
+        assert engine.calls == self.TABLES + 1
+
+    async def test_more_losses_than_tables_is_a_real_error(self):
+        from sqlalchemy.exc import OperationalError
+        engine = _RacingEngine(losses=self.TABLES + 1)
+        with pytest.raises(OperationalError):
+            await archive_models.create_archive_tables(engine)
+
+    async def test_other_errors_are_not_retried(self):
+        from sqlalchemy.exc import OperationalError
+        engine = _RacingEngine(losses=5, code=1045)  # access denied
+        with pytest.raises(OperationalError):
+            await archive_models.create_archive_tables(engine)
+        assert engine.calls == 1

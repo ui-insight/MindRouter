@@ -144,7 +144,7 @@ class TestOnlyKimiK3:
         assert _tool_messages(payload) == [("call_1", None)]
         assert all("name" not in m for m in payload["messages"] if m["role"] == "tool")
 
-    @pytest.mark.parametrize("model", [KIMI, "Kimi-K3-NVFP4", "moonshotai/kimi_k3"])
+    @pytest.mark.parametrize("model", [KIMI, "Kimi-K3-NVFP4", "moonshotai/kimi_k3", "moonshotai/kimi-k3.1-pro"])
     def test_every_k3_spelling(self, model):
         assert _tool_messages(_payload([USER, _call("call_1"), _output("call_1")], model=model)) == [
             ("call_1", "shell")]

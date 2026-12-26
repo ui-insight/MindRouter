@@ -63,6 +63,12 @@ class Job:
     # Scheduling state
     priority: float = 0.0  # Computed by fair-share algorithm
     assigned_backend_id: Optional[int] = None
+    # True once the backend slot claimed by route_job() has been given back.
+    # Several paths release on the way out (the retry loop on an attempt
+    # failure, then the caller's _fail_request; GC eviction, then a late
+    # completion), so the router releases at most once per claim. Reset by
+    # route_job() on every claim, so a retry's new slot is released normally.
+    slot_released: bool = field(default=False, repr=False, compare=False)
 
     # Conversation affinity (scheduler/affinity.py): computes the prompt's
     # message-boundary hashes when the router needs them; the result is

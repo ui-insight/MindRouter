@@ -42,6 +42,7 @@ import io
 import threading
 from typing import Optional
 
+from backend.app.core.image_formats import DOCUMENT_FORMATS
 from backend.app.logging_config import get_logger
 
 logger = get_logger(__name__)
@@ -119,7 +120,7 @@ def _encode_sync(image_bytes: bytes, text: str) -> bytes:
         tm = _get_trustmark()
         if tm is None:
             return image_bytes
-        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        img = Image.open(io.BytesIO(image_bytes), formats=DOCUMENT_FORMATS).convert("RGB")
         marked = tm.encode(img, text)
         out = io.BytesIO()
         marked.save(out, format="PNG")

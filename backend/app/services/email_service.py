@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import aiosmtplib
 import markdown
 
+from backend.app.core.image_formats import DOCUMENT_FORMATS
 from backend.app.db import crud
 from backend.app.db.session import get_async_db_context
 from backend.app.services import branding as _branding
@@ -315,7 +316,7 @@ def shrink_image_for_email(data: bytes, max_width: int = _EMAIL_IMAGE_MAX_WIDTH,
     except ImportError:  # pragma: no cover - Pillow is a hard dependency
         return data, "png"
     try:
-        im = Image.open(BytesIO(data))
+        im = Image.open(BytesIO(data), formats=DOCUMENT_FORMATS)
         im.load()
     except Exception:
         return data, "png"

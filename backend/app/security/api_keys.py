@@ -135,7 +135,7 @@ def api_key_rejection_reason(db_key: ApiKey) -> Optional[str]:
 
     verify_api_key only proves key possession; every caller must then apply
     this shared predicate so the status/expiry/user checks cannot drift
-    between call sites (authenticate_request, MCP SSE, admin-or-session
+    between call sites (authenticate_request, MCP Streamable HTTP, admin-or-session
     wrappers, dashboard tts-voices).
 
     Args:

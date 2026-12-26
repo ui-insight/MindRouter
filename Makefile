@@ -47,6 +47,8 @@ help:
 	@echo "  make docker-up     - Start docker compose stack"
 	@echo "  make docker-down   - Stop docker compose stack"
 	@echo "  make docker-build  - Build docker images"
+	@echo "                      INSTALL_LIBREOFFICE=false (in .env or the shell) builds a smaller"
+	@echo "                      image without OCR of Office documents (see README)"
 	@echo "  make docker-logs   - View docker logs"
 	@echo "  make docker-dev    - Start with dev profile (includes mocks)"
 	@echo ""
@@ -180,7 +182,7 @@ docker-build:
 lock:
 	docker compose build app
 	@{ sed -n '1,/^pip==/p' constraints.txt | sed '$$d'; \
-	   docker compose run --rm --no-deps -T app sh -c 'pip --version | cut -d" " -f2 | sed "s/^/pip==/"; pip freeze --exclude-editable | grep -v "^mindrouter" | sort -f'; } > constraints.txt.new \
+	   docker compose run --rm --no-deps -T app sh -c 'pip --version | cut -d" " -f2 | sed "s/^/pip==/"; pip freeze --exclude-editable | grep -v "^mindrouter" | sed "s/+cpu$$//" | sort -f'; } > constraints.txt.new \
 	   && mv constraints.txt.new constraints.txt
 	@echo "constraints.txt regenerated; review with: git diff constraints.txt"
 

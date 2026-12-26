@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.canonical_schemas import CanonicalModelInfo
 from backend.app.core.latex_normalize import normalize_latex
 from backend.app.core.pathsafe import PathEscapeError, resolve_under
+from backend.app.core.image_formats import DOCUMENT_FORMATS
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.core.translators.openai_in import OpenAIInTranslator
 from backend.app.db import crud
@@ -114,7 +115,7 @@ def _generate_image_thumbnail(file_bytes: bytes) -> Optional[bytes]:
     """
     from PIL import Image
 
-    img = Image.open(io.BytesIO(file_bytes))
+    img = Image.open(io.BytesIO(file_bytes), formats=DOCUMENT_FORMATS)
     if img.mode in ("RGBA", "P"):
         img = img.convert("RGB")
     w, h = img.size
@@ -134,7 +135,7 @@ def _generate_medium_thumbnail(file_bytes: bytes) -> bytes:
     """
     from PIL import Image
 
-    img = Image.open(io.BytesIO(file_bytes))
+    img = Image.open(io.BytesIO(file_bytes), formats=DOCUMENT_FORMATS)
     if img.mode in ("RGBA", "P"):
         img = img.convert("RGB")
     w, h = img.size
@@ -250,7 +251,7 @@ def _process_image(file_bytes: bytes) -> bytes:
     """Resize image to max 1536px on longest side and compress as JPEG q85."""
     from PIL import Image
 
-    img = Image.open(io.BytesIO(file_bytes))
+    img = Image.open(io.BytesIO(file_bytes), formats=DOCUMENT_FORMATS)
     if img.mode in ("RGBA", "P"):
         img = img.convert("RGB")
 
@@ -409,7 +410,7 @@ async def chat_page(
         notice["enabled"] = False
 
     return templates.TemplateResponse(
-        "chat.html",
+        request, "chat.html",
         {
             "request": request,
             "user": user,

@@ -25,6 +25,7 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import select, func, desc
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.core.image_formats import DOCUMENT_FORMATS
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.db import crud
 from backend.app.security.api_keys import first_live_api_key
@@ -133,7 +134,7 @@ async def images_page(
         masquerade_user = await crud.get_user_by_id(db, masq_id)
 
     return templates.TemplateResponse(
-        "user/images.html",
+        request, "user/images.html",
         {
             "request": request,
             "user": user,
@@ -465,7 +466,7 @@ async def images_save(
     # rejects arbitrary non-image payloads with a 400.
     try:
         from PIL import Image
-        with Image.open(io.BytesIO(image_data)) as _probe:
+        with Image.open(io.BytesIO(image_data), formats=DOCUMENT_FORMATS) as _probe:
             _probe.verify()
     except Exception:
         return JSONResponse(status_code=400, content={"error": "Not a valid image"})

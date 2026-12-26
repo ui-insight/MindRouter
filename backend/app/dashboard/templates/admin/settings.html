@@ -199,12 +199,12 @@
                     </div>
                 </div>
 
-                <!-- Per-model sampling floor / token cap -->
+                <!-- Per-model sampling defaults, floor and token cap -->
                 <div class="col-lg-6">
                     <div class="card">
-                        <div class="card-header"><h5 class="mb-0">Sampling Guard Rails</h5></div>
+                        <div class="card-header"><h5 class="mb-0">Sampling Defaults &amp; Guard Rails</h5></div>
                         <div class="card-body">
-                            <p class="text-muted small">Per-model floor on <code>temperature</code> and cap on <code>max_tokens</code>, applied to every request after routing. Some RL-trained models (GLM 5.3, MiMo 2.6) loop until the token limit under greedy decoding; their vendors publish <code>temperature 1.0 / top_p 0.95</code>. A JSON object keyed by catalog model name, or <code>"*"</code> for all models: <code>{"zai-org/glm-5.3-flash": {"min_temperature": 0.7, "max_tokens": 32768}}</code>. Clamped requests are logged as <code>sampling_policy_applied</code>, never rejected. Leave empty to disable.</p>
+                            <p class="text-muted small">Per model, applied to every request after routing. <code>temperature</code> / <code>top_p</code> are defaults, sent when a request leaves them out; without one the model server's own default applies, which MindRouter cannot see. Match each model's current server default (vLLM's <code>--override-generation-config</code>, else the checkpoint's <code>generation_config.json</code>) so outputs do not change; the values are published on <code>/v1/models</code> and reported by the Responses API. <code>min_temperature</code> is a floor and <code>max_tokens</code> a cap: some RL-trained models (GLM 5.3, MiMo 2.6) loop until the token limit under greedy decoding. A JSON object keyed by catalog model name, or <code>"*"</code> for all models (an exact name replaces <code>"*"</code>, it is not merged): <code>{"zai-org/glm-5.3-flash": {"temperature": 1.0, "top_p": 0.95, "min_temperature": 0.7, "max_tokens": 32768}}</code>. Clamped requests are logged as <code>sampling_policy_applied</code>, never rejected. Leave empty to disable.</p>
                             {% if not is_read_only %}
                             <form method="post" action="/admin/settings">
                                 <input type="hidden" name="action" value="set_sampling_policies">

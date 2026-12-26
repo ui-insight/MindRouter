@@ -138,7 +138,7 @@ async def admin_apps_page(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/apps.html",
+        request, "admin/apps.html",
         {
             "request": request,
             "user": user,
@@ -351,7 +351,7 @@ async def admin_issue_app_credential(
     # Rendered directly rather than redirected: the plaintext must never enter
     # a URL, and this is the only time it exists.
     return templates.TemplateResponse(
-        "admin/app_credential.html",
+        request, "admin/app_credential.html",
         {
             "request": request,
             "user": admin,
