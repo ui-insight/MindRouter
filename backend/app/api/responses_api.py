@@ -71,6 +71,7 @@ from backend.app.services.inference import (
     InferenceService,
     apply_reasoning_history_policy,
     count_request_text_chars,
+    get_sampling_policy,
     prefilter_reasoning_history,
 )
 from backend.app.settings import get_settings
@@ -291,6 +292,11 @@ async def responses(
             f"The model '{ctx.model}' does not exist or you do not have access to it.",
             code="model_not_found",
         )
+
+    # Echo the sampling values that will run (client's, else the resolved
+    # model's policy default), not OpenAI's 1.0 / 1.0. The request itself
+    # gets the same defaults per attempt in apply_sampling_policy.
+    ctx.resolve_sampling(await get_sampling_policy(canonical.model))
 
     service = InferenceService(db)
 

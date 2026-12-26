@@ -177,6 +177,17 @@ async def list_models(
             name, family=data["family"], supports_thinking=data["capabilities"]["thinking"]
         ).describe()
 
+    # Sampling the gateway applies per model (admin sampling.policies): the
+    # defaults sent when a request omits temperature / top_p, the temperature
+    # floor and the max_tokens cap. None = the model server decides. Read
+    # per resolved model, so an alias below inherits its target's values,
+    # as routing does.
+    from backend.app.core.sampling_policy import SamplingPolicy
+    from backend.app.services.inference import get_sampling_policy
+
+    for name, data in model_data.items():
+        data["sampling"] = ((await get_sampling_policy(name)) or SamplingPolicy()).describe()
+
     # Append model aliases (inherit target model's metadata)
     alias_map = registry.get_alias_cache()
     for alias_name, target_model in alias_map.items():
@@ -204,6 +215,7 @@ async def list_models(
                 quantization=data["quantization"],
                 family=data["family"],
                 reasoning=data.get("reasoning"),
+                sampling=data.get("sampling"),
                 is_alias=data.get("is_alias"),
                 alias_target=data.get("alias_target"),
             )
