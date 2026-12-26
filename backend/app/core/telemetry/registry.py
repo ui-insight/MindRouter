@@ -663,6 +663,24 @@ class BackendRegistry:
                 servers = await crud.get_extract_servers(own)
         return await _monitored_state(servers, url, self.is_backend_available)
 
+    async def upstream_plan(self, engine: str, servers, db: Optional[AsyncSession] = None):
+        """How a request reaches one ``/v1/systemone`` or extraction model:
+        its copies (``servers``: (url, api_key) pairs) sorted into scheduled
+        replicas, a server to dial directly, or a reason none can answer
+        (core/scheduler/upstream_dispatch.py, ``ServerPlan``). ``engine`` is
+        ``"decision"`` or ``"extract"``; a copy is registered when a backend
+        of that engine has the same URL (compared as in
+        ``decision_server_state``). Pass the request's own session."""
+        from backend.app.core.scheduler.upstream_dispatch import plan_servers
+
+        lookup = crud.get_extract_servers if engine == "extract" else crud.get_decision_servers
+        if db is not None:
+            rows = await lookup(db)
+        else:
+            async with get_async_db_context() as own:
+                rows = await lookup(own)
+        return await plan_servers(servers, rows, self.is_backend_available)
+
     async def model_exists(self, model_name: str) -> bool:
         """Check if a model is available on any healthy backend."""
         backends = await self.get_backends_with_model(model_name)

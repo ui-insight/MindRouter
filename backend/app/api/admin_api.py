@@ -1013,50 +1013,61 @@ async def get_queue(
 
 
 async def _add_decision_capacity(db: AsyncSession, capacity_by_model: Dict[str, Any]) -> None:
-    """Count decision servers (e.g. Clef) under the model name callers use.
+    """Count decision servers (e.g. Clef) and extraction servers (Clairic)
+    under the model name callers use, every registered copy of each.
 
-    A ``decision`` backend has no model rows: /v1/systemone reaches it through
-    ``decisions.upstreams``, matched to the backend by URL, so the models join
-    above never sees it and the model would show "No backends"."""
+    A ``decision`` or ``extract`` backend has no model rows: /v1/systemone and
+    /v1/systemone/extract reach it through ``decisions.upstreams`` /
+    ``extract.upstreams`` (an entry's url and its replicas), matched to the
+    backend by URL, so the models join above never sees it and the model would
+    show "No backends"."""
     from sqlalchemy import select
 
     from backend.app.core.telemetry.registry import normalize_server_url
     from backend.app.db.models import Backend
     from backend.app.services.decisions.upstream import parse_upstreams
+    from backend.app.services.extract.upstream import parse_extract_upstreams
 
-    upstreams, _ = parse_upstreams(await crud.get_config_json(db, "decisions.upstreams", {}))
-    if not upstreams:
-        return
-    rows = (
-        await db.execute(
-            select(Backend.name, Backend.url, Backend.status, Backend.max_concurrent, Backend.current_concurrent)
-            .where(Backend.engine == BackendEngine.DECISION, Backend.status != BackendStatus.DISABLED)
-            .order_by(Backend.name)
-        )
-    ).all()
-    for name, upstream in upstreams.items():
-        wanted = normalize_server_url(upstream.url)
-        matches = [row for row in rows if normalize_server_url(row.url or "") == wanted]
-        if not matches:
+    settings = (
+        ("decisions.upstreams", parse_upstreams, BackendEngine.DECISION),
+        ("extract.upstreams", parse_extract_upstreams, BackendEngine.EXTRACT),
+    )
+    for key, parse, engine in settings:
+        upstreams, _ = parse(await crud.get_config_json(db, key, {}))
+        if not upstreams:
             continue
-        # An upstream is one server: two rows with the same URL are the same
-        # machine registered twice, not twice the capacity. Show one, healthy first.
-        row = next((r for r in matches if getattr(r.status, "value", r.status) == "healthy"), matches[0])
-        status_value = getattr(row.status, "value", row.status)
-        entry = capacity_by_model.setdefault(
-            name, {"backends": [], "total_max_concurrent": 0, "healthy_backends": 0}
-        )
-        entry["backends"].append(
-            {
-                "name": row.name,
-                "status": status_value,
-                "max_concurrent": row.max_concurrent,
-                "current_concurrent": row.current_concurrent,
-            }
-        )
-        entry["total_max_concurrent"] += row.max_concurrent or 0
-        if status_value == "healthy":
-            entry["healthy_backends"] += 1
+        rows = (
+            await db.execute(
+                select(Backend.name, Backend.url, Backend.status, Backend.max_concurrent,
+                       Backend.current_concurrent)
+                .where(Backend.engine == engine, Backend.status != BackendStatus.DISABLED)
+                .order_by(Backend.name)
+            )
+        ).all()
+        for name, upstream in upstreams.items():
+            for url, _api_key in upstream.servers:
+                wanted = normalize_server_url(url)
+                matches = [row for row in rows if normalize_server_url(row.url or "") == wanted]
+                if not matches:
+                    continue
+                # A URL is one server: two rows with the same URL are the same
+                # machine registered twice, not twice the capacity. Show one, healthy first.
+                row = next((r for r in matches if getattr(r.status, "value", r.status) == "healthy"), matches[0])
+                status_value = getattr(row.status, "value", row.status)
+                entry = capacity_by_model.setdefault(
+                    name, {"backends": [], "total_max_concurrent": 0, "healthy_backends": 0}
+                )
+                entry["backends"].append(
+                    {
+                        "name": row.name,
+                        "status": status_value,
+                        "max_concurrent": row.max_concurrent,
+                        "current_concurrent": row.current_concurrent,
+                    }
+                )
+                entry["total_max_concurrent"] += row.max_concurrent or 0
+                if status_value == "healthy":
+                    entry["healthy_backends"] += 1
 
 
 @router.get("/queue/monitor")

@@ -32,6 +32,9 @@ class JobModality(str, Enum):
     RERANKING = "reranking"
     IMAGE_GENERATION = "image_generation"
     VIDEO_GENERATION = "video_generation"
+    # Model-less System One servers (core/scheduler/upstream_dispatch.py)
+    DECISION = "decision"
+    EXTRACT = "extract"
 
 
 @dataclass

@@ -171,6 +171,40 @@ class TestDecisionCapacity:
         await db.commit()
         assert await _capacity(db) == {}
 
+    async def test_every_registered_copy_counts(self, db):
+        from backend.app.db.models import BackendEngine, BackendStatus
+
+        await _backend(db, 78, "aspen4-gpu1-clef", CLEF_URL, BackendEngine.DECISION, BackendStatus.HEALTHY, 2)
+        await _backend(db, 90, "aspen5-gpu1-clef", "https://aspen5:8001", BackendEngine.DECISION,
+                       BackendStatus.UNHEALTHY, 2)
+        await _upstreams(db, {"clef": {"url": CLEF_URL, "replicas": [{"url": "https://aspen5:8001/"},
+                                                                      {"url": "https://unregistered:8001"}]}})
+        await db.commit()
+
+        cap = await _capacity(db)
+        assert [b["name"] for b in cap["clef"]["backends"]] == ["aspen4-gpu1-clef", "aspen5-gpu1-clef"]
+        assert cap["clef"]["total_max_concurrent"] == 4 and cap["clef"]["healthy_backends"] == 1
+
+    async def test_extraction_servers_are_shown_under_their_model_name(self, db):
+        from backend.app.db.models import AppConfig, BackendEngine, BackendStatus
+
+        await _backend(db, 21, "aspen4-gpu2-clairic", "https://aspen4:8011", BackendEngine.EXTRACT,
+                       BackendStatus.HEALTHY, 2)
+        await _backend(db, 82, "marten-gpu0-clairic", "https://marten:8001", BackendEngine.EXTRACT,
+                       BackendStatus.HEALTHY, 2)
+        # A decision backend at an extract URL (spelled differently: URLs are unique per row) is not Clairic.
+        await _backend(db, 78, "aspen4-gpu1-clef", "https://aspen4:8011/", BackendEngine.DECISION,
+                       BackendStatus.HEALTHY, 1)
+        db.add(AppConfig(key="extract.upstreams", value=json.dumps(
+            {"clairic": {"url": "https://aspen4:8011", "images": True,
+                         "replicas": [{"url": "https://marten:8001"}]}})))
+        await db.commit()
+
+        cap = await _capacity(db)
+        assert set(cap) == {"clairic"}
+        assert [b["name"] for b in cap["clairic"]["backends"]] == ["aspen4-gpu2-clairic", "marten-gpu0-clairic"]
+        assert cap["clairic"]["total_max_concurrent"] == 4 and cap["clairic"]["healthy_backends"] == 2
+
 
 class TestQueueMonitorEndpoint:
     async def test_clef_row_has_its_backend(self, db):
