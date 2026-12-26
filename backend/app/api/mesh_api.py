@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.auth import authenticate_request
 from backend.app.api.model_availability import AVAILABLE, model_availability, openai_error
+from backend.app.core.image_formats import DOCUMENT_FORMATS
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.db import crud
 from backend.app.db.models import ApiKey, BackendEngine, MeshJob, MeshJobStatus, Modality, User
@@ -249,7 +250,7 @@ def sniff_image(data: bytes) -> str:
     from PIL import Image
 
     try:
-        with Image.open(io.BytesIO(data)) as img:
+        with Image.open(io.BytesIO(data), formats=DOCUMENT_FORMATS) as img:
             fmt = img.format
             width, height = img.size
     except Exception:

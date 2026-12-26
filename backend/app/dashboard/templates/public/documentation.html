@@ -166,13 +166,11 @@
 |  +---------+  |  +--------+ |
 +---------------+-------------+
 
-MCP Client (Claude Code, Cursor, etc.)
+MCP Client (Claude Code, Cursor, Claude Desktop, etc.)
         |
-        +--&gt; Streamable HTTP  &rarr; POST /mcp (stateless, served by the main app)
-        |
-        v  SSE transport (legacy)
+        v  Streamable HTTP: POST /mcp (stateless; any app worker answers)
 +-----------------------------+
-|    MCP Server Container     |  &larr; /mcp/sse (dedicated single-worker process)
+|  MindRouter app: web_search |
 +-----------------------------+
         |
         v
@@ -184,7 +182,7 @@ MCP Client (Claude Code, Cursor, etc.)
                 <ul>
                     <li>A <strong>Node</strong> is a physical GPU server running a sidecar agent.</li>
                     <li>A <strong>Backend</strong> is an inference endpoint (Ollama or vLLM instance) running on a node. Multiple backends can share a node, each assigned specific GPUs via <code>gpu_indices</code>.</li>
-                    <li>The <strong>MCP Server</strong> exposes MindRouter tools (e.g., web search) to MCP-compatible agents. The current <strong>Streamable HTTP</strong> transport is stateless and served directly by the main multi-worker app at <code>POST /mcp</code>. The deprecated <strong>HTTP+SSE</strong> transport needs session affinity, so it runs in a separate single-worker container that the main app proxies <code>/mcp/sse</code> and <code>/mcp/messages/</code> to.</li>
+                    <li>The <strong>MCP Server</strong> exposes MindRouter tools (e.g., web search) to MCP-compatible agents over the <strong>Streamable HTTP</strong> transport at <code>POST /mcp</code>. It is stateless, so every worker of the main app serves it and any worker can answer any request. The legacy HTTP+SSE transport (<code>/mcp/sse</code>) and the separate single-worker container it needed were removed in 2.9.122 (see <a href="#mcp-servers">MCP Servers</a>).</li>
                 </ul>
             </section>
 
@@ -196,11 +194,23 @@ MCP Client (Claude Code, Cursor, etc.)
 
                 <h3>Prerequisites</h3>
                 <ul>
-                    <li>Docker and Docker Compose</li>
-                    <li>Python 3.11+ (for local development)</li>
+                    <li><strong>A server install:</strong> a Linux host (Rocky Linux 8 or 10, or Ubuntu 24.04) with Docker Engine and the Compose plugin 2.24 or later, plus git, openssl and curl. Ports 80 and 443 free, and ideally a DNS name and a TLS certificate for the host.</li>
+                    <li><strong>Local development:</strong> Docker with Compose, and Python 3.11+.</li>
                 </ul>
 
-                <h3>Quickstart with Docker Compose</h3>
+                <h3>Installing on a server</h3>
+                <p>The production stack (<code>docker-compose.prod.yml</code>: nginx with TLS, the app, MariaDB, an archive MariaDB and Redis) can be installed two ways:</p>
+                <ul>
+                    <li><strong>With the installer (recommended).</strong> It asks for the hostname, a certificate (or makes a self-signed one), the data directory, the admin password and whether to include LibreOffice, then writes <code>.env</code> with new secrets, builds, migrates, creates the first admin and checks the result. Running it again upgrades to a newer release. See the <a href="https://github.com/ui-insight/MindRouter/blob/main/docs/installer.md">installer guide</a>.</li>
+                    <li><strong>By hand.</strong> The <a href="https://github.com/ui-insight/MindRouter/blob/main/deploy/DEPLOYMENT.md">deployment guide</a> does the same steps one command at a time, for operators who want to see or change each step, lay out data and secrets their own way, or use a host Apache instead of the stack's nginx. The installer can later take over a hand-made install that uses the stack's own nginx.</li>
+                </ul>
+<pre><code>git clone https://github.com/ui-insight/MindRouter.git
+cd MindRouter
+./install.sh</code></pre>
+                <p>Either way, installing Docker and, afterwards, registering GPU nodes and inference backends are done by hand.</p>
+
+                <h3>Quickstart with Docker Compose (development)</h3>
+                <p>For working on MindRouter itself, <code>docker-compose.yml</code> runs the app with development defaults:</p>
                 <pre><code># 1. Clone and configure
 git clone &lt;repository-url&gt;
 cd mindrouter
@@ -238,8 +248,8 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                     </tbody>
                 </table>
                 <div class="alert alert-warning">
-                    <strong>Development credentials &mdash; not for production.</strong>
-                    <code>admin123</code> is a documented default and must never be left in place on a reachable deployment. Seed production once with <code>ADMIN_PASSWORD</code> set to a strong secret, then change the password from the dashboard. This first admin is what lets you reach Admin &rarr; Branding, SSO configuration, and node registration.
+                    <strong>Development credentials: not for production.</strong>
+                    <code>admin123</code> is a documented default and must never be left in place on a reachable deployment. In production, <code>./install.sh</code> creates the first admin (it asks for the password or generates one, and keeps the API key in a private file). Installing by hand, create it with <code>python -m backend.app.bootstrap admin</code>, which asks for the password and prints only the new API key (<code>deploy/DEPLOYMENT.md</code>, Step 8). The same command line has <code>check</code>, which checks the configuration before anything starts, and <code>schema</code>, which says whether the database schema matches this release. This first admin is what lets you reach Admin &rarr; Branding, SSO configuration, and node registration.
                 </div>
 
                 <h3>Accessing the Application</h3>
@@ -339,7 +349,7 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                         <tr><td>POST</td><td><code>/v1/rerank</code></td><td>API Key</td><td>Rerank documents against a query</td></tr>
                         <tr><td>POST</td><td><code>/v1/score</code></td><td>API Key</td><td>Score similarity between text pairs</td></tr>
                         <tr><td>POST</td><td><code>/v1/tokenize</code></td><td>API Key</td><td>Count input tokens for a request</td></tr>
-                        <tr><td>POST</td><td><code>/v1/ocr</code></td><td>API Key</td><td><a href="#ocr">OCR</a> images/PDFs/Office docs to markdown or JSON (multipart)</td></tr>
+                        <tr><td>POST</td><td><code>/v1/ocr</code></td><td>API Key</td><td><a href="#ocr">OCR</a> images/PDFs/Office docs to markdown or JSON (multipart; Office docs need LibreOffice on the server)</td></tr>
                         <tr><td>POST</td><td><code>/v1/ocrmd</code></td><td>API Key</td><td>Same OCR pipeline as <code>/v1/ocr</code>, returns raw <code>text/markdown</code></td></tr>
                         <tr><td>POST</td><td><code>/v1/search</code></td><td>API Key</td><td><a href="#web-search">Web search</a> via the configured provider (also served at <code>/api/search</code>)</td></tr>
                         <tr><td>POST</td><td><code>/v1/systemone</code></td><td>API Key</td><td><a href="#decisions-api">Decisions (System One)</a>: typed yes/no, choice and score answers with probabilities, text and images (also served at <code>/v1/decisions</code>; TypeSafe/Jev compatible)</td></tr>
@@ -1152,7 +1162,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                     </thead>
                     <tbody>
                         <tr><td>GET</td><td><code>/healthz</code></td><td>None</td><td>Liveness probe (always 200 if app is running)</td></tr>
-                        <tr><td>GET</td><td><code>/readyz</code></td><td>None</td><td>Readiness probe (checks DB + healthy backends)</td></tr>
+                        <tr><td>GET</td><td><code>/readyz</code></td><td>None</td><td>Readiness probe (checks the database, that its schema is at this release's revision, and healthy backends)</td></tr>
                         <tr><td>GET</td><td><code>/metrics</code></td><td>None</td><td>Prometheus metrics (text format)</td></tr>
                         <tr><td>GET</td><td><code>/status</code></td><td>None</td><td>Cluster status summary (JSON)</td></tr>
                         <tr><td>GET</td><td><code>/api/cluster/total-tokens</code></td><td>None</td><td>Total tokens ever served (cached 10s)</td></tr>
@@ -2044,12 +2054,20 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                     <li><code>POST /v1/ocrmd</code> returns <strong>just the text, as Markdown</strong> (<code>Content-Type: text/markdown</code>); the <code>degraded</code> flag comes as an <code>X-OCR-Degraded</code> header. Use it when you only want the text: to save it, or to pass it on, for example as the <code>state</code> of an <a href="#extract-api">extraction</a> request.</li>
                 </ul>
 
-                <h4>Supported Formats</h4>
-                <ul>
-                    <li><strong>Images:</strong> PNG, JPEG, WebP, GIF, TIFF, BMP (including multi-frame GIF/TIFF)</li>
-                    <li><strong>PDF:</strong> Converted to page images at configurable DPI (default 200)</li>
-                    <li><strong>Office:</strong> DOCX, PPTX, XLSX &mdash; converted to PDF via LibreOffice, then to images</li>
-                </ul>
+                <h4 id="ocr-formats">Supported Formats</h4>
+                <p>Images and PDFs work on every MindRouter installation. Office documents also need LibreOffice on the server, which is optional when MindRouter is installed:</p>
+                <table class="table table-sm">
+                    <thead><tr><th scope="col">Format</th><th scope="col">With LibreOffice (default install)</th><th scope="col">Without LibreOffice</th></tr></thead>
+                    <tbody>
+                        <tr><th scope="row">Images: PNG, JPEG, WebP, GIF, TIFF, BMP (including multi-frame GIF and TIFF)</th><td>Yes</td><td>Yes</td></tr>
+                        <tr><th scope="row">PDF</th><td>Yes, converted to page images at a configurable DPI (default 200)</td><td>Yes</td></tr>
+                        <tr><th scope="row">Office: DOCX, PPTX, XLSX, and the older DOC, PPT, XLS</th><td>Yes, laid out into PDF pages by LibreOffice, then read like a PDF</td><td>No: refused with <code>415 Unsupported Media Type</code></td></tr>
+                    </tbody>
+                </table>
+                {% if office_ocr_available is defined %}
+                <p><strong>On this server:</strong> {% if office_ocr_available %}Office documents are supported (LibreOffice is installed).{% else %}Office documents are <strong>not</strong> supported (this installation was built without LibreOffice). Save or export them as PDF and send the PDF instead.{% endif %}</p>
+                {% endif %}
+                <p><strong>Why LibreOffice.</strong> MindRouter uses LibreOffice for one job: preparing Office documents for OCR. It lays the document out into pages, the way it would print, and those pages go to the OCR model as images. The model then sees the document as a person would, so it keeps the reading order of columns, text boxes, tables and slides, and reads text that exists only inside pictures, such as a scanned page pasted into a report or a screenshot on a slide. LibreOffice also opens the older DOC, PPT and XLS formats. It is a large dependency, though, so administrators can leave it out for a much smaller installation. Without it, <code>/v1/ocr</code> and <code>/v1/ocrmd</code> still read images and PDFs, and answer an Office document with <code>415</code> and a message asking for a PDF; nothing is charged to your quota. Chat attachments are not affected either way: the chat reads the text of DOCX, XLSX and PPTX files directly.</p>
 
                 <h4>How It Works</h4>
                 <ol>
@@ -2071,7 +2089,7 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                 <table class="table table-sm">
                     <thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Description</th></tr></thead>
                     <tbody>
-                        <tr><td><code>file</code></td><td>file</td><td><em>required</em></td><td>The document to OCR (image, PDF, or Office file)</td></tr>
+                        <tr><td><code>file</code></td><td>file</td><td><em>required</em></td><td>The document to OCR: an image, a PDF, or an Office file where the server has LibreOffice (see <a href="#ocr-formats">Supported Formats</a>)</td></tr>
                         <tr><td><code>model</code></td><td>string</td><td>Admin-configured</td><td>Multimodal model to use (must support vision)</td></tr>
                         <tr><td><code>output_format</code></td><td>string</td><td><code>markdown</code></td><td><code>markdown</code> or <code>json</code></td></tr>
                         <tr><td><code>chunk_size</code></td><td>int</td><td>6</td><td>Pages per chunk for multi-page documents</td></tr>
@@ -2500,22 +2518,35 @@ with TypeSafeClient() as client:
             <section id="mcp-servers">
                 <h2><i class="bi bi-plug"></i> MCP Servers</h2>
                 <p>MindRouter provides <a href="https://modelcontextprotocol.io/" target="_blank">Model Context Protocol (MCP)</a> servers that expose MindRouter APIs as tools for agentic systems like <strong>Claude Code</strong>, <strong>CoWork</strong>, <strong>Cursor</strong>, and other MCP-compatible clients.</p>
-                <p>Two connection options are available:</p>
+                <div class="alert alert-warning mb-3" id="mcp-sse-removed">
+                    <strong>Changed in 2.9.122: MindRouter speaks only the MCP Streamable HTTP transport.</strong>
+                    The legacy HTTP+SSE transport (MCP specification 2024-11-05) was removed:
+                    requests to <code>/mcp/sse</code> and <code>/mcp/messages/</code> now return
+                    <code>410 Gone</code> with directions. If your MCP client is configured with
+                    <code>"type": "sse"</code> or a URL ending in <code>/mcp/sse</code>, change it to
+                    <code>"type": "http"</code> and <code>https://mindrouter.uidaho.edu/mcp</code>, keeping the
+                    same <code>Authorization: Bearer</code> header (see Option 1). Claude Desktop extension
+                    users must install the updated extension, version 2.0.0 (see Option 2). A client that
+                    cannot speak Streamable HTTP can use the local stdio server (Option 3) instead.
+                </div>
+
+                <p>Three connection options are available:</p>
                 <ul>
-                    <li><strong>Hosted SSE server (recommended)</strong> &mdash; Connect directly to MindRouter&rsquo;s built-in MCP endpoint. No local dependencies or setup required.</li>
+                    <li><strong>Hosted server (recommended)</strong> &mdash; Connect directly to MindRouter&rsquo;s built-in MCP endpoint, <code>POST /mcp</code>, over the Streamable HTTP transport. No local dependencies or setup required.</li>
+                    <li><strong>Claude Desktop extension</strong> &mdash; A one-click install for the Claude Desktop app. It bridges Claude Desktop to the hosted endpoint.</li>
                     <li><strong>Local stdio server</strong> &mdash; Run the MCP server on your machine. Requires Python and a few packages.</li>
                 </ul>
 
                 <div class="bg-light border rounded p-3 mb-3">
                     <pre class="mb-0" style="font-size: 0.85rem;">Agent (Claude Code, Cursor, CoWork, etc.)
-  &boxvr;&horbar;&horbar; SSE transport      &longrightarrow; MindRouter SSE MCP Server (hosted) &longrightarrow; Search backend
-  &boxvr;&horbar;&horbar; Desktop Extension  &longrightarrow; SSE bridge (.mcpb)    &longrightarrow; SSE &longrightarrow; MindRouter MCP Server
+  &boxvr;&horbar;&horbar; Streamable HTTP    &longrightarrow; POST /mcp on MindRouter (hosted)    &longrightarrow; Search backend
+  &boxvr;&horbar;&horbar; Desktop Extension  &longrightarrow; stdio bridge (.mcpb) &longrightarrow; POST /mcp &longrightarrow; MindRouter MCP server
   &boxur;&horbar;&horbar; stdio transport    &longrightarrow; MCP Server (local Python process)  &longrightarrow; HTTPS &longrightarrow; MindRouter API</pre>
                 </div>
 
                 <h3>Available Tools</h3>
                 <table class="table table-sm table-bordered">
-                    <thead><tr><th>Tool</th><th>Tool Name</th><th>Description</th><th>Hosted SSE</th><th>Local Source</th></tr></thead>
+                    <thead><tr><th>Tool</th><th>Tool Name</th><th>Description</th><th>Hosted endpoint</th><th>Local Source</th></tr></thead>
                     <tbody>
                         <tr>
                             <td><strong>Web Search</strong></td>
@@ -2528,7 +2559,7 @@ with TypeSafeClient() as client:
                 </table>
 
                 <h3>Option 1: Hosted Server (Recommended)</h3>
-                <p>The simplest way to connect. MindRouter hosts the MCP server &mdash; no Python, no dependencies, no local processes. Just add a few lines to your MCP client config.</p>
+                <p>The simplest way to connect. MindRouter hosts the MCP server &mdash; no Python, no dependencies, no local processes. Just add a few lines to your MCP client config. MindRouter uses the MCP <strong>Streamable HTTP</strong> transport (MCP specification 2025-03-26 and later), so the client type is <code>"http"</code>.</p>
 
                 <h4>1. Get your API key</h4>
                 <p>Generate an API key from the <a href="/dashboard/api-keys">API Keys</a> page in the MindRouter dashboard.</p>
@@ -2550,12 +2581,22 @@ with TypeSafeClient() as client:
 <pre><code>claude mcp add --transport http \
   -H "Authorization: Bearer mr2_your_key_here" \
   mindrouter https://mindrouter.uidaho.edu/mcp</code></pre>
+                <p>Or in Codex (CLI or desktop app), which reads the key from an environment variable:</p>
+<pre><code>codex mcp add mindrouter --url https://mindrouter.uidaho.edu/mcp \
+  --bearer-token-env-var MINDROUTER_API_KEY</code></pre>
+                <p>That adds this to <code>~/.codex/config.toml</code>; export <code>MINDROUTER_API_KEY=mr2_your_key_here</code> before starting Codex:</p>
+<pre><code>[mcp_servers.mindrouter]
+url = "https://mindrouter.uidaho.edu/mcp"
+bearer_token_env_var = "MINDROUTER_API_KEY"</code></pre>
 
-                <p><strong>Legacy SSE endpoint (deprecated).</strong> Clients that
-                cannot speak Streamable HTTP may still use <code>"type": "sse"</code>
-                against <code>https://mindrouter.uidaho.edu/mcp/sse</code>. That
-                transport is deprecated by the MCP specification and will be removed
-                in a future release &mdash; please migrate to <code>/mcp</code>.</p>
+                <p><strong>Moving from the old SSE endpoint.</strong> <code>"type": "sse"</code>
+                with <code>https://mindrouter.uidaho.edu/mcp/sse</code> no longer works: that
+                transport was removed in 2.9.122 and the address returns <code>410 Gone</code>.
+                Change the type to <code>"http"</code> and the URL to
+                <code>https://mindrouter.uidaho.edu/mcp</code>, as above. In Claude Code, remove
+                the old entry with <code>claude mcp remove mindrouter</code> and add it again
+                with the command above, with the same <code>--scope</code> as the old entry if
+                you gave it one (for example <code>--scope user</code>).</p>
 
                 <h4>3. Verify</h4>
                 <p>In Claude Code, run <code>/mcp</code> to confirm the connection and the <code>web_search</code> tool is listed. In other clients, check your MCP server status panel.</p>
@@ -2563,6 +2604,13 @@ with TypeSafeClient() as client:
                 <div class="alert alert-info mb-3">
                     <strong>Authentication:</strong> The hosted MCP server authenticates with your MindRouter API key via the <code>Authorization: Bearer</code> or <code>X-API-Key</code> header. Each search deducts the same token cost as the REST API.
                 </div>
+
+                <p><strong>For client authors:</strong> send each JSON-RPC message as a <code>POST</code>
+                to <code>/mcp</code> with <code>Accept: application/json, text/event-stream</code> (other
+                values get <code>406 Not Acceptable</code>) and your API key on every request. Replies are
+                SSE-framed by default. The server is stateless: it issues no <code>Mcp-Session-Id</code> and sends no
+                server-initiated messages, so there is no session to keep and nothing to resume. A missing
+                or invalid key gets <code>401</code> with <code>{"error": "..."}</code>.</p>
 
                 <h3>Option 2: Claude Desktop Extension</h3>
                 <p>For <strong>Claude Desktop</strong> (the standalone app), install the MindRouter extension for one-click setup &mdash; no terminal, no dependencies, no config files.</p>
@@ -2574,15 +2622,19 @@ with TypeSafeClient() as client:
                 <p>Double-click the <code>.mcpb</code> file, or open Claude Desktop and go to <strong>Settings &rarr; Extensions &rarr; Advanced settings &rarr; Install Extension&hellip;</strong> and select the file.</p>
 
                 <h4>3. Configure</h4>
-                <p>Enter your MindRouter API key when prompted. The server URL defaults to <code>https://mindrouter.uidaho.edu/mcp/sse</code> &mdash; change it only if you run your own MindRouter instance.</p>
+                <p>Enter your MindRouter API key when prompted. The server URL defaults to <code>https://mindrouter.uidaho.edu/mcp</code> &mdash; change it only if you run your own MindRouter instance.</p>
 
-                <p><em>Note:</em> the desktop extension still bridges over the legacy
-                SSE transport. It continues to work for the duration of the
-                deprecation window and will be migrated to <code>/mcp</code> in a
-                future release.</p>
+                <p><strong>Upgrading from version 1.x of the extension:</strong> versions
+                before 2.0.0 connected through the legacy SSE transport, which was removed in
+                2.9.122, so they no longer connect: Claude Desktop shows MindRouter as failed or
+                disconnected, and the extension&rsquo;s log shows <code>SSE connect failed: 410</code>.
+                Version 1.x cannot show the server&rsquo;s directions and does not update itself.
+                Download <code>mindrouter.mcpb</code> again and
+                install it over the old one, entering your API key again if asked. A saved server
+                URL ending in the removed <code>/mcp/sse</code> address is converted to <code>/mcp</code> automatically.</p>
 
                 <div class="alert alert-info mb-3">
-                    <strong>How it works:</strong> The extension runs a lightweight bridge script (bundled inside the <code>.mcpb</code>) that connects to MindRouter&rsquo;s hosted SSE server and translates it to the stdio transport that Claude Desktop expects. Claude Desktop provides the Node.js runtime &mdash; no local installation required.
+                    <strong>How it works:</strong> The extension runs a lightweight bridge script (bundled inside the <code>.mcpb</code>). Claude Desktop talks to it over stdio, and it relays each MCP message to MindRouter&rsquo;s <code>POST /mcp</code> endpoint (Streamable HTTP) with your API key, then passes the reply back. Claude Desktop provides the Node.js runtime &mdash; no local installation required.
                 </div>
 
                 <h3>Option 3: Local stdio Server</h3>
@@ -2626,18 +2678,18 @@ with TypeSafeClient() as client:
 
                 <h3>Connection Options Comparison</h3>
                 <table class="table table-sm table-bordered">
-                    <thead><tr><th>Feature</th><th>Hosted SSE</th><th>Desktop Extension</th><th>Local stdio</th></tr></thead>
+                    <thead><tr><th>Feature</th><th>Hosted (Streamable HTTP)</th><th>Desktop Extension</th><th>Local stdio</th></tr></thead>
                     <tbody>
                         <tr><td><strong>Best for</strong></td><td>Claude Code, Cursor, CoWork</td><td>Claude Desktop app</td><td>Self-hosted / advanced</td></tr>
                         <tr><td><strong>Setup</strong></td><td>3-line JSON config or CLI</td><td>Double-click <code>.mcpb</code> file</td><td>Install Python + packages</td></tr>
                         <tr><td><strong>Dependencies</strong></td><td>None</td><td>None (runtime bundled)</td><td>Python 3.11+, <code>mcp[cli]</code>, <code>httpx</code></td></tr>
-                        <tr><td><strong>Transport</strong></td><td>SSE over HTTPS</td><td>SSE bridge &rarr; stdio</td><td>stdio (local process)</td></tr>
+                        <tr><td><strong>Transport</strong></td><td>Streamable HTTP over HTTPS (<code>POST /mcp</code>)</td><td>stdio &rarr; bridge &rarr; <code>POST /mcp</code></td><td>stdio (local process)</td></tr>
                         <tr><td><strong>Technical skill</strong></td><td>Edit JSON or run CLI</td><td>None</td><td>Python environment setup</td></tr>
                     </tbody>
                 </table>
 
                 <h3>Other MCP-Compatible Clients</h3>
-                <p>Both hosted and local MCP servers work with any MCP-compatible client:</p>
+                <p>The hosted server works with any MCP client that supports the Streamable HTTP transport; the local stdio server works with any MCP client:</p>
                 <ul>
                     <li><strong>Cursor</strong> &mdash; Configure in <code>.cursor/mcp.json</code></li>
                     <li><strong>CoWork</strong> &mdash; Add in your workspace MCP configuration</li>
@@ -2687,11 +2739,11 @@ cp -r agentic_ai/skills/web-search .claude/skills/</code></pre>
 
                 <h3>Skills vs MCP Servers</h3>
                 <table class="table table-sm table-bordered">
-                    <thead><tr><th>Feature</th><th>Skills</th><th>MCP (Hosted SSE)</th><th>MCP (Local stdio)</th></tr></thead>
+                    <thead><tr><th>Feature</th><th>Skills</th><th>MCP (Hosted)</th><th>MCP (Local stdio)</th></tr></thead>
                     <tbody>
-                        <tr><td><strong>Format</strong></td><td>Markdown + YAML frontmatter</td><td>SSE endpoint (server-hosted)</td><td>Python MCP server</td></tr>
+                        <tr><td><strong>Format</strong></td><td>Markdown + YAML frontmatter</td><td>Streamable HTTP endpoint (server-hosted, <code>POST /mcp</code>)</td><td>Python MCP server</td></tr>
                         <tr><td><strong>Setup</strong></td><td>Copy folder into agent&rsquo;s skill directory</td><td>3-line JSON config</td><td>Install Python + packages + config</td></tr>
-                        <tr><td><strong>Scope</strong></td><td>Any agent that reads markdown skill files</td><td colspan="2">Any MCP-compatible client</td></tr>
+                        <tr><td><strong>Scope</strong></td><td>Any agent that reads markdown skill files</td><td>MCP clients with Streamable HTTP support</td><td>Any MCP client</td></tr>
                         <tr><td><strong>Dependencies</strong></td><td>None (uses curl / shell)</td><td>None</td><td>Python, <code>mcp[cli]</code>, <code>httpx</code></td></tr>
                     </tbody>
                 </table>
@@ -2937,18 +2989,18 @@ docker run --rm --gpus all nvidia/cuda:12.2.0-base-ubuntu22.04 nvidia-smi</code>
                 </ul>
 
                 <h3>Archive Database</h3>
-                <p>The archive database is a second MariaDB container (<code>mariadb-archive</code>) defined in <code>docker-compose.yml</code>. It runs alongside the primary database and stores archived records in FK-free tables that mirror the app schema.</p>
+                <p>The archive database is a second MariaDB container (<code>mariadb-archive</code>, listening on port 3307) that both Compose files start alongside the primary database. It stores archived records in FK-free tables that mirror the app schema.</p>
 
-                <p>The archive DB is <strong>optional</strong>. If <code>ARCHIVE_DATABASE_URL</code> is not set, the retention system still works — expired data is simply deleted without archival.</p>
+                <p>The archive DB is <strong>optional</strong>. The app uses it only when <code>ARCHIVE_DATABASE_URL</code> is set; otherwise the retention system still works, but expired data is deleted without archival, even though the <code>mariadb-archive</code> container is running.</p>
 
                 <h4>Configuration</h4>
-                <p>Add the following environment variable to enable archival:</p>
-<pre>ARCHIVE_DATABASE_URL=mysql+pymysql://mindrouter_archive:&lt;password&gt;@mariadb-archive:3306/mindrouter_archive</pre>
-
-                <p>The Docker Compose files include a <code>mariadb-archive</code> service that is started automatically. In production, configure the archive password variables in your <code>.env.prod</code> file:</p>
-<pre>MYSQL_ARCHIVE_ROOT_PASSWORD=&lt;secure-root-password&gt;
-MYSQL_ARCHIVE_PASSWORD=&lt;secure-password&gt;
-ARCHIVE_DATABASE_URL=mysql+pymysql://mindrouter_archive:&lt;secure-password&gt;@mariadb-archive:3306/mindrouter_archive</pre>
+                <p>The URL depends on the stack, because the two stacks set up the archive container differently:</p>
+                <ul>
+                    <li><strong><code>docker-compose.prod.yml</code></strong> (the production stack in <code>deploy/DEPLOYMENT.md</code>): the archive container is created with the same user, password and database name as the primary one. Set this in <code>.env</code> (it is in <code>.env.prod.example</code>), with the password from <code>MYSQL_PASSWORD</code>:
+<pre>ARCHIVE_DATABASE_URL=mysql+pymysql://mindrouter:&lt;MYSQL_PASSWORD&gt;@mariadb-archive:3307/mindrouter</pre></li>
+                    <li><strong><code>docker-compose.yml</code></strong> (host networking): the archive container has its own user and database, <code>mindrouter_archive</code>, with passwords from <code>MYSQL_ARCHIVE_ROOT_PASSWORD</code> and <code>MYSQL_ARCHIVE_PASSWORD</code> in <code>.env</code>, and the compose file already sets <code>ARCHIVE_DATABASE_URL=mysql+pymysql://mindrouter_archive:&lt;MYSQL_ARCHIVE_PASSWORD&gt;@127.0.0.1:3307/mindrouter_archive</code> for the app.</li>
+                </ul>
+                <p>At startup the app logs <code>archive_db_initialized</code> when it reaches the archive database, or <code>archive_db_init_failed</code> when it cannot.</p>
 
                 <p>Archive tables are created automatically at startup via <code>create_all(checkfirst=True)</code> — no Alembic migration is needed for the archive database.</p>
 
@@ -3575,7 +3627,7 @@ Hello from MindRouter!</code></pre>
             <!-- Section 14: Configuration Reference -->
             <section id="configuration-reference">
                 <h2>Configuration Reference</h2>
-                <p>All settings are loaded from environment variables or <code>.env</code> / <code>.env.prod</code> files. Variable names are case-insensitive.</p>
+                <p>All settings are loaded from environment variables. Under Docker Compose they come from the host <code>.env</code> file next to the compose file (and, for installs of <code>docker-compose.prod.yml</code> from before 2.9.124, <code>.env.prod</code>). Variable names are case-insensitive.</p>
 
                 <h3>Application</h3>
                 <table class="table table-bordered table-sm">
@@ -3585,7 +3637,7 @@ Hello from MindRouter!</code></pre>
                     <tbody>
                         <tr><td><code>APP_NAME</code></td><td>str</td><td><code>MindRouter</code></td><td>Application name</td></tr>
                         <tr><td><code>APP_VERSION</code></td><td>str</td><td><em>(from pyproject.toml)</em></td><td>Application version (read dynamically at startup)</td></tr>
-                        <tr><td><code>APP_BASE_URL</code></td><td>str</td><td><code>https://your-domain.example.com</code> (placeholder &mdash; <strong>must be set per deployment</strong>; Docker Compose passes it as <code>${APP_BASE_URL:-}</code>, so an unset variable arrives empty and the placeholder never applies)</td><td>Public HTTPS origin of this install. Used to build absolute URLs &mdash; notably <a href="#sso">SSO</a> redirect URIs and the SAML <code>Destination</code>/<code>Recipient</code> check, which are derived from this value in preference to forwarded request headers. If it is left blank, those URLs fall back to the request's own scheme and <code>Host</code> header &mdash; and the two paths differ: the OIDC driver honors <code>X-Forwarded-Proto</code> when deriving the scheme, while the SAML adapter uses <code>request.url.scheme</code> and never reads it. Behind a TLS-terminating proxy a blank <code>APP_BASE_URL</code> therefore yields <code>http://</code> SAML URLs. Keep it set.</td></tr>
+                        <tr><td><code>APP_BASE_URL</code></td><td>str</td><td><code>https://your-domain.example.com</code> (placeholder: <strong>must be set per deployment</strong>. <code>docker-compose.yml</code> passes it as <code>${APP_BASE_URL:-}</code>, so an unset variable arrives empty; under <code>docker-compose.prod.yml</code> a key missing from <code>.env</code> means this placeholder)</td><td>Public HTTPS origin of this install. Used to build absolute URLs, notably <a href="#sso">SSO</a> redirect URIs and the SAML <code>Destination</code>/<code>Recipient</code> check, which are built from this value and never from request headers. If it is blank, every SSO login is refused with an error banner and <code>sso_app_base_url_missing</code> in the log. Keep it set.</td></tr>
                         <tr><td><code>DEBUG</code></td><td>bool</td><td><code>false</code></td><td>Enable debug mode</td></tr>
                         <tr><td><code>RELOAD</code></td><td>bool</td><td><code>false</code></td><td>Auto-reload on code changes (development)</td></tr>
                     </tbody>
@@ -3622,9 +3674,9 @@ Hello from MindRouter!</code></pre>
                     </thead>
                     <tbody>
                         <tr><td><code>SECRET_KEY</code></td><td>str</td><td><code>dev-secret-key-...</code></td><td>JWT/session signing key (<strong>change in production</strong>)</td></tr>
-                        <tr><td><code>JWT_ALGORITHM</code></td><td>str</td><td><code>HS256</code></td><td>JWT signing algorithm</td></tr>
-                        <tr><td><code>JWT_EXPIRATION_HOURS</code></td><td>int</td><td><code>24</code></td><td>JWT token lifetime</td></tr>
-                        <tr><td><code>SESSION_COOKIE_NAME</code></td><td>str</td><td><code>mindrouter_session</code></td><td>Session cookie name</td></tr>
+                        <tr><td><code>JWT_ALGORITHM</code></td><td>str</td><td><code>HS256</code></td><td>Not used: nothing reads it</td></tr>
+                        <tr><td><code>JWT_EXPIRATION_HOURS</code></td><td>int</td><td><code>24</code></td><td>Not used: nothing reads it</td></tr>
+                        <tr><td><code>SESSION_COOKIE_NAME</code></td><td>str</td><td><code>mindrouter_session</code></td><td>Not used: nothing reads it</td></tr>
                         <tr><td><code>SESSION_COOKIE_SECURE</code></td><td>bool</td><td><code>false</code></td><td>HTTPS-only cookies</td></tr>
                         <tr><td><code>SESSION_COOKIE_HTTPONLY</code></td><td>bool</td><td><code>true</code></td><td>JavaScript-inaccessible cookies</td></tr>
                         <tr><td><code>SESSION_COOKIE_SAMESITE</code></td><td>str</td><td><code>lax</code></td><td>SameSite cookie policy</td></tr>
@@ -3766,7 +3818,7 @@ Hello from MindRouter!</code></pre>
                     <li><strong>Signed assertions, no SHA-1.</strong> Strict mode requires signed assertions (<code>wantAssertionsSigned</code>; message-level signing is not required), and <code>rejectDeprecatedAlgorithm</code> blocks SHA-1 signatures.</li>
                     <li><strong>Both SSO cookies are signed with <code>SECRET_KEY</code>.</strong> The OIDC state cookie and the SAML <code>saml_request_id</code> cookie share the same signer, so a weak or leaked <code>SECRET_KEY</code> weakens SSO CSRF and SP-initiated-only enforcement. Rotating it invalidates in-flight logins &mdash; users mid-redirect must start over.</li>
                     <li><strong>IdP metadata must be HTTPS.</strong> The metadata document carries the signing certificate &mdash; the only trust anchor &mdash; so a plain-http <code>SAML_IDP_METADATA_URL</code> disables the provider. For a stronger anchor, pin the certificate locally with the explicit <code>SAML_IDP_ENTITY_ID</code> / <code>SAML_IDP_SSO_URL</code> / <code>SAML_IDP_X509_CERT</code> trio instead of fetching metadata.</li>
-                    <li><strong>Public URLs are derived from <code>APP_BASE_URL</code> rather than from request headers &mdash; keep it set.</strong> When <code>APP_BASE_URL</code> is configured, a spoofed <code>X-Forwarded-Host</code> / <code>X-Forwarded-Proto</code> cannot influence OIDC redirect URIs or SAML <code>Destination</code> / <code>Recipient</code> validation. If it is left <em>blank</em>, the code falls back to the request's own scheme and <code>Host</code> header &mdash; the OIDC path consults <code>X-Forwarded-Proto</code>, the SAML adapter does not &mdash; which is exactly why leaving it set matters.</li>
+                    <li><strong>Public URLs are derived from <code>APP_BASE_URL</code> rather than from request headers: keep it set.</strong> When <code>APP_BASE_URL</code> is configured, a spoofed <code>X-Forwarded-Host</code> / <code>X-Forwarded-Proto</code> cannot influence OIDC redirect URIs or SAML <code>Destination</code> / <code>Recipient</code> validation. If it is left <em>blank</em>, SSO logins are refused (fail closed) rather than built from client-controlled headers, so keep it set.</li>
                 </ul>
 
                 <h4>Installing with SSO Support</h4>
@@ -3823,7 +3875,7 @@ Hello from MindRouter!</code></pre>
                 </table>
 
                 <h3>Quotas</h3>
-                <p>Quota defaults are now managed per-group in the database via <code>/admin/groups</code>. The environment variables below are <strong>deprecated</strong> (used only for initial migration seeding) and will be removed in a future release.</p>
+                <p>Quota defaults are now managed per-group in the database via <code>/admin/groups</code>. The environment variables below are <strong>deprecated and not used</strong>: nothing in the app reads them, and they will be removed in a future release.</p>
                 <table class="table table-bordered table-sm">
                     <thead class="table-light">
                         <tr><th>Variable</th><th>Type</th><th>Default</th><th>Description</th></tr>
@@ -3954,8 +4006,8 @@ Hello from MindRouter!</code></pre>
                         <tr><th>Variable</th><th>Type</th><th>Default</th><th>Description</th></tr>
                     </thead>
                     <tbody>
-                        <tr><td><code>METRICS_ENABLED</code></td><td>bool</td><td><code>true</code></td><td>Enable Prometheus metrics</td></tr>
-                        <tr><td><code>METRICS_PREFIX</code></td><td>str</td><td><code>mindrouter</code></td><td>Metrics name prefix</td></tr>
+                        <tr><td><code>METRICS_ENABLED</code></td><td>bool</td><td><code>true</code></td><td>Not used: <code>/metrics</code> is always served, without authentication</td></tr>
+                        <tr><td><code>METRICS_PREFIX</code></td><td>str</td><td><code>mindrouter</code></td><td>Not used: nothing reads it</td></tr>
                         <tr><td><code>OTEL_ENABLED</code></td><td>bool</td><td><code>false</code></td><td>Enable OpenTelemetry</td></tr>
                         <tr><td><code>OTEL_EXPORTER_OTLP_ENDPOINT</code></td><td>str</td><td><code>None</code></td><td>OpenTelemetry exporter endpoint</td></tr>
                     </tbody>
@@ -4106,45 +4158,18 @@ Content-Type: application/json
                 <p>When deploying MindRouter to production, apply the following security measures:</p>
                 <ul>
                     <li><strong>Secure session cookies</strong> &mdash; Set <code>SESSION_COOKIE_SECURE=True</code> to ensure session cookies are only sent over HTTPS.</li>
-                    <li><strong>Security headers</strong> &mdash; Add <code>Strict-Transport-Security</code> (HSTS), <code>X-Frame-Options</code>, and <code>Content-Security-Policy</code> (CSP) headers at the reverse proxy layer (e.g., nginx).</li>
+                    <li><strong>Security headers:</strong> the app sets no HSTS, <code>X-Frame-Options</code> or CSP headers itself. The production stack's <code>nginx/nginx.conf</code> already sends them, with a CSP that allows what the UI needs; do not add a second, stricter CSP, which would break the UI. Behind another proxy (such as the Apache variant), add equivalent headers there.</li>
                     <li><strong>Restrict CORS origins</strong> &mdash; Set <code>CORS_ORIGINS</code> to only the specific domains that need API access. Do not use <code>*</code> in production.</li>
                 </ul>
 
-                <h3>Transparent Data Encryption (TDE)</h3>
-                <p>MindRouter enables MariaDB Transparent Data Encryption to protect data at rest.
-                   TDE encrypts all InnoDB tablespaces, redo logs, and temporary files on disk using AES-256.
-                   Data is decrypted transparently when accessed through the MySQL protocol &mdash; no application code changes required.</p>
-
-                <h4>What TDE protects</h4>
+                <h3>Encryption at rest</h3>
+                <p>MindRouter does not encrypt its databases itself. MariaDB Transparent Data Encryption (TDE) was used until March 2026 and then removed, because regenerated or mismatched keys made data permanently unrecoverable.
+                   Chat messages, audit logs and attachment text are stored in the database files as plain data, so protect them at the storage layer:</p>
                 <ul>
-                    <li>InnoDB data files (<code>.ibd</code>) containing chat messages, audit logs, and attachment text</li>
-                    <li>InnoDB redo logs (write-ahead logs)</li>
-                    <li>Temporary files created during query execution</li>
+                    <li>Put the database volumes, and the host data directories (artifacts, chat files, video, mesh, logs), on an encrypted disk, for example LUKS on Linux.</li>
+                    <li>Encrypt database backups, and keep them separate from the keys or passphrases that unlock them.</li>
                 </ul>
-                <p><strong>What TDE does NOT protect:</strong> Anyone with valid database credentials can still read plaintext data via SQL queries.
-                   TDE guards against stolen disks, leaked backups, and unauthorized filesystem access.</p>
-
-                <h4>Generating encryption keys</h4>
-<pre><code># From the project root:
-bash scripts/generate_encryption_keys.sh</code></pre>
-                <p>This generates independent key sets for the primary and archive databases under <code>mariadb/encryption/</code>.
-                   The script is idempotent &mdash; it skips generation if keys already exist.</p>
-
-                <h4>Key backup</h4>
-                <p class="text-danger"><strong>Critical:</strong> Back up the encryption key files to a secure offline location separate from the database backups.
-                   Without the keys, encrypted data is <strong>permanently unrecoverable</strong>.</p>
-                <ul>
-                    <li><code>mariadb/encryption/primary/keyfile.key</code> + <code>keyfile.enc</code></li>
-                    <li><code>mariadb/encryption/archive/keyfile.key</code> + <code>keyfile.enc</code></li>
-                </ul>
-
-                <h4>Verifying encryption is active</h4>
-<pre><code># Check which tablespaces are encrypted (ENCRYPTION_SCHEME=1 means encrypted):
-SELECT NAME, ENCRYPTION_SCHEME
-FROM information_schema.INNODB_TABLESPACES_ENCRYPTION
-WHERE ENCRYPTION_SCHEME = 1;</code></pre>
-                <p>After enabling TDE and restarting MariaDB, background encryption threads will encrypt existing tablespaces in-place.
-                   This happens automatically and does not block normal queries.</p>
+                <p>Anyone with valid database credentials can read the data through SQL either way, so keep the database ports private (the production stack publishes none) and the credentials in <code>.env</code> readable only by the deployment user.</p>
             </section>
 
             <hr>
@@ -4449,13 +4474,13 @@ WHERE ENCRYPTION_SCHEME = 1;</code></pre>
             <!-- Section 13: Deployment -->
             <section id="deployment">
                 <h2>Deployment</h2>
-                <p>MindRouter is designed for deployment on Linux servers with NVIDIA GPUs. The full deployment guide covers:</p>
+                <p>MindRouter is designed for deployment on Linux servers with NVIDIA GPUs: one gateway host runs the production stack, and GPU nodes run the inference engines and a sidecar agent. Install the gateway with the <a href="https://github.com/ui-insight/MindRouter/blob/main/docs/installer.md">installer</a> or by hand from the <a href="https://github.com/ui-insight/MindRouter/blob/main/deploy/DEPLOYMENT.md">deployment guide</a> (see <a href="#getting-started">Getting Started</a>). The installer does the guide's settings, certificate, build and start, first admin and verification steps, and upgrades the install later. The full deployment guide covers:</p>
                 <ul>
-                    <li>Rocky Linux 8 prerequisites and dependency installation</li>
+                    <li>Docker and Git prerequisites (commands for Rocky Linux 8)</li>
                     <li>SSL/TLS configuration (self-signed and Let's Encrypt)</li>
-                    <li>Apache reverse proxy setup</li>
+                    <li>The stack's nginx container for TLS on ports 80 and 443 (a host Apache is documented as an alternative)</li>
                     <li>Firewall and SELinux configuration</li>
-                    <li>Docker Compose production stack</li>
+                    <li>Docker Compose production stack, and the first admin account</li>
                     <li>Database migrations</li>
                     <li>GPU sidecar agent deployment</li>
                     <li>Node and backend registration</li>
@@ -4463,20 +4488,21 @@ WHERE ENCRYPTION_SCHEME = 1;</code></pre>
                 </ul>
 
                 <h3>Docker Compose Services</h3>
-                <p>The production stack consists of the following containers:</p>
+                <p>The production stack consists of the following containers. Only nginx publishes ports on the host; the others are reached on the stack's private network:</p>
                 <table class="table table-bordered table-sm">
                     <thead class="table-light">
                         <tr><th>Service</th><th>Port</th><th>Description</th></tr>
                     </thead>
                     <tbody>
+                        <tr><td><code>nginx</code></td><td>80, 443</td><td>TLS termination and reverse proxy in front of the app</td></tr>
                         <tr><td><code>app</code></td><td>8000</td><td>Main FastAPI application (multi-worker)</td></tr>
-                        <tr><td><code>mcp</code></td><td>8001</td><td>MCP SSE server (single-worker &mdash; required for session affinity)</td></tr>
                         <tr><td><code>mariadb</code></td><td>3306</td><td>Primary MariaDB database</td></tr>
                         <tr><td><code>mariadb-archive</code></td><td>3307</td><td>Archive database for tiered data retention</td></tr>
                         <tr><td><code>redis</code></td><td>6379</td><td>Redis for token counters and caching</td></tr>
+                        <tr><td><code>storage-init</code></td><td>none</td><td>One-off: gives the app's data directories (files, chat uploads, videos, meshes, logs) to the app's user, then exits</td></tr>
                     </tbody>
                 </table>
-                <p>The <code>mcp</code> service runs the <a href="#mcp-servers">MCP SSE server</a> as a dedicated single-worker process. The MCP SSE transport stores sessions in memory, so it must run with exactly one worker to ensure that SSE connections and subsequent POST messages are handled by the same process. The main <code>app</code> service proxies all <code>/mcp/*</code> requests to this container transparently.</p>
+                <p>The <a href="#mcp-servers">MCP server</a> is part of the <code>app</code> service: <code>POST /mcp</code> (Streamable HTTP) is stateless, so every worker serves it and any worker can answer any request. Releases before 2.9.122 also ran a separate single-worker <code>mcp</code> service on port 8001 for the legacy <code>/mcp/sse</code> transport, in <code>docker-compose.yml</code> only (<code>docker-compose.prod.yml</code> never had it). That service was removed. The usual <code>docker compose up -d app</code> leaves its old container running, so after upgrading a host that runs <code>docker-compose.yml</code>, check that <code>/mcp/sse</code> now returns <code>410</code>, then remove the container once by name: <code>docker rm -f mindrouter-mcp-1</code> (the name is <code>&lt;project&gt;-mcp-1</code>; <code>docker ps -a --filter name=mcp</code> shows it).</p>
 
                 <h3>GPU Sidecar Deployment</h3>
                 <p>The GPU sidecar agent runs on each inference node to expose per-GPU hardware metrics and enable auto-discovery of inference endpoints.

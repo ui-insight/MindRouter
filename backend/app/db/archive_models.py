@@ -504,7 +504,7 @@ class ArchivedBackendTelemetry5m(ArchiveBase):
 _ER_TABLE_EXISTS = 1050
 
 
-async def create_archive_tables(engine, attempts: int = 3) -> None:
+async def create_archive_tables(engine, attempts: int | None = None) -> None:
     """Create any archive table that does not exist yet (there is no Alembic
     for the archive DB; app startup calls this).
 
@@ -512,7 +512,15 @@ async def create_archive_tables(engine, attempts: int = 3) -> None:
     workers race: each sees the table missing, one creates it, and the rest
     fail with 1050.  A retry sees the table and skips it, so 1050 is retried
     instead of being logged as a failed archive init.
+
+    On an empty archive (a fresh install) the losers chase the winner table
+    by table and can fail once per table, so the default is one attempt per
+    table plus one: each 1050 means one more table exists, so that many
+    always finish.  Three attempts left 3 of 4 workers logging
+    archive_db_init_failed on a fresh install.
     """
+    if attempts is None:
+        attempts = len(ArchiveBase.metadata.tables) + 1
     for attempt in range(1, attempts + 1):
         try:
             async with engine.begin() as conn:

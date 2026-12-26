@@ -113,7 +113,7 @@ async def mesh_page(request: Request, db: AsyncSession = Depends(get_async_db)):
 
     api_keys = await crud.get_user_api_keys(db, user_id, include_revoked=False)
     return templates.TemplateResponse(
-        "user/mesh.html",
+        request, "user/mesh.html",
         {
             "request": request,
             "user": user,

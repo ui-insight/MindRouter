@@ -52,6 +52,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 from prometheus_client import Counter
 
+from backend.app.core.image_formats import DOCUMENT_FORMATS
 from backend.app.logging_config import get_logger
 
 logger = get_logger(__name__)
@@ -371,7 +372,7 @@ def attach_matte(image_bytes: bytes, matte_bytes: bytes) -> Tuple[Optional[bytes
     from PIL import Image
 
     try:
-        with Image.open(io.BytesIO(image_bytes)) as opened:
+        with Image.open(io.BytesIO(image_bytes), formats=DOCUMENT_FORMATS) as opened:
             picture = opened.convert("RGB")
         with Image.open(io.BytesIO(matte_bytes), formats=["PNG"]) as opened:
             # From the header, BEFORE any pixel is decoded: a small file can

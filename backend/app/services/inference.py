@@ -449,9 +449,10 @@ async def apply_sampling_policy(request, model_name: str) -> None:
     top_p defaults the client left out, then clamp temperature / max_tokens.
 
     Runs right after apply_reasoning_policy on every attempt, so it covers
-    chat, completions, Responses and Anthropic requests alike, and a fallback
-    to another model gets that model's defaults. Logged, never rejected: the
-    client gets its answer at the clamped values.
+    chat, completions, Responses and Anthropic requests alike. A retry goes to
+    another replica of the same model, so values filled on the first attempt
+    stay right. Logged, never rejected: the client gets its answer at the
+    clamped values.
     """
     from backend.app.core.sampling_policy import apply_policy, fill_defaults
     policy = await get_sampling_policy(model_name)
