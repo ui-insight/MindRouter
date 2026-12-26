@@ -420,10 +420,39 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     global _key_usage_task
     logger.info("Starting MindRouter...")
 
+    # OCR reads Office documents only when the image has LibreOffice
+    # (Dockerfile build argument INSTALL_LIBREOFFICE); say which, once.
+    from backend.app.services.ocr import libreoffice_path
+    _libreoffice = libreoffice_path()
+    logger.info(
+        "ocr_office_documents",
+        available=_libreoffice is not None,
+        libreoffice=_libreoffice,
+    )
+
     # Opt-in: bring the schema to head before anything reads it (init_registry
     # queries the backends table). Prevents a crash-loop on a fresh DB.
     if get_settings().run_migrations:
         await _run_migrations()
+
+    # Say whether the schema matches this release before anything queries it:
+    # an unmigrated database otherwise fails later with an unrelated-looking
+    # error ("Table 'backends' doesn't exist", an unknown column). Logged, not
+    # fatal: /readyz reports it too.
+    from backend.app.db.schema_version import check_schema
+    _schema = await check_schema()
+    _schema_fields = {
+        "state": _schema.state,
+        "database": list(_schema.database),
+        "expected": list(_schema.expected),
+        "note": _schema.message(),
+    }
+    if _schema.ok:
+        logger.info("schema_current", revision=",".join(_schema.expected))
+    elif _schema.state == "unknown":
+        logger.warning("schema_check_failed", error=_schema.error, **_schema_fields)
+    else:
+        logger.error(f"schema_{_schema.state}", pending=_schema.pending, **_schema_fields)
 
     # Initialize components
     await init_registry()
@@ -794,13 +823,9 @@ def create_app() -> FastAPI:
     app.include_router(email_router)
     app.include_router(dlp_router)
     app.include_router(apps_admin_router)
-    # MCP transports. Order matters: the exact-path /mcp route for the modern
-    # Streamable HTTP transport must be registered BEFORE the catch-all proxy
-    # mount below, because Starlette matches routes in order and the mount
-    # would otherwise swallow /mcp and forward it to :8001.
-    #
-    # Streamable HTTP is stateless, so it is served here in the main
-    # multi-worker app — no session affinity, no proxy hop.
+    # MCP: the Streamable HTTP transport at POST /mcp. It is stateless, so it
+    # is served here by every worker of the main app; any worker can answer
+    # any request, with no session affinity and no separate MCP service.
     if get_settings().mcp_streamable_enabled:
         try:
             from backend.app.api.mcp_server import streamable_http_route
@@ -808,14 +833,14 @@ def create_app() -> FastAPI:
         except Exception:
             logger.exception("mcp_streamable_mount_failed")
 
-    # Legacy: proxy /mcp/sse and /mcp/messages/ to the standalone MCP service
-    # (single-worker process that avoids SseServerTransport session-affinity
-    # issues). Deprecated — remove once clients have moved to POST /mcp.
-    try:
-        from backend.app.api.mcp_proxy import mcp_proxy_app
-        app.mount("/mcp", mcp_proxy_app)
-    except ImportError:
-        logger.warning("mcp_proxy_disabled", reason="httpx not available")
+    # The legacy HTTP+SSE transport (GET /mcp/sse, POST /mcp/messages/) and
+    # the single-worker service it needed were removed in 2.9.122. Its paths
+    # answer 410 Gone with directions to POST /mcp, so a client that was not
+    # reconfigured gets a clear message rather than a bare 404.
+    # mcp_legacy does not import the MCP SDK, so these routes cannot stop the
+    # app from starting even when the SDK is broken and MCP is turned off.
+    from backend.app.api.mcp_legacy import legacy_sse_gone_routes
+    app.router.routes.extend(legacy_sse_gone_routes())
 
     # Mount static files for dashboard
     import os

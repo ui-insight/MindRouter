@@ -128,7 +128,8 @@
                                     <div class="row">
                                         <div class="col-md-6 mb-3">
                                             <label for="rpm_limit" class="form-label">RPM Limit</label>
-                                            <input type="number" class="form-control" id="rpm_limit" name="rpm_limit" value="{{ stats.quota.rpm_limit }}">
+                                            <input type="number" class="form-control" id="rpm_limit" name="rpm_limit" value="{{ stats.quota.rpm_limit }}" aria-describedby="rpm_limit_help">
+                                            <div id="rpm_limit_help" class="form-text">Changing the group sets this to the new group&rsquo;s RPM, unless you also change it here.</div>
                                         </div>
                                         <div class="col-md-6 mb-3">
                                             <label for="weight_override" class="form-label">Weight Override</label>

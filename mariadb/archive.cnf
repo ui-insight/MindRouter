@@ -1,7 +1,11 @@
 [mysqld]
 port = 3307
 
-# Character Set
+# Character Set. Keep collation_server: tables take the database's default
+# collation, which is set from it when the database is created. Without it,
+# MariaDB 11.5 and later create new databases and tables as
+# utf8mb4_uca1400_ai_ci, and joining those with existing utf8mb4_unicode_ci
+# tables fails (error 1267, "Illegal mix of collations").
 character_set_server = utf8mb4
 collation_server = utf8mb4_unicode_ci
 

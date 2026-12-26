@@ -434,7 +434,7 @@ dialed every time, not monitored.
 
 ### Several copies of a decision server
 
-Since 2.9.120 an upstream may list more copies of the same model under
+Since 2.9.135 an upstream may list more copies of the same model under
 `replicas`, each `{"url": ..., "api_key": ...}` (model, timeout and images are
 shared):
 

@@ -224,7 +224,7 @@ while unhealthy, disabled, draining or circuit-open (the fallback answers, or
 
 ### Several copies: scheduling and failover
 
-Since 2.9.120 the copies of a model (its `url` and its `replicas`) that are
+Since 2.9.135 the copies of a model (its `url` and its `replicas`) that are
 registered as healthy `extract` backends go through the same scheduler as LLM
 requests (`core/scheduler/upstream_dispatch.py`), as for decision servers
 (docs/decisions-api.md, "Several copies of a decision server"):

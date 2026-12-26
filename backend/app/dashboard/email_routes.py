@@ -70,7 +70,7 @@ async def admin_email_page(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/email.html",
+        request, "admin/email.html",
         {
             "request": request,
             "user": user,

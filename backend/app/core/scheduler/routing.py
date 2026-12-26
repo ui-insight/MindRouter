@@ -249,6 +249,7 @@ class BackendRouter:
         # The local counter is always maintained — it is the fail-open
         # fallback and feeds get_queue_stats.
         job.assigned_backend_id = selected_backend.id
+        job.slot_released = False  # a new claim: its release is still owed
         async with self._lock:
             self._backend_queue_depths[selected_backend.id] = (
                 self._backend_queue_depths.get(selected_backend.id, 0) + 1
@@ -353,25 +354,9 @@ class BackendRouter:
         # Update fair-share
         await self.fair_share.on_job_completed(job, tokens_used)
 
-        # Remove job from queue and decrement queue depth
+        # Remove job from queue and give back its backend slot (once)
         await self.queue.cancel_job(job.request_id)
-        async with self._lock:
-            if backend_id in self._backend_queue_depths:
-                self._backend_queue_depths[backend_id] = max(
-                    0, self._backend_queue_depths[backend_id] - 1
-                )
-                depth = self._backend_queue_depths[backend_id]
-            else:
-                depth = 0
-        await redis_client.decr_backend_inflight(backend_id)
-
-        # Auto-complete drain when queue depth hits 0
-        if depth == 0:
-            await self._try_complete_drain(backend_id)
-
-        # Wake any requests waiting for capacity
-        async with self._capacity_condition:
-            self._capacity_condition.notify_all()
+        await self._release_slot(job, backend_id)
 
         logger.info(
             "job_completed",
@@ -388,8 +373,45 @@ class BackendRouter:
             job: The failed job
             backend_id: Backend that attempted the job
         """
-        # Remove job from queue and decrement queue depth
+        # Remove job from queue and give back its backend slot (once)
         await self.queue.cancel_job(job.request_id)
+        if not await self._release_slot(job, backend_id):
+            # Already given back: the retry loop releases on an attempt
+            # failure and then raises, and the caller's _fail_request
+            # releases again. Not a second failure, so no job_failed line.
+            return
+
+        logger.warning(
+            "job_failed",
+            request_id=job.request_id,
+            backend_id=backend_id,
+        )
+
+    async def _release_slot(self, job: Job, backend_id: int) -> bool:
+        """Give back the backend slot route_job() claimed for this job.
+
+        At most once per claim: several exit paths release (an attempt
+        failure in the retry loop, then the caller's _fail_request; GC
+        eviction, then a late completion). Releasing twice decremented the
+        local and shared counters below the true in-flight count, and the
+        30 s reconcile copies the local count, so the drift stayed until the
+        backend went idle. Each extra release let one more request past
+        max_concurrent (Kimi K3.1 took 96 against a cap of 64 during a burst
+        of 504 timeouts, 2026-12-11).
+
+        Returns True if this call released the slot, False if it was already
+        released. A job that was never claimed through route_job() releases
+        as before.
+        """
+        if getattr(job, "slot_released", False):
+            logger.debug(
+                "job_slot_already_released",
+                request_id=job.request_id,
+                backend_id=backend_id,
+            )
+            return False
+        job.slot_released = True
+
         async with self._lock:
             if backend_id in self._backend_queue_depths:
                 self._backend_queue_depths[backend_id] = max(
@@ -407,12 +429,7 @@ class BackendRouter:
         # Wake any requests waiting for capacity
         async with self._capacity_condition:
             self._capacity_condition.notify_all()
-
-        logger.warning(
-            "job_failed",
-            request_id=job.request_id,
-            backend_id=backend_id,
-        )
+        return True
 
     async def _try_complete_drain(self, backend_id: int) -> None:
         """If the backend is draining and its queue is empty, transition to DISABLED."""
@@ -634,7 +651,8 @@ class BackendRouter:
 
         The bound is on age, not on activity, so a stream that is still
         generating past it (a very long answer) is evicted too and its backend
-        is over-admitted by one until it finishes. Counting the stream idle
+        is over-admitted by one until it finishes (its completion then does
+        not release a second time: see _release_slot). Counting the stream idle
         limit keeps a stream that survived one long silence, which the gateway
         now deliberately allows, from being treated as an orphan for that.
         """
@@ -667,7 +685,14 @@ class BackendRouter:
                     # assigned_backend_id may be None if the job was queued
                     # but never routed — in that case the depth was never
                     # incremented so there is nothing to undo.
-                    if job.assigned_backend_id is not None:
+                    # Marking the slot released keeps a job that is in fact
+                    # still running (a very long answer) from releasing it a
+                    # second time when it finally completes.
+                    if (
+                        job.assigned_backend_id is not None
+                        and not getattr(job, "slot_released", False)
+                    ):
+                        job.slot_released = True
                         async with self._lock:
                             bid = job.assigned_backend_id
                             if bid in self._backend_queue_depths:

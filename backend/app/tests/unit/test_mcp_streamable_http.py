@@ -17,10 +17,17 @@
 Covers the three things that can silently break it: the canonical path must
 not redirect, every request must be authenticated (not just the first), and
 the auth contextvar must reach the tool without leaking between concurrent
-requests.
+requests. Also covers the removal of the legacy HTTP+SSE transport (2.9.122):
+its paths answer 410 with directions, nothing of it is left to deploy, and the
+docs tell clients to use Streamable HTTP.
 """
 
 import contextlib
+import os
+import pathlib
+import subprocess
+import sys
+import textwrap
 from typing import Optional
 
 import anyio
@@ -30,7 +37,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.applications import Starlette
 
-from backend.app.api import mcp_server
+from backend.app.api import mcp_legacy, mcp_server
 
 PROTOCOL_VERSION = "2025-06-18"
 HEADERS = {
@@ -323,40 +330,272 @@ async def test_concurrent_requests_do_not_leak_auth(monkeypatch):
 
 
 # --------------------------------------------------------------------------
-# The legacy transport stays mounted for the deprecation window
+# The legacy HTTP+SSE transport was removed (2.9.122): its paths answer 410
+# with directions to POST /mcp, and nothing of it is left to deploy
 # --------------------------------------------------------------------------
 
+_APP_DIR = pathlib.Path(__file__).resolve().parents[2]
+_REPO = _APP_DIR.parents[1]
 
-def test_legacy_sse_routes_still_exist():
-    paths = {getattr(r, "path", None) for r in mcp_server.mcp_app.routes}
-    assert "/sse" in paths
-    assert any(
-        getattr(r, "path", "").startswith("/messages") for r in mcp_server.mcp_app.routes
-    )
+LEGACY_REQUESTS = [
+    ("GET", "/mcp/sse"),
+    ("GET", "/mcp/sse?foo=1"),
+    ("POST", "/mcp/messages/?session_id=0123abcd"),
+    ("POST", "/mcp/messages/"),
+    ("POST", "/mcp/messages"),
+    ("DELETE", "/mcp/messages/0123abcd"),
+]
 
 
-def test_streamable_route_is_registered_before_the_legacy_proxy_mount():
-    """Order decides which transport answers POST /mcp.
+def _settings(monkeypatch, **overrides):
+    """Settings from defaults only: no process env, no .env in the cwd."""
+    from backend.app.settings import Settings
 
-    Starlette matches routes in registration order, and the legacy proxy is a
-    Mount on "/mcp" that would swallow the path and forward it to :8001 (where
-    only the SSE transport lives). Asserted on the source because building the
-    whole app here would pull in the database and logging stack.
+    monkeypatch.delenv("APP_BASE_URL", raising=False)
+    monkeypatch.delenv("MCP_STREAMABLE_ENABLED", raising=False)
+    settings = Settings(_env_file=None, **overrides)
+    monkeypatch.setattr(mcp_legacy, "get_settings", lambda: settings)
+    return settings
+
+
+@pytest.fixture
+def default_settings(monkeypatch):
+    return _settings(monkeypatch)
+
+
+def _build_app_with_legacy_paths(json_response: bool = True) -> Starlette:
+    """The production order: the /mcp route first, then the 410 routes."""
+    app = _build_app(json_response=json_response)
+    app.router.routes.extend(mcp_legacy.legacy_sse_gone_routes())
+    return app
+
+
+@pytest.mark.parametrize("method,path", LEGACY_REQUESTS)
+async def test_legacy_paths_answer_410_with_directions(method, path, default_settings):
+    app = _build_app_with_legacy_paths()
+    async with _client(app) as client:
+        resp = await client.request(method, path, headers=HEADERS)
+    assert resp.status_code == 410, resp.text
+    assert resp.headers["cache-control"] == "no-store"
+    body = resp.json()
+    assert body["error"]["code"] == "mcp_sse_transport_removed"
+    assert body["error"]["type"] == "gone"
+    assert body["transport"] == "streamable-http"
+    assert body["mcp_endpoint"].endswith("/mcp")
+    message = body["error"]["message"]
+    # Says what happened, since when, and exactly what to change.
+    assert "removed" in message and mcp_legacy.LEGACY_SSE_REMOVED_IN in message
+    assert '"type": "sse" to "type": "http"' in message
+    assert ".../mcp/sse to .../mcp" in message
+    assert "Authorization: Bearer" in message
+    assert "Claude Desktop" in message
+
+
+async def test_post_mcp_still_works_beside_the_410_routes(allow_all, default_settings):
+    """The 410 routes must not shadow the real endpoint."""
+    app = _build_app_with_legacy_paths()
+    async with _client(app) as client:
+        resp = await client.post(
+            "/mcp",
+            headers=_auth_headers(),
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+    assert resp.status_code == 200, resp.text
+    assert "web_search" in resp.text
+
+
+async def test_410_names_the_caller_when_the_key_is_valid(allow_all, default_settings, monkeypatch):
+    """Operators can find who is still on the old transport; keys never logged."""
+    events = []
+
+    class _Logger:
+        def info(self, event, **kw):
+            events.append((event, kw))
+
+    monkeypatch.setattr(mcp_legacy, "logger", _Logger())
+    app = _build_app_with_legacy_paths()
+    async with _client(app) as client:
+        resp = await client.get("/mcp/sse", headers=_auth_headers("mr2_secret_value"))
+    assert resp.status_code == 410
+    gone = [kw for event, kw in events if event == "mcp_legacy_sse_gone"]
+    assert gone == [{"path": "/mcp/sse", "method": "GET", "user_id": 1}]
+    assert "mr2_secret_value" not in repr(events)
+
+
+async def test_410_without_a_key_or_with_a_bad_key_is_still_410(default_settings, monkeypatch):
+    async def _reject(api_key_str):
+        return None, "Invalid API key"
+
+    monkeypatch.setattr(mcp_server, "_resolve_auth", _reject)
+    app = _build_app_with_legacy_paths()
+    async with _client(app) as client:
+        no_key = await client.get("/mcp/sse")
+        bad_key = await client.get("/mcp/sse", headers=_auth_headers("mr2_bad"))
+    assert no_key.status_code == 410 and bad_key.status_code == 410
+
+
+async def test_410_survives_an_auth_lookup_failure(default_settings, monkeypatch):
+    async def _boom(api_key_str):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(mcp_server, "_resolve_auth", _boom)
+    app = _build_app_with_legacy_paths()
+    async with _client(app) as client:
+        resp = await client.get("/mcp/sse", headers=_auth_headers())
+    assert resp.status_code == 410
+
+
+def test_410_points_at_this_deployments_public_address(monkeypatch):
+    _settings(monkeypatch, app_base_url="https://ai.example.edu/")
+    body = mcp_legacy.legacy_sse_gone_body()
+    assert body["mcp_endpoint"] == "https://ai.example.edu/mcp"
+    assert "https://ai.example.edu/mcp" in body["error"]["message"]
+
+    # Neither the unset placeholder nor a blank value (what docker-compose
+    # passes through ${APP_BASE_URL:-}) is advertised as a real address.
+    _settings(monkeypatch)
+    assert mcp_legacy.legacy_sse_gone_body()["mcp_endpoint"] == "/mcp"
+    _settings(monkeypatch, app_base_url="")
+    assert mcp_legacy.legacy_sse_gone_body()["mcp_endpoint"] == "/mcp"
+
+
+async def test_410_says_mcp_is_off_when_it_is_disabled(monkeypatch):
+    """No directions to POST /mcp when that route is not registered either."""
+    _settings(monkeypatch, mcp_streamable_enabled=False)
+    app = Starlette(routes=mcp_legacy.legacy_sse_gone_routes())
+    async with _client(app) as client:
+        resp = await client.get("/mcp/sse")
+        post = await client.post("/mcp", json={})
+    assert resp.status_code == 410
+    body = resp.json()
+    assert body["error"]["code"] == "mcp_sse_transport_removed"
+    assert body["mcp_endpoint"] is None
+    message = body["error"]["message"]
+    assert "removed" in message and "turned off" in message
+    assert '"type": "http"' not in message
+    assert post.status_code == 404
+
+
+def test_legacy_routes_cover_both_old_paths_and_never_mcp_itself():
+    paths = {r.path for r in mcp_legacy.legacy_sse_gone_routes()}
+    assert {"/mcp/sse", "/mcp/messages", "/mcp/messages/{rest:path}"} == paths
+    assert "/mcp" not in paths
+
+
+def test_main_registers_the_410_routes_and_no_proxy():
+    """Asserted on the source: building the whole app pulls in the DB stack."""
+    source = (_APP_DIR / "main.py").read_text()
+    assert 'app.mount("/mcp"' not in source
+    assert "mcp_proxy" not in source
+    # Registered at function level (4-space indent), outside the
+    # MCP_STREAMABLE_ENABLED block, so old clients always get directions.
+    assert "\n    app.router.routes.extend(legacy_sse_gone_routes())\n" in source
+    assert "from backend.app.api.mcp_legacy import legacy_sse_gone_routes" in source
+
+
+def test_the_410_module_does_not_import_the_mcp_sdk():
+    """The 410 routes are always registered, so they must not need the SDK."""
+    source = (_APP_DIR / "api" / "mcp_legacy.py").read_text()
+    for line in source.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("import mcp", "from mcp", "from backend.app.api.mcp_server")):
+            # Only a lazy, function-level import of mcp_server is allowed.
+            assert line.startswith("        from backend.app.api.mcp_server import"), line
+
+
+def test_the_app_starts_when_the_mcp_sdk_cannot_be_imported(tmp_path):
+    """A broken MCP SDK disables MCP; it must not stop the whole app.
+
+    Run in a fresh interpreter (outside the repo, so no .env is read) with
+    the SDK made unimportable, for both settings of the kill switch.
     """
-    import pathlib
-
-    source = (
-        pathlib.Path(__file__).resolve().parents[2] / "main.py"
-    ).read_text()
-
-    route_at = source.find("streamable_http_route")
-    mount_at = source.find('app.mount("/mcp"')
-    assert route_at != -1, "streamable route registration missing from main.py"
-    assert mount_at != -1, "legacy proxy mount missing from main.py"
-    assert route_at < mount_at, (
-        "the /mcp Route must be registered before the legacy proxy Mount, "
-        "or the Mount swallows POST /mcp"
+    script = textwrap.dedent(
+        """
+        import os, sys
+        os.environ["MCP_STREAMABLE_ENABLED"] = sys.argv[1]
+        sys.modules["mcp.server.streamable_http_manager"] = None
+        from backend.app.main import app
+        print(sorted(r.path for r in app.router.routes
+                     if getattr(r, "path", "").startswith("/mcp")))
+        """
     )
+    env = dict(os.environ, PYTHONPATH=str(_REPO), SECRET_KEY="x" * 48)
+    env.pop("APP_BASE_URL", None)
+    for enabled in ("true", "false"):
+        result = subprocess.run(
+            [sys.executable, "-c", script, enabled],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=180,
+        )
+        assert result.returncode == 0, result.stderr[-3000:]
+        routes = result.stdout.strip().splitlines()[-1]
+        assert "'/mcp/sse'" in routes and "'/mcp'" not in routes, routes
+
+
+def test_the_sse_transport_and_its_service_are_gone():
+    source = (_APP_DIR / "api" / "mcp_server.py").read_text()
+    assert "SseServerTransport" not in source
+    assert "sse_transport =" not in source and "connect_sse" not in source
+    assert not (_APP_DIR / "api" / "mcp_proxy.py").exists()
+    assert not (_APP_DIR / "mcp_entrypoint.py").exists()
+
+
+def test_compose_has_no_mcp_service_or_upstream_url():
+    import yaml
+
+    compose_text = (_REPO / "docker-compose.yml").read_text()
+    for name in ("docker-compose.yml", "docker-compose.prod.yml"):
+        services = yaml.safe_load((_REPO / name).read_text())["services"]
+        assert "mcp" not in services, f"{name} still defines an mcp service"
+    assert "MCP_SERVER_URL" not in compose_text
+    assert "mcp_entrypoint" not in compose_text
+
+
+def test_settings_no_longer_has_the_upstream_url():
+    from backend.app.settings import Settings
+
+    assert "mcp_server_url" not in Settings.model_fields
+    assert "mcp_streamable_enabled" in Settings.model_fields
+
+
+# --------------------------------------------------------------------------
+# Documentation: clients must be told to use Streamable HTTP
+# --------------------------------------------------------------------------
+
+_DOCS = [
+    _REPO / "README.md",
+    _REPO / "docs" / "index.md",
+    _REPO / "agentic_ai" / "README.md",
+    _REPO / "agentic_ai" / "mcp" / "README.md",
+    _REPO / "agentic_ai" / "mcp" / "desktop-extension" / "README.md",
+    _REPO / "agentic_ai" / "skills" / "README.md",
+    _REPO / "deploy" / "apache-mindrouter.conf",
+    _REPO / "deploy" / "apache-mindrouter.insight.conf",
+    _APP_DIR / "dashboard" / "templates" / "public" / "documentation.html",
+]
+_LEGACY_MARKERS = ("/mcp/sse", '"type": "sse"', "--transport sse", "/mcp/messages")
+
+
+@pytest.mark.parametrize("doc", _DOCS, ids=lambda p: p.name)
+def test_docs_never_present_the_sse_transport_as_available(doc):
+    """Every mention of the old transport must say it was removed."""
+    lines = doc.read_text().splitlines()
+    for i, line in enumerate(lines):
+        if any(marker in line for marker in _LEGACY_MARKERS):
+            window = " ".join(lines[max(0, i - 3): i + 4]).lower()
+            assert "removed" in window or "410" in window, (
+                f"{doc.name}:{i + 1} mentions the legacy SSE transport without "
+                f"saying it was removed: {line.strip()[:120]}"
+            )
+
+
+def test_documentation_page_shows_the_streamable_http_config():
+    page = (_APP_DIR / "dashboard" / "templates" / "public" / "documentation.html").read_text()
+    assert '"type": "http"' in page
+    assert "https://mindrouter.uidaho.edu/mcp&quot;" in page or 'mindrouter.uidaho.edu/mcp"' in page
+    assert "--transport http" in page
+    # The architecture and service tables no longer list a separate MCP service.
+    assert "MCP Server Container" not in page
+    assert "<tr><td><code>mcp</code></td>" not in page
 
 
 # --------------------------------------------------------------------------

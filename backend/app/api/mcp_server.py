@@ -2,7 +2,7 @@
 #
 # mindrouter - LLM Inference Translator and Load Balancer
 #
-# mcp_server.py: Server-side SSE MCP server for web search
+# mcp_server.py: MCP server (Streamable HTTP transport) for web search
 #
 # Luke Sheneman
 # Research Computing and Data Services (RCDS)
@@ -14,20 +14,20 @@
 
 """MCP server for MindRouter, exposing tools such as ``web_search``.
 
-Two transports are served in parallel during the deprecation window:
+Transport: **Streamable HTTP** (MCP spec 2025-03-26 and later), a single
+endpoint, ``POST /mcp``. The JSON-RPC response comes back inline in that same
+POST response, either as one ``application/json`` body or as an SSE stream.
+It runs ``stateless=True``: every request carries its own API key and needs
+no session from an earlier request, so it is served by every worker of the
+main app and any worker can answer any request.
 
-**Streamable HTTP (2025-03-26, current)** — a single endpoint, ``POST /mcp``.
-The JSON-RPC response comes back inline in that same POST response, either as
-one ``application/json`` body or as an SSE stream. This is what modern MCP
-clients speak. It runs ``stateless=True``, so there is no server-side session
-affinity and it is served directly from the main multi-worker app.
+The legacy **HTTP+SSE** transport (spec 2024-11-05: ``GET /mcp/sse`` opened a
+long-lived stream and ``POST /mcp/messages/`` posted into it) kept its
+sessions in one process's memory, so it needed a separate single-worker
+service on :8001. Both were removed in 2.9.122. Those paths now answer
+``410 Gone`` with directions to ``POST /mcp`` (see ``mcp_legacy``).
 
-**HTTP+SSE (2024-11-05, legacy, deprecated)** — ``GET /mcp/sse`` opens a
-long-lived stream and ``POST /mcp/messages/`` posts into it. Session state
-lives in memory, so this transport requires the dedicated single-worker
-process on :8001 (see mcp_entrypoint.py) fronted by mcp_proxy.py.
-
-Client configuration (preferred)::
+Client configuration::
 
     {
       "mcpServers": {
@@ -40,9 +40,6 @@ Client configuration (preferred)::
         }
       }
     }
-
-Legacy clients that cannot speak Streamable HTTP may still use
-``"type": "sse"`` against ``https://mindrouter.uidaho.edu/mcp/sse``.
 """
 
 import contextvars
@@ -50,13 +47,11 @@ import json
 import time
 from typing import Optional
 
-from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
-from starlette.routing import Mount, Route
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 
 from mcp.server.fastmcp import FastMCP
-from mcp.server.sse import SseServerTransport
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.types import ToolAnnotations
 
@@ -75,9 +70,6 @@ mcp = FastMCP(
     "mindrouter",
     instructions="MindRouter tools. Use web_search to find current information on the web.",
 )
-
-# Endpoint is relative — connect_sse prepends scope["root_path"] automatically
-sse_transport = SseServerTransport("/messages/")
 
 
 @mcp.tool(
@@ -213,7 +205,7 @@ async def _resolve_auth(api_key_str: Optional[str]) -> tuple[Optional[dict], Opt
     """Verify a MindRouter API key.
 
     Returns ``(auth, None)`` on success or ``(None, error_message)`` on
-    rejection. Shared by both transports so they cannot drift apart.
+    rejection.
     """
     from backend.app.security.api_keys import api_key_rejection_reason, verify_api_key
 
@@ -277,8 +269,7 @@ class StreamableHTTPEndpoint:
     """ASGI endpoint for the Streamable HTTP transport at ``POST /mcp``.
 
     ``StreamableHTTPSessionManager`` performs no authentication of its own, so
-    every request is authenticated here before the scope is handed to the SDK
-    — unlike the legacy SSE path, which can only authenticate at connect time.
+    every request is authenticated here before the scope is handed to the SDK.
 
     This is an ASGI app rather than a Starlette endpoint function on purpose:
     Starlette wraps plain functions in ``request_response()``, which would
@@ -322,40 +313,13 @@ class StreamableHTTPEndpoint:
         await self._session_manager.handle_request(scope, receive, send)
 
 
-async def _handle_sse(request: Request) -> Response:
-    """Legacy SSE connection endpoint with MindRouter API key authentication."""
-    auth, error = await _resolve_auth(_extract_api_key(request))
-    if error:
-        return JSONResponse({"error": error}, status_code=401)
-
-    _auth_info.set(auth)
-    logger.info("mcp_sse_connect", user_id=auth["user_id"])
-
-    async with sse_transport.connect_sse(
-        request.scope, request.receive, request._send
-    ) as streams:
-        await mcp._mcp_server.run(
-            streams[0],
-            streams[1],
-            mcp._mcp_server.create_initialization_options(),
-        )
-    return Response()
-
-
-mcp_app = Starlette(
-    routes=[
-        Route("/sse", endpoint=_handle_sse, methods=["GET"]),
-        Mount("/messages", app=sse_transport.handle_post_message),
-    ],
-)
-
-
-# --- Streamable HTTP (current transport) ------------------------------------
+# --- Streamable HTTP (the transport) -----------------------------------------
 #
 # stateless=True gives every request its own transport, so there is no
 # server-side session to pin a client to. That is what lets this transport be
-# served from the main multi-worker app instead of the dedicated :8001 process
-# the legacy SSE transport needs. Trading it for stateful sessions would buy
+# served from the main multi-worker app, where any worker can answer any
+# request, instead of a dedicated single-worker process like the one the
+# removed SSE transport needed. Trading it for stateful sessions would buy
 # resumable streams (with an event_store) at the cost of bringing session
 # affinity back — and would also break per-request auth, because the server
 # task is then spawned once per session and the auth contextvar would freeze

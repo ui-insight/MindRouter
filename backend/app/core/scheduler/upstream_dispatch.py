@@ -38,7 +38,8 @@ replicas:
 * a replica that fails is excluded and the next ``claim`` picks another.
 
 The caller owns the HTTP call and its error mapping; it reports how the call
-went with ``succeeded`` or ``failed``, exactly once per claim. Circuit-breaker
+went with ``succeeded`` or ``failed``, exactly once per claim, shielded from its
+own cancellation so a release always finishes. Circuit-breaker
 reporting stays with the caller too (it already does it for these servers).
 
 Waits poll every ``POLL_SECONDS``: a completion wakes waiters in its own app
@@ -356,10 +357,16 @@ class UpstreamDispatch:
         try:
             while True:
                 utilisation, latencies = await self._telemetry()
-                decision = await scheduler.route_job(
+                routing = asyncio.ensure_future(scheduler.route_job(
                     self.job, rows, self._slot_models(rows), utilisation,
                     exclude_backend_ids=set(self._tried), latency_emas=latencies,
-                )
+                ))
+                try:
+                    decision = await asyncio.shield(routing)
+                except asyncio.CancelledError:
+                    # The caller left while a slot was being taken.
+                    await asyncio.shield(self._undo(routing))
+                    raise
                 if decision.success:
                     replica = self._replicas[decision.backend.id]
                     return Claim(replica=replica, backend_name=decision.backend.name, started=time.perf_counter())
@@ -395,6 +402,18 @@ class UpstreamDispatch:
         finally:
             if waiting:
                 scheduler.unregister_waiter(self.job)
+
+    async def _undo(self, routing: "asyncio.Future") -> None:
+        """Let a routing decision nobody waits for finish, and give back the
+        slot it took, if any. These servers take one or two requests at a time:
+        a slot that never comes back blocks a copy."""
+        try:
+            decision = await routing
+            if decision.success:
+                self._queued = False
+                await self._sched().on_job_failed(self.job, decision.backend.id)
+        except Exception:
+            logger.exception("upstream_dispatch_release_failed", request_id=self.job.request_id)
 
     async def succeeded(self, claim: Claim, tokens_used: int) -> None:
         """The replica answered: give the slot back, charge the caller's fair
@@ -473,7 +492,7 @@ async def run_on_replicas(
                 await on_claimed(claim)
             result = await call(claim.replica)
         except Exception as e:
-            await dispatch.failed(claim)
+            await asyncio.shield(dispatch.failed(claim))
             if not failover(e):
                 raise
             logger.warning(
@@ -487,5 +506,5 @@ async def run_on_replicas(
             # Cancelled (the client left, or shutdown): the slot must still come back.
             await asyncio.shield(dispatch.failed(claim))
             raise
-        await dispatch.succeeded(claim, tokens(result))
+        await asyncio.shield(dispatch.succeeded(claim, tokens(result)))
         return result, claim

@@ -137,15 +137,20 @@ class ResponsesRequestContext:
 
     Snapshot echo uses the API's documented defaults for omitted fields
     (store=true, parallel_tool_calls=true, ...) because strict SDK
-    clients type them as non-null.
+    clients type them as non-null. ``temperature`` and ``top_p`` are the
+    exception: OpenAI's 1.0 / 1.0 are not what our models run at, so they
+    echo the values the gateway will send (client value, else the model's
+    sampling-policy default, after the floor; see :meth:`resolve_sampling`)
+    and None when the model server's own default applies. The OpenAI SDKs
+    type both as Optional.
     """
 
     model: str = ""
     instructions: Optional[str] = None
     tools: List[Dict[str, Any]] = field(default_factory=list)
     tool_choice: Any = "auto"
-    temperature: float = 1.0
-    top_p: float = 1.0
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
     max_output_tokens: Optional[int] = None
     parallel_tool_calls: bool = True
     reasoning: Optional[Dict[str, Any]] = None
@@ -180,8 +185,8 @@ class ResponsesRequestContext:
             instructions=body.get("instructions"),
             tools=body.get("tools") or [],
             tool_choice=_or(body.get("tool_choice"), "auto"),
-            temperature=_or(body.get("temperature"), 1.0),
-            top_p=_or(body.get("top_p"), 1.0),
+            temperature=body.get("temperature"),
+            top_p=body.get("top_p"),
             max_output_tokens=body.get("max_output_tokens"),
             parallel_tool_calls=_or(body.get("parallel_tool_calls"), True),
             reasoning=body.get("reasoning"),
@@ -197,6 +202,15 @@ class ResponsesRequestContext:
             response_id=_gen_id("resp"),
             created_at=int(time.time()),
             namespaced_tools=namespace_tool_map(body.get("tools")),
+        )
+
+    def resolve_sampling(self, policy: Any) -> None:
+        """Turn the client's temperature / top_p into the values that will
+        run, using the resolved model's sampling policy (or None)."""
+        from backend.app.core.sampling_policy import effective_sampling
+
+        self.temperature, self.top_p = effective_sampling(
+            policy, self.temperature, self.top_p
         )
 
     def stripped_tool_types(self) -> List[str]:
@@ -236,8 +250,8 @@ class ResponsesRequestContext:
             instructions=stored.instructions,
             tools=params.get("tools") or [],
             tool_choice=params.get("tool_choice", "auto"),
-            temperature=params.get("temperature", 1.0),
-            top_p=params.get("top_p", 1.0),
+            temperature=params.get("temperature"),
+            top_p=params.get("top_p"),
             max_output_tokens=params.get("max_output_tokens"),
             parallel_tool_calls=params.get("parallel_tool_calls", True),
             reasoning=params.get("reasoning"),

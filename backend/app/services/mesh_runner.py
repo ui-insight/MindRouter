@@ -33,6 +33,7 @@ from typing import Any, Awaitable, Callable, Coroutine, Dict, List, Optional, Pr
 
 import httpx
 
+from backend.app.core.image_formats import DOCUMENT_FORMATS
 from backend.app.logging_config import get_logger
 from backend.app.services import mesh_store
 from backend.app.services.mesh_worker_client import (
@@ -118,7 +119,7 @@ def has_transparency(image_bytes: bytes) -> bool:
     from PIL import Image
 
     try:
-        with Image.open(io.BytesIO(image_bytes)) as img:
+        with Image.open(io.BytesIO(image_bytes), formats=DOCUMENT_FORMATS) as img:
             return _alpha_is_used(img)
     except Exception:
         return False
@@ -131,7 +132,7 @@ def prepare_image(image_bytes: bytes, max_side: int = MAX_INPUT_SIDE) -> Tuple[b
     from PIL import Image
 
     try:
-        with Image.open(io.BytesIO(image_bytes)) as img:
+        with Image.open(io.BytesIO(image_bytes), formats=DOCUMENT_FORMATS) as img:
             transparent = _alpha_is_used(img)
             if max(img.size) <= max_side:
                 return image_bytes, transparent

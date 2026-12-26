@@ -583,3 +583,70 @@ class TestReplicasSetting:
 
         for method in (SystemOneUpstreamBackend.answer, ExtractUpstreamBackend.extract):
             assert "concurrency: int | None" in inspect.getsource(method)
+
+
+class TestCancelledWhileTheSlotChangesHands:
+    """These servers take one or two requests at a time, so one slot that never
+    comes back blocks a copy. The job has left the queue, so the GC cannot
+    attribute the slot, and its reset waits for this worker's queue to be empty."""
+
+    @staticmethod
+    def _pause(monkeypatch, name):
+        """Make a redis_client call wait, so a test can cancel at that point."""
+        reached, go = asyncio.Event(), asyncio.Event()
+
+        async def paused(*args, **kwargs):
+            reached.set()
+            await go.wait()
+
+        monkeypatch.setattr(rc, name, paused)
+        return reached, go
+
+    async def test_while_claiming(self, monkeypatch):
+        sched, rows = SchedulerPolicy(), [_backend(1)]
+        reached, go = self._pause(monkeypatch, "incr_backend_inflight")
+        task = asyncio.create_task(_dispatch(sched, rows).claim(1))
+        await reached.wait()
+        assert _depth(sched, 1) == 1
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()                   # anyio cancels again at every await
+        go.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.05)
+        assert _depth(sched, 1) == 0
+        assert await _queued_ids(sched) == set()
+
+    @pytest.mark.parametrize("outcome", ["succeeds", "fails"])
+    async def test_while_releasing(self, monkeypatch, outcome):
+        sched, rows = SchedulerPolicy(), [_backend(1)]
+        registry = _registry()
+        reached, go = asyncio.Event(), asyncio.Event()
+        real_cancel = sched.router.queue.cancel_job
+
+        async def paused(request_id):
+            reached.set()
+            await go.wait()
+            return await real_cancel(request_id)
+
+        monkeypatch.setattr(sched.router.queue, "cancel_job", paused)
+
+        async def call(replica):
+            if outcome == "fails":
+                raise _Down(422)
+            return "answer"
+
+        task = asyncio.create_task(ud.run_on_replicas(
+            _dispatch(sched, rows, registry=registry), call, max_wait=1,
+            failover=lambda e: False, tokens=lambda r: 5,
+        ))
+        await reached.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        go.set()
+        with pytest.raises((asyncio.CancelledError, _Down)):
+            await task
+        await asyncio.sleep(0.05)
+        assert _depth(sched, 1) == 0
+        assert await _queued_ids(sched) == set()
