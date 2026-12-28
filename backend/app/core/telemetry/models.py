@@ -29,6 +29,8 @@ class ModelInfo:
     parameter_count: Optional[str] = None  # "7B", "70B", etc.
     quantization: Optional[str] = None  # "Q4_K_M", "FP16", etc.
     context_length: Optional[int] = None
+    # Saved only while the model has no context_length yet (see upsert_model)
+    fallback_context_length: Optional[int] = None
     model_max_context: Optional[int] = None
     supports_multimodal: bool = False
     supports_thinking: bool = False

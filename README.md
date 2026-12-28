@@ -382,7 +382,7 @@ The `max_concurrent` value registered in MindRouter **must match** the concurren
 
 ### Context Length (num_ctx)
 
-MindRouter auto-discovers each model's context length and caps it at `min(model_max_context, 32768)` to prevent small models from consuming excessive VRAM. For every Ollama request, MindRouter injects `num_ctx` matching the configured `context_length`. By default, user-supplied `num_ctx` values are overridden to prevent GPU memory oversubscription — this can be toggled in Site Settings. Admins can also set `context_length_override` per model in the admin UI. Ollama 0.17+ automatically adjusts downward if the requested context doesn't fit in GPU memory.
+MindRouter auto-discovers each model's context length and saves the `num_ctx` set in its Modelfile or, if there is none, `min(model_max_context, 32768)`, to prevent small models from consuming excessive VRAM. If a model's details cannot be read, the saved value is kept. For every Ollama request, MindRouter injects `num_ctx` matching the configured `context_length`. By default, user-supplied `num_ctx` values are overridden to prevent GPU memory oversubscription — this can be toggled in Site Settings. Admins can also set `context_length_override` per model in the admin UI. Ollama 0.17+ automatically adjusts downward if the requested context doesn't fit in GPU memory.
 
 ## Development
 
