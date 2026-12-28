@@ -56,6 +56,7 @@ MindRouter sits between API consumers and GPU inference servers, providing:
 - **Unified API Gateway** -- OpenAI-compatible `/v1/*`, Ollama-compatible `/api/*`, and Anthropic-compatible `/anthropic/v1/*` endpoints, all backed by the same pool of inference servers.
 - **Cross-Engine Routing** -- A request arriving as OpenAI format can be served by an Ollama backend (and vice versa). The translation layer handles all protocol conversion transparently.
 - **Fair-Share Scheduling** -- Weighted Deficit Round Robin (WDRR) ensures equitable GPU access across users with different roles and priorities.
+- **Cache-Aware Backend Selection**: when a model runs on several backends, long conversations and agent sessions stay on the backend that already holds their prompt in its prefix cache, so each new turn prefills only its new tokens instead of the whole conversation. Load balancing still takes over when that backend is down, full or much busier (an admin setting; see "Cache-aware routing" under Scheduling & Fair Share).
 - **Multi-Modal Support** -- Text chat, text completion, embeddings, vision-language models, structured JSON outputs, and tool calling (function calling).
 - **Per-User Quotas** -- Token budgets, requests-per-minute limits, and concurrent request caps, all configurable by group.
 - **Full Audit Logging** -- Every prompt, response, and token count is recorded for compliance and review.
@@ -427,7 +428,7 @@ Reasoning is one setting with two parts: a **switch** (`think: true/false`) and 
 
 A family's own level name is also accepted where it is not already a gateway word (GLM 5.3's and Kimi K3's `max` means `xhigh`, and Qwen4's `off` means `none`), because `/v1/models` publishes native names and the chat page sends them back. A level outside the vocabulary is rejected with a 400 that names the accepted values. A level a family cannot express is accepted and dropped, never rejected. **When thinking is on and no level is given**, the admin setting `reasoning.default_effort` (Admin -> Settings, default `medium`) is sent on models that have levels; set it blank to fall back to each model's own default (Qwen3.8's is `xhigh` and GLM 5.3's is `max`, their most expensive; Qwen4's is `high`). Each model's switch, native levels and default are published on `/v1/models` under `reasoning` (see below).
 
-**Sampling guard rails.** Some RL-trained models (GLM 5.3 Flash, MiMo 2.6 Flash) degenerate under greedy decoding: at `temperature: 0` they loop inside a think block or a tool call until `max_tokens`, and their vendors publish `temperature 1.0 / top_p 0.95`. The admin setting `sampling.policies` (Admin -> Settings -> Sampling Guard Rails) maps a catalog model name, or `"*"`, to `{"min_temperature": <0..2>, "max_tokens": <int>}`. After routing, a request's `temperature` below the floor is raised to it (an unset temperature is left to the backend), and a `max_tokens` above the cap, or unset, is lowered to it. The change is logged (`sampling_policy_applied`) and never rejected; it applies to every dialect because it runs on the canonical request.
+**Sampling defaults and guard rails.** A request that leaves out `temperature` or `top_p` runs at the model server's own default, which MindRouter cannot see, unless the admin sets a default for that model. Some RL-trained models (GLM 5.3 Flash, MiMo 2.6 Flash) degenerate under greedy decoding: at `temperature: 0` they loop inside a think block or a tool call until `max_tokens`, and their vendors publish `temperature 1.0 / top_p 0.95`. The admin setting `sampling.policies` (Admin -> Settings -> Sampling Defaults & Guard Rails) maps a catalog model name, or `"*"`, to `{"temperature": <0..2>, "top_p": <above 0, at most 1>, "min_temperature": <0..2>, "max_tokens": <int>}`; every field is optional, and an exact name replaces `"*"` (the two are not merged). After routing, `temperature` and `top_p` are filled in when the request leaves them out (a value the client sent, including 0, is kept), then a `temperature` below the floor is raised to it (one still unset is left to the backend), and a `max_tokens` above the cap, or unset, is lowered to it. A clamp is logged (`sampling_policy_applied`) and never rejected; the policy applies to every dialect because it runs on the canonical request. `/v1/models` publishes each model's values under `sampling`, and the Responses API reports the `temperature` and `top_p` that run, or `null` when the model server's own default applies.
 
 ```json
 // A level alone opts in, in any model's terms
@@ -1543,13 +1544,22 @@ When multiple backends can serve a request, the scheduler scores them on:
 
 Hard constraints (vision capability, embedding support, model availability) are checked before soft scoring.
 
-> **Conversation affinity (off by default):** with Admin -> Settings -> Conversation Affinity on, a long conversation's next turn (8000 estimated tokens or more by default) goes back to the backend that served its previous turn, whose prefix cache still holds the prompt, unless that backend is down, full, or has more than 4 (configurable) extra requests in flight compared with the least busy one. Without it, an agent's turns alternate between a model's backends and each switch reprocesses the whole conversation. Conversations are recognized by keyed hashes kept in Redis for 20 to 30 minutes. See [scheduler.md](scheduler.md#conversation-affinity).
-
 > **Priority gating:** When multiple requests are waiting for backend capacity on the same model, the highest-priority waiter (based on fair-share deficit) proceeds first. Lower-priority waiters yield briefly (100ms) and retry, ensuring fair ordering even under contention.
 
 > **Scheduling audit trail:** Each routing decision is recorded in a `SchedulerDecision` log entry containing the selected backend, all candidate backends with their scores, hard constraints passed/failed, and the user's deficit and weight at decision time. This data is available in the admin audit view for debugging fairness and routing issues.
 
 For the complete algorithm specification, see **[scheduler.md](scheduler.md)**.
+
+### Cache-Aware Routing (Conversation Affinity)
+
+Each vLLM backend keeps the prompts it has just processed in its prefix cache. When a conversation's next turn reaches the same backend, only the new messages are prefilled; on any other backend the whole conversation is prefilled again, which takes minutes for a long agent session and holds up every other request on that backend meanwhile. Scoring on load alone spreads a conversation's turns across a model's backends, so MindRouter can also choose the backend by where the conversation is cached:
+
+- **Same backend for the next turn.** A chat request at or above the configured size (8,000 estimated tokens by default) goes to the backend that served the same conversation's previous turn, ahead of the load scores.
+- **Load still wins when it should.** If that backend is down, full, or has more than the allowed number of extra requests in flight compared with the least busy backend (4 by default), ordinary scoring picks the backend, and the conversation follows the new backend from then on.
+- **How a conversation is recognized.** Keyed hashes of the messages, per API key and model, remembered in Redis for 20 to 30 minutes. The next turn starts with the same messages, so its hashes match. Two API keys never share routing, and no message content is stored.
+- **Every chat API.** OpenAI chat completions, Anthropic messages, the Responses API and Ollama chat all qualify.
+
+Fair-share ordering between users does not change: affinity only chooses among the backends that can take the request. Turn it on under Admin -> Settings -> Conversation Affinity (off by default; `app_config` key `scheduler.affinity`). Each routing decision logs `affinity` on `job_routed` (`hit`, `busy`, `unavailable`, `miss`). Measured on gemma-4-31b with two backends and agent sessions of 130k to 230k tokens, turns that changed backend took a median 131 s, against 19.5 s for turns that stayed. Algorithm details: [scheduler.md](scheduler.md#cache-aware-routing-conversation-affinity).
 
 ### Retry & Failover
 
@@ -2393,8 +2403,8 @@ In addition to the environment variables above, MindRouter stores runtime config
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `chat.core_models` | JSON array | `[]` | Models pinned to chat dropdown |
-| `sampling.policies` | JSON object | `{}` | Per-model `min_temperature` floor and `max_tokens` cap applied at the gateway (`"*"` = every model); see "Sampling guard rails" |
-| `scheduler.affinity` | JSON object | `{"enabled": false, "min_prompt_tokens": 8000, "max_skew": 4}` | Conversation affinity: keep a long conversation on the backend holding its prompt cache unless it has more than `max_skew` extra requests in flight; see "Conversation affinity" |
+| `sampling.policies` | JSON object | `{}` | Per-model `temperature` / `top_p` defaults, `min_temperature` floor and `max_tokens` cap applied at the gateway (`"*"` = every model without its own entry); see "Sampling defaults and guard rails" |
+| `scheduler.affinity` | JSON object | `{"enabled": false, "min_prompt_tokens": 8000, "max_skew": 4}` | Cache-aware routing: keep a long conversation on the backend holding its prompt in its prefix cache unless it has more than `max_skew` extra requests in flight; see "Cache-Aware Routing" |
 | `decisions.enabled` | boolean | `false` | **Experimental** System One API (`/v1/systemone`) master switch |
 | `decisions.default_model` | string | `qwen/qwen3.8-27b` | What `jev-latest` / a missing `model` resolves to: a vLLM model or an upstream name |
 | `decisions.allowed_models` | JSON array | `["qwen/qwen3.8-27b"]` | vLLM chat models that may be letter-scored (catalog names) |

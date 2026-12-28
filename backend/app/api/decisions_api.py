@@ -33,6 +33,7 @@ See docs/decisions-api.md.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import time
 import uuid
@@ -46,6 +47,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.api.auth import authenticate_request
 from backend.app.api.model_availability import AVAILABLE, model_availability, openai_error
 from backend.app.api.voice_api import _check_quota
+from backend.app.core.scheduler.queue import JobModality
+from backend.app.core.scheduler.upstream_dispatch import (
+    NoReplica,
+    ReplicasBusy,
+    ServerPlan,
+    UpstreamDispatch,
+    estimate_tokens,
+    job_model,
+    run_on_replicas,
+)
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.db import crud
 from backend.app.db.models import ApiKey, BackendEngine, Modality, User
@@ -111,6 +122,10 @@ _FALLBACK_STATUSES = frozenset({500, 502, 503, 504})
 # Of those, the ones that count against a monitored server's circuit breaker.
 # 503 is "busy", which is load, not sickness.
 _SICK_STATUSES = frozenset({500, 502, 504})
+# The ones after which another copy of the same model is tried. Not 504: a
+# request that outran the timeout on one copy would on the next (the chat
+# path's rule), and the caller has already waited that long.
+_FAILOVER_STATUSES = frozenset({500, 502, 503})
 
 
 @dataclass
@@ -122,7 +137,7 @@ class _Target:
     backend: Any                   # the implementation that calls it
     upstream: Any = None           # set for a System One server
     plan: Any = None               # set for letter scoring on a vLLM model
-    monitor_id: Optional[int] = None   # its registered backend, when monitored
+    servers: Optional[ServerPlan] = None  # how a System One server is reached (its copies)
 
 
 class _Unavailable(Exception):
@@ -165,20 +180,21 @@ async def _prepare(name: str, *, wire, body, cfg, requested, registry, db) -> _T
             # about the text alone, with nothing to say the image went unseen.
             raise _invalid(["images"], f"model '{name}' does not accept images")
         # A decision server registered as a backend (engine "decision") is
-        # health-polled; when it is known to be down, do not dial it.
+        # health-polled, and its healthy copies are scheduled; when every copy
+        # is known to be down, do not dial any.
         try:
-            monitor_id, problem = await registry.decision_server_state(upstream.url, db)
+            servers = await registry.upstream_plan("decision", upstream.servers, db)
         except Exception as e:
             # Monitoring is an optimisation. If the lookup itself fails, dial
             # the server as if it were not registered rather than fail the request.
             logger.warning("decision_server_lookup_failed", model=name, error_type=type(e).__name__)
-            monitor_id, problem = None, None
-        if problem:
+            servers = ServerPlan.unregistered(upstream.servers)
+        if not servers.usable:
             raise _Unavailable(
-                status.HTTP_503_SERVICE_UNAVAILABLE, f"model '{name}' is unavailable ({problem})",
-                {"Retry-After": "15"}, reason=problem,
+                status.HTTP_503_SERVICE_UNAVAILABLE, f"model '{name}' is unavailable ({servers.reason})",
+                {"Retry-After": "15"}, reason=servers.reason,
             )
-        return _Target(name=name, model=name, backend=get_upstream_backend(), upstream=upstream, monitor_id=monitor_id)
+        return _Target(name=name, model=name, backend=get_upstream_backend(), upstream=upstream, servers=servers)
 
     model, _alias = registry.resolve_alias(name)
     # Resolve the admin's list too: an alias typed into decisions.allowed_models
@@ -370,18 +386,24 @@ async def systemone(
         # Commit the audit row BEFORE dialing out. Held open, this transaction
         # would pin a pooled connection for the whole fan-out and keep the
         # requests-row FK lock on api_keys, which the completion writers take
-        # exclusively (the 2.9.81 deadlock order).
-        await crud.update_request_started(db, db_request.id, backend_id=target.monitor_id)
+        # exclusively (the 2.9.81 deadlock order). A scheduled request's row
+        # stays QUEUED until a copy is free.
+        direct = target.servers.direct if target.servers is not None else None
+        if target.servers is None or direct is not None:
+            await crud.update_request_started(
+                db, db_request.id, backend_id=direct.monitor_id if direct is not None else None)
         await db.commit()
 
         started = time.perf_counter()
+        monitor_id = None
         try:
-            if target.upstream is not None:
+            if target.upstream is not None and direct is not None:
                 # Forward the caller's own state and questions, untouched.
-                answered = await backend.answer(
-                    target.upstream, body["state"], body["questions"], concurrency=cfg["backend_concurrency"],
-                    images=wire.images or None,
-                )
+                monitor_id = direct.monitor_id
+                answered = await dial(target, direct.url, direct.api_key, monitor_id, cfg["backend_concurrency"])
+                outcome = None
+            elif target.upstream is not None:
+                answered, monitor_id = await scheduled(target, db_request)
                 outcome = None
             elif dreq is None:
                 # Every question had a single option: answered without the model.
@@ -405,10 +427,6 @@ async def systemone(
                 model=model, backend=backend.name, status=e.status_code, error=str(e),
                 questions=len(wire.questions), latency_ms=int((time.perf_counter() - started) * 1000),
             )
-            if target.monitor_id is not None and e.status_code in _SICK_STATUSES:
-                # A monitored decision server that fails live requests is marked
-                # down by its circuit breaker, so the next callers skip it at once.
-                await _report(registry.report_live_failure, target.monitor_id)
             raise _AttemptFailed(
                 HTTPException(e.status_code, detail=str(e)),
                 retryable=e.status_code in _FALLBACK_STATUSES, reason=str(e)[:160],
@@ -428,12 +446,60 @@ async def systemone(
             DECISION_REQUESTS.labels(model, backend.name, "error").inc()
             raise _AttemptFailed(
                 HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail="decision request failed")) from None
-        if target.monitor_id is not None:
-            await _report(registry.report_live_success, target.monitor_id)
-        return db_request, answered, outcome, started
+        return db_request, answered, outcome, started, monitor_id
+
+    async def dial(target: _Target, url: str, api_key, monitor_id: int | None, concurrency: int | None):
+        """One call to one copy of a System One model, reported to its circuit
+        breaker when it is registered. ``concurrency`` None: a scheduler slot is held."""
+        upstream = target.upstream
+        if (url, api_key) != (upstream.url, upstream.api_key):
+            upstream = dataclasses.replace(upstream, url=url, api_key=api_key)
+        try:
+            answered = await target.backend.answer(
+                upstream, body["state"], body["questions"], concurrency=concurrency, images=wire.images or None,
+            )
+        except DecisionBackendError as e:
+            if monitor_id is not None and e.status_code in _SICK_STATUSES:
+                # A monitored decision server that fails live requests is marked
+                # down by its circuit breaker, so the next callers skip it at once.
+                await _report(registry.report_live_failure, monitor_id)
+            raise
+        if monitor_id is not None:
+            await _report(registry.report_live_success, monitor_id)
+        return answered
+
+    async def scheduled(target: _Target, db_request):
+        """The request through the scheduler to the model's registered copies:
+        fair share, the least busy copy, each copy's max_concurrent across the
+        fleet, and failover to another copy (core/scheduler/upstream_dispatch.py).
+        Returns (answer, backend id of the copy that gave it)."""
+        async def started(claim):
+            await crud.update_request_started(db, db_request.id, backend_id=claim.replica.backend_id)
+            await db.commit()
+
+        dispatch = UpstreamDispatch(
+            model=job_model("decision", target.name), modality=JobModality.DECISION,
+            replicas=target.servers.scheduled, user=user, api_key_id=api_key.id,
+            request_uuid=db_request.request_uuid, estimated_tokens=estimate_tokens(state_text),
+            registry=registry,
+        )
+        try:
+            answered, claim = await run_on_replicas(
+                dispatch,
+                lambda replica: dial(target, replica.url, replica.api_key, replica.backend_id, None),
+                max_wait=target.upstream.timeout,
+                failover=lambda e: isinstance(e, DecisionBackendError) and e.status_code in _FAILOVER_STATUSES,
+                tokens=lambda a: a.input_tokens + a.output_tokens,
+                on_claimed=started,
+            )
+        except ReplicasBusy:
+            raise DecisionBackendError(f"decision model '{target.name}' is busy", 503) from None
+        except NoReplica as e:
+            raise DecisionBackendError(f"decision model '{target.name}' is unavailable ({e.reason})", 503) from None
+        return answered, claim.replica.backend_id
 
     try:
-        db_request, answered, outcome, started = await attempt(target, fallback)
+        db_request, answered, outcome, started, monitor_id = await attempt(target, fallback)
     except _AttemptFailed as failed:
         # The model failed this request. If an alternative is configured and
         # can take the request, it answers; its row is separate from the
@@ -444,7 +510,7 @@ async def systemone(
         fallback = {"requested": name, "reason": failed.reason}
         target = alternative
         try:
-            db_request, answered, outcome, started = await attempt(target, fallback)
+            db_request, answered, outcome, started, monitor_id = await attempt(target, fallback)
         except _AttemptFailed as failed_again:
             raise failed_again.error from None
     model, backend, plan = target.model, target.backend, target.plan
@@ -459,7 +525,7 @@ async def systemone(
         payload, token_cost, counts = await _complete(
             db, db_request.id, user.id, plan, outcome, answered,
             model=model, request_id=request_id, backend_name=backend.name, temperature=cfg["temperature"],
-            monitor_id=target.monitor_id, fallback=fallback, dlp_meta=dlp_meta,
+            monitor_id=monitor_id, fallback=fallback, dlp_meta=dlp_meta,
         )
     except asyncio.CancelledError:
         # The client left after the model answered: nothing sweeps a PROCESSING row.

@@ -48,6 +48,7 @@ from backend.app.core.canonical_schemas import (
     ImageUrlContent,
     TextContent,
 )
+from backend.app.core.image_formats import DOCUMENT_FORMATS
 from backend.app.db import crud
 from backend.app.logging_config import get_logger
 from backend.app.settings import get_settings
@@ -349,6 +350,10 @@ def _image_to_png_bytes(img: Image.Image, max_dim: int = 2048) -> bytes:
         img.thumbnail((max_dim, max_dim), Image.LANCZOS)
     if img.mode in ("RGBA", "P"):
         img = img.convert("RGB")
+    elif img.mode == "I":
+        # 32-bit greyscale (scientific TIFFs). PNG holds at most 16 bits;
+        # Pillow 13 refuses to save this mode where 12 clipped it silently.
+        img = img.convert("I;16")
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
@@ -435,7 +440,7 @@ def _image_bytes_to_pages(file_bytes: bytes, max_frames: int) -> List[bytes]:
     # Corrupt TIFF tags surface as KeyError/TypeError/IndexError/struct.error
     # from the plugin's frame setup (as Image.open itself treats them).
     try:
-        img = Image.open(io.BytesIO(file_bytes))
+        img = Image.open(io.BytesIO(file_bytes), formats=DOCUMENT_FORMATS)
         pages: List[bytes] = []
         try:
             frame = 0

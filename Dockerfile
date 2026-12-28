@@ -95,6 +95,18 @@ COPY pyproject.toml ./
 COPY backend/__init__.py backend/
 COPY backend/app/__init__.py backend/app/
 
+# PyTorch from its CPU-only index, before the project. torch is here for
+# TrustMark (watermarks generated images in the app's workers, on the CPU)
+# and for the GLiNER DLP scanner's on-host fallback (GLiNER normally runs in
+# dlp_service/ on GPU nodes, with its own CUDA torch). Nothing in this image
+# uses a GPU: the gateway container has none. PyPI's default Linux torch is
+# the CUDA build, whose NVIDIA libraries and triton were never loaded: in the
+# 2.9.128 image they were 5.3 GB of 6.9 GB unpacked.
+# --no-deps: torch's own dependencies come from PyPI in the next step, at the
+# versions constraints.txt pins. The lock pins torch==X, which the X+cpu wheel
+# satisfies (PEP 440 ignores the local label); amd64 and arm64 both have one.
+RUN pip install --no-deps --index-url https://download.pytorch.org/whl/cpu torch torchvision
+
 # Install Python dependencies (editable install: the __editable__*.pth files
 # in the venv reference /app, which the runtime stage recreates at the same
 # path — both /opt/venv and /app must be copied across together)
@@ -159,8 +171,11 @@ COPY --from=builder /app /app
 # TrustMark swallows download failures and constructs a half-built model
 # instead of raising, and a missing runtime shared library would only surface
 # at import time — this catches both classes of breakage at build time.
+# It also fails the build if a CUDA torch got in (see the builder's torch step).
 RUN python -c "\
 import xmlsec; \
+import torch; \
+assert torch.version.cuda is None, f'CUDA torch {torch.__version__} in the gateway image; install the CPU build'; \
 from trustmark import TrustMark; \
 from PIL import Image; \
 tm = TrustMark(verbose=True, model_type='Q', loadRemover=False, device='cpu'); \

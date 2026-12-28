@@ -125,3 +125,42 @@ def parse_budget_override(raw: Optional[str]) -> Optional[int]:
         raise ValueError("Token budget override cannot be negative (0 means unlimited)")
     return value
 
+
+
+def rpm_after_admin_edit(
+    *,
+    current_rpm: Optional[int],
+    previous_group_id: Optional[int],
+    new_group_id: Optional[int],
+    new_group_rpm: Optional[int],
+    submitted_rpm: Optional[int] = None,
+) -> Optional[int]:
+    """The RPM a user's quota row should hold after an admin edits the user.
+
+    Unlike the token budget, RPM is not resolved from the group at request
+    time: it is copied into ``quotas.rpm_limit`` when the account is created,
+    and changing a group's RPM pushes the new value to its members. Moving a
+    user to another group never copied anything, so the user kept the old
+    group's RPM. On 2026-09-15 an account was moved into power-users
+    (1500 RPM) through the Edit User page, whose RPM field is pre-filled with
+    the current value, and it stayed at 200 for three months.
+
+    The rule:
+      * an RPM the admin typed (``submitted_rpm`` differs from
+        ``current_rpm``) always wins;
+      * otherwise, when the group changed, the new group's RPM applies;
+      * otherwise nothing changes.
+
+    An admin who changes the group and wants to keep the old RPM exactly has
+    to set it again afterwards: the pre-filled value cannot be told apart
+    from a deliberate one. Following the group is the safer default.
+    """
+    if submitted_rpm is not None and submitted_rpm != current_rpm:
+        return submitted_rpm
+    if (
+        new_group_id is not None
+        and new_group_id != previous_group_id
+        and new_group_rpm is not None
+    ):
+        return new_group_rpm
+    return current_rpm
