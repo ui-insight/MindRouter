@@ -89,11 +89,12 @@ async def discover(monkeypatch):
         db.add(Backend(id=1, name="b", url=URL, engine=BackendEngine.OLLAMA))
     registry = registry_module.BackendRegistry()
 
-    async def run(listed=None, show=None, override=None):
-        if override is not None:
+    async def run(listed=None, show=None, **saved):
+        if saved:  # change the saved row first
             async with db_context() as db:
                 row = (await db.execute(select(Model))).scalar_one()
-                row.context_length_override = override
+                for column, value in saved.items():
+                    setattr(row, column, value)
         registry._adapters[1] = _adapter(listed, show)
         await registry._discover_backend(1)
         async with session() as db:
@@ -123,7 +124,13 @@ async def test_new_small_model_gets_its_own_maximum(discover):
     assert (await discover(8192)).context_length == 8192
 
 
+async def test_empty_saved_context_is_filled(discover):
+    # An older release saved nothing when /api/show failed for a new model.
+    await discover(131072, _show(131072))
+    assert (await discover(131072, context_length=None)).context_length == 32768
+
+
 async def test_admin_override_still_wins(discover):
     assert (await discover(131072, _show(131072))).context_length == 32768
-    assert (await discover(131072, override=16384)).context_length == 16384
+    assert (await discover(131072, context_length_override=16384)).context_length == 16384
     assert (await discover(131072, _show(131072))).context_length == 16384
