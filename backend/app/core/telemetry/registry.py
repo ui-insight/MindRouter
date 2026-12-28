@@ -1481,6 +1481,7 @@ class BackendRegistry:
                                     name=model_info.name,
                                     modality=modality,
                                     context_length=model_info.context_length,
+                                    fallback_context_length=model_info.fallback_context_length,
                                     supports_multimodal=model_info.supports_multimodal,
                                     supports_thinking=model_info.supports_thinking,
                                     supports_tools=model_info.supports_tools,

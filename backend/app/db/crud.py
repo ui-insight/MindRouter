@@ -2112,8 +2112,12 @@ async def upsert_model(
     feed_forward_length: Optional[int] = None,
     parent_model: Optional[str] = None,
     model_max_context: Optional[int] = None,
+    fallback_context_length: Optional[int] = None,
 ) -> Model:
     """Create or update a model record.
+
+    ``context_length=None`` means discovery could not tell: a saved value is
+    kept, and ``fallback_context_length`` is used only when there is none.
 
     Uses SELECT FOR UPDATE to prevent race conditions where concurrent
     discovery cycles could create duplicate rows for the same
@@ -2164,7 +2168,12 @@ async def upsert_model(
         # IMAGE_GENERATION that discovery heuristics don't detect.
         if modality != Modality.CHAT or model.modality == Modality.CHAT:
             model.modality = modality
-        model.context_length = model.context_length_override if model.context_length_override is not None else (context_length if context_length is not None else model.context_length)
+        if model.context_length_override is not None:
+            model.context_length = model.context_length_override
+        elif context_length is not None:
+            model.context_length = context_length
+        elif model.context_length is None:
+            model.context_length = fallback_context_length
         model.model_max_context = model_max_context if model_max_context is not None else model.model_max_context
         model.supports_multimodal = effective_multimodal
         model.supports_thinking = effective_thinking
@@ -2199,7 +2208,9 @@ async def upsert_model(
             name=name,
             modality=modality,
             reasoning_history_override=sibling_rh.scalar_one_or_none(),
-            context_length=context_length,
+            context_length=(
+                context_length if context_length is not None else fallback_context_length
+            ),
             model_max_context=model_max_context,
             supports_multimodal=effective_multimodal,
             supports_thinking=effective_thinking,

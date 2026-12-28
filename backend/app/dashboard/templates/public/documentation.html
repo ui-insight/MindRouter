@@ -1940,7 +1940,7 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                 <h3>Context Length (num_ctx)</h3>
                 <p>MindRouter automatically manages context length for Ollama backends:</p>
                 <ul>
-                    <li><strong>Auto-discovery</strong> &mdash; During model discovery, <code>context_length</code> is set to <code>min(model_max_context, 32768)</code> to prevent small models from consuming excessive VRAM. The architectural maximum is stored separately as <code>model_max_context</code>.</li>
+                    <li><strong>Auto-discovery</strong> &mdash; During model discovery, <code>context_length</code> is set to the <code>num_ctx</code> in the model's Modelfile or, if there is none, to <code>min(model_max_context, 32768)</code>, to prevent small models from consuming excessive VRAM. If a model's details cannot be read, the saved value is kept. The architectural maximum is stored separately as <code>model_max_context</code>.</li>
                     <li><strong>num_ctx injection</strong> &mdash; For every Ollama request, MindRouter injects <code>num_ctx</code> matching the model's configured <code>context_length</code>.</li>
                     <li><strong>Enforcement toggle</strong> &mdash; By default, MindRouter overrides any user-supplied <code>num_ctx</code> to prevent GPU memory oversubscription. Admins can toggle this in Site Settings (<code>/admin/settings</code>) to allow users to set their own <code>num_ctx</code>.</li>
                     <li><strong>Manual override</strong> &mdash; Admins can set <code>context_length_override</code> per model via the admin UI to use a custom value instead of the auto-discovered one.</li>
