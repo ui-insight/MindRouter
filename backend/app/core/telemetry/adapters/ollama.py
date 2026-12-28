@@ -350,19 +350,41 @@ class OllamaAdapter:
         return None
 
     @staticmethod
+    def _as_int(value: object) -> Optional[int]:
+        """Reduce a GGUF architecture value to a single int, or None.
+
+        Ollama reports some fields (``attention.head_count``,
+        ``feed_forward_length``) as one value per layer for architectures
+        whose layers differ. The models table stores a single integer, so a
+        list is reduced to its largest entry; layers without the feature
+        report 0 and must not win. Anything non-numeric becomes None.
+        """
+        if isinstance(value, list):
+            numbers = [n for n in map(OllamaAdapter._as_int, value) if n is not None]
+            return max(numbers, default=None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        return None
+
+    @staticmethod
     def _extract_arch_fields(model_info: dict) -> dict:
         """Extract architecture fields from model_info dict.
 
         model_info keys are prefixed with the architecture name,
-        e.g. "qwen3.context_length", "qwen3.embedding_length".
+        e.g. "qwen3.context_length", "qwen3.embedding_length". Every value
+        is an int or None, even when Ollama reports a per-layer list.
         """
         arch = model_info.get("general.architecture", "")
+        fields = {
+            "context_length": "context_length",
+            "embedding_length": "embedding_length",
+            "head_count": "attention.head_count",
+            "layer_count": "block_count",
+            "feed_forward_length": "feed_forward_length",
+        }
         return {
-            "context_length": model_info.get(f"{arch}.context_length"),
-            "embedding_length": model_info.get(f"{arch}.embedding_length"),
-            "head_count": model_info.get(f"{arch}.attention.head_count"),
-            "layer_count": model_info.get(f"{arch}.block_count"),
-            "feed_forward_length": model_info.get(f"{arch}.feed_forward_length"),
+            name: OllamaAdapter._as_int(model_info.get(f"{arch}.{key}"))
+            for name, key in fields.items()
         }
 
     async def _get_loaded_models(self, client: httpx.AsyncClient) -> list[str]:
