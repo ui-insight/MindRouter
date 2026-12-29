@@ -1816,7 +1816,11 @@ class InferenceService:
 
         One text is answered as Ollama's /api/embeddings does. That endpoint
         takes no list; a list (in ``input``) is answered as its /api/embed does.
+        An empty list has nothing to embed, so no model server is asked.
         """
+        if request.input == []:
+            await self._check_quota(user, api_key, model=request.model)
+            return {"model": request.model, "embeddings": [], "prompt_eval_count": 0}
         result = await self.embedding(request, user, api_key, http_request)
         rows = sorted(result.get("data") or [], key=lambda row: row.get("index", 0))
         vectors = [row["embedding"] for row in rows]

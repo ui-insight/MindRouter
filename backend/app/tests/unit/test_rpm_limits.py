@@ -1180,7 +1180,7 @@ def test_every_admission_check_passes_the_model():
                 enforced.append((path.name, len(node.args)))
     # Exact, so that a check lost in a merge is noticed. Some endpoints, such as
     # the Images page, have no other one.
-    assert calls == 26
+    assert calls == 27
     assert missing == [("v1_openai.py", "_shared_quota_check")]
     assert len(enforced) == 5 and all(args == 4 for _, args in enforced), enforced
 

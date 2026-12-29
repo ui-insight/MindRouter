@@ -211,6 +211,28 @@ async def test_no_embedding_is_an_empty_list(gateway):
     assert (await gateway.post("/api/embeddings", prompt="a")).json() == {"embedding": []}
 
 
+@pytest.mark.parametrize("more", [{}, {"prompt": ""}])
+async def test_an_empty_list_gets_an_empty_list(gateway, more):
+    """Nothing to embed: no model server is asked, but the limits still count."""
+    from backend.app.services.inference import InferenceService
+
+    gateway.answer = _embeddings((0, [0.1]))
+    r = await gateway.post("/api/embeddings", input=[], **more)
+    assert r.json() == {"model": "m", "embeddings": [], "prompt_eval_count": 0}
+    assert gateway.completed == []
+    InferenceService._check_quota.assert_awaited_once()
+
+
+async def test_an_empty_input_beside_a_prompt_uses_the_prompt(gateway):
+    gateway.answer = _embeddings((0, [0.1]))
+    assert (await gateway.post("/api/embeddings", input=[], prompt="a")).json() == {"embedding": [0.1]}
+
+
+async def test_an_empty_text_is_still_one_text(gateway):
+    gateway.answer = _embeddings((0, [0.1]))
+    assert (await gateway.post("/api/embeddings", input="")).json() == {"embedding": [0.1]}
+
+
 async def test_v1_embeddings_stay_as_they_are(gateway):
     gateway.answer = _embeddings((0, [0.1]), (1, [0.2]))
     assert (await gateway.post("/v1/embeddings", input=["a", "b"])).json() == gateway.answer
