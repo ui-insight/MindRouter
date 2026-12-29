@@ -32,6 +32,7 @@ from backend.app.api.auth import require_admin, require_admin_or_session, requir
 from backend.app.core.scheduler.policy import get_scheduler
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.core.quota_budget import effective_token_budget
+from backend.app.core.rpm_limits import MAX_RPM, aggregate_rpm, load_rpm_settings
 from backend.app.db import crud
 from backend.app.db.models import ApiKeyStatus, BackendEngine, BackendStatus, Group, RequestStatus, User, UserRole
 from backend.app.db.session import get_async_db, get_async_db_context
@@ -1013,50 +1014,61 @@ async def get_queue(
 
 
 async def _add_decision_capacity(db: AsyncSession, capacity_by_model: Dict[str, Any]) -> None:
-    """Count decision servers (e.g. Clef) under the model name callers use.
+    """Count decision servers (e.g. Clef) and extraction servers (Clairic)
+    under the model name callers use, every registered copy of each.
 
-    A ``decision`` backend has no model rows: /v1/systemone reaches it through
-    ``decisions.upstreams``, matched to the backend by URL, so the models join
-    above never sees it and the model would show "No backends"."""
+    A ``decision`` or ``extract`` backend has no model rows: /v1/systemone and
+    /v1/systemone/extract reach it through ``decisions.upstreams`` /
+    ``extract.upstreams`` (an entry's url and its replicas), matched to the
+    backend by URL, so the models join above never sees it and the model would
+    show "No backends"."""
     from sqlalchemy import select
 
     from backend.app.core.telemetry.registry import normalize_server_url
     from backend.app.db.models import Backend
     from backend.app.services.decisions.upstream import parse_upstreams
+    from backend.app.services.extract.upstream import parse_extract_upstreams
 
-    upstreams, _ = parse_upstreams(await crud.get_config_json(db, "decisions.upstreams", {}))
-    if not upstreams:
-        return
-    rows = (
-        await db.execute(
-            select(Backend.name, Backend.url, Backend.status, Backend.max_concurrent, Backend.current_concurrent)
-            .where(Backend.engine == BackendEngine.DECISION, Backend.status != BackendStatus.DISABLED)
-            .order_by(Backend.name)
-        )
-    ).all()
-    for name, upstream in upstreams.items():
-        wanted = normalize_server_url(upstream.url)
-        matches = [row for row in rows if normalize_server_url(row.url or "") == wanted]
-        if not matches:
+    settings = (
+        ("decisions.upstreams", parse_upstreams, BackendEngine.DECISION),
+        ("extract.upstreams", parse_extract_upstreams, BackendEngine.EXTRACT),
+    )
+    for key, parse, engine in settings:
+        upstreams, _ = parse(await crud.get_config_json(db, key, {}))
+        if not upstreams:
             continue
-        # An upstream is one server: two rows with the same URL are the same
-        # machine registered twice, not twice the capacity. Show one, healthy first.
-        row = next((r for r in matches if getattr(r.status, "value", r.status) == "healthy"), matches[0])
-        status_value = getattr(row.status, "value", row.status)
-        entry = capacity_by_model.setdefault(
-            name, {"backends": [], "total_max_concurrent": 0, "healthy_backends": 0}
-        )
-        entry["backends"].append(
-            {
-                "name": row.name,
-                "status": status_value,
-                "max_concurrent": row.max_concurrent,
-                "current_concurrent": row.current_concurrent,
-            }
-        )
-        entry["total_max_concurrent"] += row.max_concurrent or 0
-        if status_value == "healthy":
-            entry["healthy_backends"] += 1
+        rows = (
+            await db.execute(
+                select(Backend.name, Backend.url, Backend.status, Backend.max_concurrent,
+                       Backend.current_concurrent)
+                .where(Backend.engine == engine, Backend.status != BackendStatus.DISABLED)
+                .order_by(Backend.name)
+            )
+        ).all()
+        for name, upstream in upstreams.items():
+            for url, _api_key in upstream.servers:
+                wanted = normalize_server_url(url)
+                matches = [row for row in rows if normalize_server_url(row.url or "") == wanted]
+                if not matches:
+                    continue
+                # A URL is one server: two rows with the same URL are the same
+                # machine registered twice, not twice the capacity. Show one, healthy first.
+                row = next((r for r in matches if getattr(r.status, "value", r.status) == "healthy"), matches[0])
+                status_value = getattr(row.status, "value", row.status)
+                entry = capacity_by_model.setdefault(
+                    name, {"backends": [], "total_max_concurrent": 0, "healthy_backends": 0}
+                )
+                entry["backends"].append(
+                    {
+                        "name": row.name,
+                        "status": status_value,
+                        "max_concurrent": row.max_concurrent,
+                        "current_concurrent": row.current_concurrent,
+                    }
+                )
+                entry["total_max_concurrent"] += row.max_concurrent or 0
+                if status_value == "healthy":
+                    entry["healthy_backends"] += 1
 
 
 @router.get("/queue/monitor")
@@ -1547,12 +1559,7 @@ async def create_user(
     # that exists only through an app (bulk-email audiences, migration 088).
     user.last_direct_login_at = datetime.now(timezone.utc)
 
-    # Create quota with group defaults
-    await crud.create_quota(
-        db,
-        user_id=user.id,
-        rpm_limit=group.rpm_limit,
-    )
+    await crud.create_quota(db, user_id=user.id)
 
     await crud.log_admin_action(
         db,
@@ -1898,6 +1905,7 @@ async def get_user_detail(
     # Per-key token totals
     api_key_ids = [k.id for k in stats["api_keys"]]
     key_token_totals = await crud.get_api_key_token_totals(db, api_key_ids)
+    rpm_limit, rpm_source = aggregate_rpm(user, stats["quota"], await load_rpm_settings(db))
 
     return {
         "user": {
@@ -1928,7 +1936,8 @@ async def get_user_detail(
             "token_budget": effective_token_budget(stats["user"], stats["quota"]),
             "tokens_used": stats["quota"].tokens_used,
             "lifetime_tokens_used": stats["quota"].lifetime_tokens_used,
-            "rpm_limit": stats["quota"].rpm_limit,
+            "rpm_limit": rpm_limit,
+            "rpm_limit_source": rpm_source,
             "weight_override": stats["quota"].weight_override,
         } if stats["quota"] else None,
         "api_keys": [
@@ -1990,6 +1999,7 @@ async def update_user(
                 detail=f"Group with id {updates['group_id']} not found",
             )
 
+    before_value = {"group_id": user.group_id} if "group_id" in updates else None
     updated = await crud.update_user(db, user_id, **updates)
 
     await crud.log_admin_action(
@@ -1998,6 +2008,7 @@ async def update_user(
         action="user.update",
         entity_type="user",
         entity_id=str(user_id),
+        before_value=before_value,
         after_value=updates,
         ip_address=_get_client_ip(http_request),
     )
@@ -2014,7 +2025,13 @@ class CreateGroupRequest(BaseModel):
     display_name: str = Field(..., min_length=1, max_length=100)
     description: Optional[str] = None
     token_budget: int = Field(default=100000, ge=0)
-    rpm_limit: int = Field(default=30, ge=1)
+    rpm_limit: Optional[int] = Field(
+        None, ge=0, le=MAX_RPM,
+        description=(
+            "Aggregate RPM limit: requests per minute for each member, to all models together. "
+            "null = the MindRouter-wide default, 0 = no limit."
+        ),
+    )
     scheduler_weight: int = Field(default=1, ge=1)
     is_admin: bool = False
     is_auditor: bool = False
@@ -2025,7 +2042,13 @@ class UpdateGroupRequest(BaseModel):
     display_name: Optional[str] = None
     description: Optional[str] = None
     token_budget: Optional[int] = Field(None, ge=0)
-    rpm_limit: Optional[int] = Field(None, ge=1)
+    rpm_limit: Optional[int] = Field(
+        None, ge=0, le=MAX_RPM,
+        description=(
+            "Aggregate RPM limit: requests per minute for each member, to all models together. Leave out to keep it; "
+            "null = the MindRouter-wide default, 0 = no limit."
+        ),
+    )
     scheduler_weight: Optional[int] = Field(None, ge=1)
     is_admin: Optional[bool] = None
     is_auditor: Optional[bool] = None
@@ -2039,6 +2062,8 @@ async def list_groups(
     """List all groups with user counts."""
     groups_with_counts = await crud.get_all_groups_with_counts(db)
     return {
+        # What a group whose rpm_limit is null gets.
+        "default_rpm_limit": (await load_rpm_settings(db)).default,
         "groups": [
             {
                 "id": g.id,
@@ -2090,7 +2115,7 @@ async def create_group(
         action="group.create",
         entity_type="group",
         entity_id=str(group.id),
-        after_value={"name": group.name, "display_name": group.display_name, "token_budget": request.token_budget, "is_auditor": group.is_auditor},
+        after_value={"name": group.name, "display_name": group.display_name, "token_budget": request.token_budget, "rpm_limit": request.rpm_limit, "is_auditor": group.is_auditor},
         ip_address=_get_client_ip(http_request),
     )
 
@@ -2121,6 +2146,8 @@ async def update_group(
             detail="No fields to update",
         )
 
+    previous = await crud.get_group_by_id(db, group_id)
+    before = {name: getattr(previous, name) for name in updates} if previous else None
     group = await crud.update_group(db, group_id, **updates)
     if not group:
         raise HTTPException(
@@ -2134,6 +2161,7 @@ async def update_group(
         action="group.update",
         entity_type="group",
         entity_id=str(group_id),
+        before_value=before,
         after_value=updates,
         ip_address=_get_client_ip(http_request),
     )

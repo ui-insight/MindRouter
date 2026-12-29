@@ -663,19 +663,50 @@ class BackendRegistry:
                 servers = await crud.get_extract_servers(own)
         return await _monitored_state(servers, url, self.is_backend_available)
 
-    async def model_exists(self, model_name: str) -> bool:
+    async def upstream_plan(self, engine: str, servers, db: Optional[AsyncSession] = None):
+        """How a request reaches one ``/v1/systemone`` or extraction model:
+        its copies (``servers``: (url, api_key) pairs) sorted into scheduled
+        replicas, a server to dial directly, or a reason none can answer
+        (core/scheduler/upstream_dispatch.py, ``ServerPlan``). ``engine`` is
+        ``"decision"`` or ``"extract"``; a copy is registered when a backend
+        of that engine has the same URL (compared as in
+        ``decision_server_state``). Pass the request's own session."""
+        from backend.app.core.scheduler.upstream_dispatch import plan_servers
+
+        lookup = crud.get_extract_servers if engine == "extract" else crud.get_decision_servers
+        if db is not None:
+            rows = await lookup(db)
+        else:
+            async with get_async_db_context() as own:
+                rows = await lookup(own)
+        return await plan_servers(servers, rows, self.is_backend_available)
+
+    async def model_exists(self, model_name: str, modality: Optional[Modality] = None) -> bool:
         """Check if a model is available on any healthy backend."""
-        backends = await self.get_backends_with_model(model_name)
+        backends = await self.get_backends_with_model(model_name, modality)
         return len(backends) > 0
 
-    async def model_is_configured(self, model_name: str) -> bool:
+    async def model_kind(self, model_name: str) -> Optional[Modality]:
+        """What kind of model this is, to tell a caller who used the wrong
+        endpoint for it. None when the fleet does not have it."""
+        from backend.app.services.configured_models import get_configured_models
+
+        async with get_async_db_context() as db:
+            kind = await crud.get_model_kind(db, model_name)
+            if kind is None:
+                for name, model in (await get_configured_models(db, [])).items():
+                    if name.casefold() == model_name.casefold():
+                        return Modality(model.engine)
+            return kind
+
+    async def model_is_configured(self, model_name: str, modality: Optional[Modality] = None) -> bool:
         """Is the model known at all, even if no backend is currently healthy?
 
         Used to tell "this model does not exist" (404) apart from "every
         replica of this model is down right now" (503).
         """
         async with get_async_db_context() as db:
-            return await crud.model_is_configured(db, model_name)
+            return await crud.model_is_configured(db, model_name, modality)
 
     async def get_model_backend_statuses(
         self, model_name: str, modality: Optional[Modality] = None
@@ -834,6 +865,10 @@ class BackendRegistry:
                 stub.url = new_url
                 stub.engine = new_engine
                 self._adapters[backend_id] = self._create_adapter(stub)
+                if new_engine != old_engine or new_url != old_url:
+                    # Its models were deleted, or may be others: ask the server
+                    # again at its next health check.
+                    self._capabilities.pop(backend_id, None)
 
             # Reconcile node-backend mapping if node_id changed
             clear_fields = set(kwargs.get("_clear_fields", []))
@@ -1463,6 +1498,7 @@ class BackendRegistry:
                                     name=model_info.name,
                                     modality=modality,
                                     context_length=model_info.context_length,
+                                    fallback_context_length=model_info.fallback_context_length,
                                     supports_multimodal=model_info.supports_multimodal,
                                     supports_thinking=model_info.supports_thinking,
                                     supports_tools=model_info.supports_tools,

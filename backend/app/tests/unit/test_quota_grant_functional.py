@@ -46,7 +46,7 @@ async def world(db):
     u = User(username="alice", email="alice@example.edu", group_id=g.id)
     db.add(u)
     await db.flush()
-    q = Quota(user_id=u.id, rpm_limit=30)
+    q = Quota(user_id=u.id)
     db.add(q)
     await db.flush()
     req = QuotaRequest(
@@ -172,7 +172,7 @@ async def test_user_with_no_quota_row_gets_one_and_keeps_the_grant(db, world):
     q = await crud.get_user_quota(db, bob.id)
     assert q is not None
     assert q.token_budget_override == 50_000
-    assert q.rpm_limit == 30                              # inherited from the group
+    assert q.rpm_limit_override is None                   # follows the group
 
 
 async def test_re_approval_is_idempotent(db, world):

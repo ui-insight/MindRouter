@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.auth import authenticate_request
-from backend.app.core.quota_budget import effective_token_budget
+from backend.app.core.quota_budget import effective_token_budget, token_quota_exceeded
 from backend.app.db import crud
 from backend.app.db.models import (
     ApiKey,
@@ -96,10 +96,7 @@ async def _check_search_quota(db: AsyncSession, user: User, config: dict):
     quota = await crud.get_user_quota(db, user.id)
     budget = effective_token_budget(user, quota)
     if quota and budget > 0 and quota.tokens_used >= budget:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Token quota exceeded",
-        )
+        raise token_quota_exceeded(quota, budget)
 
 
 async def _deduct_search_tokens(

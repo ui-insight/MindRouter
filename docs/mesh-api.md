@@ -172,7 +172,7 @@ same viewer. `faces` is at most `target_faces`.
 | 403 | 3D generation is not enabled for your account |
 | 404 | Unknown model, or a job that is not yours |
 | 409 | Content requested before the job finished |
-| 429 | Too many jobs in progress (`mesh.max_concurrent_jobs_per_user`) or not enough token quota |
+| 429 | Too many jobs in progress (`mesh.max_concurrent_jobs_per_user`), a [requests-per-minute limit](index.md#rate-limiting) reached (yours or the model's; each submit counts as one request), or not enough token quota |
 | 503 | The service is off, the model has no healthy server, or its license has not been accepted by an admin |
 | 507 | Your 3D storage cap is reached; delete some models |
 

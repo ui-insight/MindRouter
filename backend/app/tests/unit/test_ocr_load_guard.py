@@ -34,6 +34,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from datetime import datetime, timezone
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -209,10 +210,13 @@ async def test_chunks_of_an_admitted_document_skip_the_per_minute_check(monkeypa
 async def test_skip_rpm_check_keeps_the_token_quota_but_skips_the_rpm_counter(monkeypatch):
     from backend.app.services import inference as inf
 
-    rpm = AsyncMock(return_value=(True, 1))
+    rpm = AsyncMock(return_value=(True, [(1, 60)]))
     monkeypatch.setattr("backend.app.core.redis_client.check_rpm", rpm)
     monkeypatch.setattr(inf.crud, "reset_quota_if_needed", AsyncMock())
-    quota = SimpleNamespace(tokens_used=10, rpm_limit=200)
+    from backend.app.core import rpm_limits
+    monkeypatch.setattr(rpm_limits, "get_rpm_settings", AsyncMock(return_value=rpm_limits.RpmSettings()))
+    quota = SimpleNamespace(
+        tokens_used=10, rpm_limit_override=200, budget_period_start=datetime.now(timezone.utc), budget_period_days=30)
     monkeypatch.setattr(inf.crud, "get_user_quota", AsyncMock(return_value=quota))
     monkeypatch.setattr(inf, "effective_token_budget", lambda u, q: 100)
     svc = inf.InferenceService.__new__(inf.InferenceService)
@@ -229,6 +233,7 @@ async def test_skip_rpm_check_keeps_the_token_quota_but_skips_the_rpm_counter(mo
     with pytest.raises(HTTPException) as exc:
         await svc._check_quota(user, key, check_rpm=False)
     assert exc.value.detail == "Token quota exceeded"
+    assert exc.value.rate_limit["exceeded"] == "token_budget"
 
 
 @pytest.mark.asyncio
@@ -241,7 +246,8 @@ async def test_chat_completion_passes_skip_rpm_check_through(monkeypatch, skip, 
     class _Stop(Exception):
         pass
 
-    async def check(self, user, api_key, check_rpm=True):
+    async def check(self, user, api_key, check_rpm=True, model=None):
+        assert model == "m"
         seen.append(check_rpm)
 
     async def stop(self, *a, **k):
@@ -251,7 +257,7 @@ async def test_chat_completion_passes_skip_rpm_check_through(monkeypatch, skip, 
     monkeypatch.setattr(inf.InferenceService, "_create_request_record", stop)
     svc = inf.InferenceService.__new__(inf.InferenceService)
     with pytest.raises(_Stop):
-        await svc.chat_completion(SimpleNamespace(), SimpleNamespace(id=1), SimpleNamespace(id=2),
+        await svc.chat_completion(SimpleNamespace(model="m"), SimpleNamespace(id=1), SimpleNamespace(id=2),
                                   None, skip_rpm_check=skip)
     assert seen == [expected]
 
@@ -1244,7 +1250,8 @@ def _fake_service(order, quota_error=None):
         def __init__(self, db):
             pass
 
-        async def _check_quota(self, user, api_key, check_rpm=True):
+        async def _check_quota(self, user, api_key, check_rpm=True, model=None):
+            assert model == "dots.MOCR"  # so the model's own RPM limit applies
             order.append(("quota", check_rpm))
             if quota_error is not None:
                 raise quota_error
@@ -1347,7 +1354,8 @@ async def test_a_document_over_quota_or_rate_is_refused_before_any_work(api, han
     form = {"model": None, "chunk_size": None, "overlap": None, "dpi": None}
     if handler_name == "ocr":
         form["output_format"] = "markdown"
-    refusal = HTTPException(status_code=429, detail="Rate limit exceeded: 200 requests per minute (current: 200)")
+    refusal = HTTPException(status_code=429, detail="Rate limit exceeded: 200 requests per minute (current: 200)",
+                            headers={"Retry-After": "9"})
     with (
         patch("backend.app.services.ocr.get_ocr_config", AsyncMock(return_value=dict(_CONFIG))),
         patch("backend.app.services.ocr.perform_ocr", perform),
@@ -1365,6 +1373,7 @@ async def test_a_document_over_quota_or_rate_is_refused_before_any_work(api, han
         else:
             resp = await call
             assert resp.status_code == 429 and b"Rate limit exceeded" in resp.body
+            assert resp.headers["Retry-After"] == "9"
     perform.assert_not_awaited()
 
 

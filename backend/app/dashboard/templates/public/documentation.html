@@ -120,8 +120,9 @@
                     <li><strong>Unified API Gateway</strong> &mdash; OpenAI-compatible <code>/v1/*</code> (including the agent-oriented Responses API at <code>/v1/responses</code>), Ollama-compatible <code>/api/*</code>, and Anthropic-compatible <code>/anthropic/v1/*</code> endpoints, all backed by the same pool of inference servers.</li>
                     <li><strong>Cross-Engine Routing</strong> &mdash; A request arriving in OpenAI, Ollama, or Anthropic format can be served by any backend. The translation layer handles all protocol conversion transparently.</li>
                     <li><strong>Fair-Share Scheduling</strong> &mdash; Weighted Deficit Round Robin (WDRR) ensures equitable GPU access across users in different groups with configurable priorities.</li>
+                    <li><strong>Cache-Aware Backend Selection</strong>: when a model runs on several backends, long conversations and agent sessions stay on the backend that already holds their prompt in its prefix cache, so each new turn prefills only its new tokens instead of the whole conversation. Load balancing still takes over when that backend is down, full or much busier (an admin setting; see <a href="#cache-aware-routing">Cache-Aware Routing</a>).</li>
                     <li><strong>Multi-Modal Support</strong> &mdash; Text chat, text completion, embeddings, multimodal models, structured JSON outputs, tool calling (function calling), and <a href="#voice">voice (TTS/STT)</a>.</li>
-                    <li><strong>Per-User Quotas</strong> &mdash; Token budgets and requests-per-minute (RPM) rate limits, with defaults inherited from the user's group. RPM enforcement is shared across all workers via Redis.</li>
+                    <li><strong>Per-User Quotas</strong> &mdash; Token budgets and requests-per-minute (RPM) rate limits, inherited from the user's group. The RPM limit covers all models together; a model can have a limit of its own as well. RPM enforcement is shared across all workers via Redis.</li>
                     <li><strong>Full Audit Logging</strong> &mdash; Every prompt, response, and token count is recorded for compliance and review.</li>
                     <li><strong>Real-Time GPU Telemetry</strong> &mdash; Per-GPU utilization, memory, temperature, and power metrics via lightweight sidecar agents.</li>
                     <li><strong>Web Dashboards</strong> &mdash; Public status page, user self-service dashboard, admin control panel, and built-in chat interface.</li>
@@ -166,13 +167,11 @@
 |  +---------+  |  +--------+ |
 +---------------+-------------+
 
-MCP Client (Claude Code, Cursor, etc.)
+MCP Client (Claude Code, Cursor, Claude Desktop, etc.)
         |
-        +--&gt; Streamable HTTP  &rarr; POST /mcp (stateless, served by the main app)
-        |
-        v  SSE transport (legacy)
+        v  Streamable HTTP: POST /mcp (stateless; any app worker answers)
 +-----------------------------+
-|    MCP Server Container     |  &larr; /mcp/sse (dedicated single-worker process)
+|  MindRouter app: web_search |
 +-----------------------------+
         |
         v
@@ -184,7 +183,7 @@ MCP Client (Claude Code, Cursor, etc.)
                 <ul>
                     <li>A <strong>Node</strong> is a physical GPU server running a sidecar agent.</li>
                     <li>A <strong>Backend</strong> is an inference endpoint (Ollama or vLLM instance) running on a node. Multiple backends can share a node, each assigned specific GPUs via <code>gpu_indices</code>.</li>
-                    <li>The <strong>MCP Server</strong> exposes MindRouter tools (e.g., web search) to MCP-compatible agents. The current <strong>Streamable HTTP</strong> transport is stateless and served directly by the main multi-worker app at <code>POST /mcp</code>. The deprecated <strong>HTTP+SSE</strong> transport needs session affinity, so it runs in a separate single-worker container that the main app proxies <code>/mcp/sse</code> and <code>/mcp/messages/</code> to.</li>
+                    <li>The <strong>MCP Server</strong> exposes MindRouter tools (e.g., web search) to MCP-compatible agents over the <strong>Streamable HTTP</strong> transport at <code>POST /mcp</code>. It is stateless, so every worker of the main app serves it and any worker can answer any request. The legacy HTTP+SSE transport (<code>/mcp/sse</code>) and the separate single-worker container it needed were removed in 2.9.122 (see <a href="#mcp-servers">MCP Servers</a>).</li>
                 </ul>
             </section>
 
@@ -196,11 +195,23 @@ MCP Client (Claude Code, Cursor, etc.)
 
                 <h3>Prerequisites</h3>
                 <ul>
-                    <li>Docker and Docker Compose</li>
-                    <li>Python 3.11+ (for local development)</li>
+                    <li><strong>A server install:</strong> a Linux host (Rocky Linux 8 or 10, or Ubuntu 24.04) with Docker Engine and the Compose plugin 2.24 or later, plus git, openssl and curl. Ports 80 and 443 free, and ideally a DNS name and a TLS certificate for the host.</li>
+                    <li><strong>Local development:</strong> Docker with Compose, and Python 3.11+.</li>
                 </ul>
 
-                <h3>Quickstart with Docker Compose</h3>
+                <h3>Installing on a server</h3>
+                <p>The production stack (<code>docker-compose.prod.yml</code>: nginx with TLS, the app, MariaDB, an archive MariaDB and Redis) can be installed two ways:</p>
+                <ul>
+                    <li><strong>With the installer (recommended).</strong> It asks for the hostname, a certificate (or makes a self-signed one), the data directory, the admin password and whether to include LibreOffice, then writes <code>.env</code> with new secrets, builds, migrates, creates the first admin and checks the result. Running it again upgrades to a newer release. See the <a href="https://github.com/ui-insight/MindRouter/blob/main/docs/installer.md">installer guide</a>.</li>
+                    <li><strong>By hand.</strong> The <a href="https://github.com/ui-insight/MindRouter/blob/main/deploy/DEPLOYMENT.md">deployment guide</a> does the same steps one command at a time, for operators who want to see or change each step, lay out data and secrets their own way, or use a host Apache instead of the stack's nginx. The installer can later take over a hand-made install that uses the stack's own nginx.</li>
+                </ul>
+<pre><code>git clone https://github.com/ui-insight/MindRouter.git
+cd MindRouter
+./install.sh</code></pre>
+                <p>Either way, installing Docker and, afterwards, registering GPU nodes and inference backends are done by hand.</p>
+
+                <h3>Quickstart with Docker Compose (development)</h3>
+                <p>For working on MindRouter itself, <code>docker-compose.yml</code> runs the app with development defaults:</p>
                 <pre><code># 1. Clone and configure
 git clone &lt;repository-url&gt;
 cd mindrouter
@@ -238,8 +249,8 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                     </tbody>
                 </table>
                 <div class="alert alert-warning">
-                    <strong>Development credentials &mdash; not for production.</strong>
-                    <code>admin123</code> is a documented default and must never be left in place on a reachable deployment. Seed production once with <code>ADMIN_PASSWORD</code> set to a strong secret, then change the password from the dashboard. This first admin is what lets you reach Admin &rarr; Branding, SSO configuration, and node registration.
+                    <strong>Development credentials: not for production.</strong>
+                    <code>admin123</code> is a documented default and must never be left in place on a reachable deployment. In production, <code>./install.sh</code> creates the first admin (it asks for the password or generates one, and keeps the API key in a private file). Installing by hand, create it with <code>python -m backend.app.bootstrap admin</code>, which asks for the password and prints only the new API key (<code>deploy/DEPLOYMENT.md</code>, Step 8). The same command line has <code>check</code>, which checks the configuration before anything starts, and <code>schema</code>, which says whether the database schema matches this release. This first admin is what lets you reach Admin &rarr; Branding, SSO configuration, and node registration.
                 </div>
 
                 <h3>Accessing the Application</h3>
@@ -285,7 +296,7 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                 <p class="text-muted">This section covers <em>API</em> authentication. Interactive sign-in to the web dashboard &mdash; local accounts plus optional Azure AD, SAML, OIDC, or Google single sign-on &mdash; is covered under <a href="#sso">Single Sign-On (SSO)</a>.</p>
 
                 <h3>Error Responses</h3>
-                <p>MindRouter registers <strong>no <code>HTTPException</code> handler</strong> &mdash; the only handler in <code>main.py</code> catches bare <code>Exception</code> &mdash; so on most endpoints FastAPI's default <code>detail</code> wrapper is applied to every error. The value of <code>detail</code> is either a plain string or a nested OpenAI-shaped error object:</p>
+                <p>On most endpoints an error body is <code>{"detail": ...}</code>. A 429 for a requests-per-minute limit or the token budget also has <code>rate_limit</code> next to <code>detail</code> (see <a href="#the-429-response">The 429 Response</a>). The value of <code>detail</code> is either a plain string or a nested OpenAI-shaped error object:</p>
                 <pre><code>// flat string detail (400 / 401 / 429 / 503)
 {"detail": "Invalid JSON body"}
 {"detail": "No healthy backends available for this model"}
@@ -306,7 +317,7 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                         <tr><td>404</td><td>Resource not found</td></tr>
                         <tr><td>409</td><td>Conflict (duplicate name, URL, etc.)</td></tr>
                         <tr><td>413</td><td>Request body exceeds the reverse proxy's <code>client_max_body_size</code> (<code>50m</code> in <code>nginx/nginx.conf</code>), or an uploaded OCR file exceeds <code>ocr.max_file_size_mb</code>. The application itself enforces no global body limit &mdash; see <a href="#configuration-reference"><code>MAX_REQUEST_SIZE</code></a>.</td></tr>
-                        <tr><td>429</td><td>Rate limit exceeded</td></tr>
+                        <tr><td>429</td><td>A requests-per-minute limit or your token budget is reached: <code>rate_limit</code> in the body says which one, what it is and when to retry (see <a href="#the-429-response">The 429 Response</a>). Or too many jobs in progress: <code>detail</code> says how many. When there is a <code>Retry-After</code> header, wait that long</td></tr>
                         <tr><td>500</td><td>Internal server error</td></tr>
                     </tbody>
                 </table>
@@ -317,13 +328,13 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                     <li><strong>OpenAI</strong> (<code>/v1/*</code>) &mdash; Wrapped in <code>detail</code>, as shown above. The <code>detail</code> value is either a plain string or a nested <code>{"error": {...}}</code> object.</li>
                     <li><strong>Responses and Conversations</strong> (<code>/v1/responses*</code>, <code>/v1/conversations*</code>) &mdash; The only endpoints that emit the true bare OpenAI envelope: <code>{"error": {"message": "...", "type": "...", "param": null, "code": "..."}}</code>. These routes build their own <code>JSONResponse</code> and re-shape service <code>HTTPException</code>s into that form.</li>
                     <li><strong>Ollama</strong> (<code>/api/*</code>) &mdash; Returns a plain detail string: <code>{"detail": "..."}</code></li>
-                    <li><strong>Anthropic</strong> (<code>/anthropic/v1/*</code>) &mdash; Returns a typed error object: <code>{"type": "error", "error": {"type": "...", "message": "..."}}</code></li>
+                    <li><strong>Anthropic</strong> (<code>/anthropic/v1/*</code>) &mdash; Returns a typed error object for an unknown or unavailable model: <code>{"type": "error", "error": {"type": "...", "message": "..."}}</code>. Most other errors are <code>{"detail": "..."}</code>; a 429 for one of your limits also has <code>rate_limit</code></li>
                 </ul>
                 <p><strong>Parse errors by HTTP status code, not by body shape.</strong> Outside <code>/v1/responses</code> and <code>/v1/conversations</code>, <code>detail</code> may hold either a string or an <code>{"error": {...}}</code> object, so an OpenAI SDK that expects <code>error.message</code> at the top level will not find it and may surface the failure as an opaque unknown-format error.</p>
 
                 <h3>Model Name Matching</h3>
                 <p>Model names in requests are matched <strong>exactly</strong> against the model catalog. There is no prefix matching and no fuzzy matching &mdash; the <code>model</code> field must exactly match either a model name or a configured alias as listed by <code>/v1/models</code> or <code>/api/tags</code>.</p>
-                <p><strong>Aliases</strong> are resolved on every inference endpoint (chat completions, completions, embeddings, rerank, score, tokenize, OCR, images, video, Ollama, Anthropic, and Responses). Alias entries are listed alongside real models in <code>/v1/models</code> and <code>/api/tags</code>, inheriting the target's metadata and adding <code>"is_alias": true</code> and <code>"alias_target": "&lt;real model name&gt;"</code>. Aliases are administrator-defined (Admin &gt; Models, stored in the <code>model_aliases</code> table), so the set published on any given deployment is purely a matter of local configuration. A common convention is to name them for an intent rather than a model version &mdash; for example <code>default-llm</code>, <code>default-llm-large</code>, <code>default-agent</code>, <code>default-coder</code>, <code>default-embedding</code> &mdash; so clients can pin a role and let the operator repoint it as models are upgraded.</p>
+                <p><strong>Aliases</strong> are resolved on every inference endpoint (chat completions, completions, embeddings, rerank, score, tokenize, OCR, images, video, speech, transcription, Ollama, Anthropic, and Responses). Alias entries are listed alongside real models in <code>/v1/models</code> and <code>/api/tags</code>, inheriting the target's metadata and adding <code>"is_alias": true</code> and <code>"alias_target": "&lt;real model name&gt;"</code>. Aliases are administrator-defined (Admin &gt; Models, stored in the <code>model_aliases</code> table), so the set published on any given deployment is purely a matter of local configuration. A common convention is to name them for an intent rather than a model version &mdash; for example <code>default-llm</code>, <code>default-llm-large</code>, <code>default-agent</code>, <code>default-coder</code>, <code>default-embedding</code> &mdash; so clients can pin a role and let the operator repoint it as models are upgraded.</p>
 
                 <h3>OpenAI-Compatible Endpoints</h3>
                 <p>These endpoints accept and return data in the OpenAI API format. Any OpenAI-compatible client or SDK can be pointed at MindRouter by changing the base URL.</p>
@@ -339,7 +350,7 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                         <tr><td>POST</td><td><code>/v1/rerank</code></td><td>API Key</td><td>Rerank documents against a query</td></tr>
                         <tr><td>POST</td><td><code>/v1/score</code></td><td>API Key</td><td>Score similarity between text pairs</td></tr>
                         <tr><td>POST</td><td><code>/v1/tokenize</code></td><td>API Key</td><td>Count input tokens for a request</td></tr>
-                        <tr><td>POST</td><td><code>/v1/ocr</code></td><td>API Key</td><td><a href="#ocr">OCR</a> images/PDFs/Office docs to markdown or JSON (multipart)</td></tr>
+                        <tr><td>POST</td><td><code>/v1/ocr</code></td><td>API Key</td><td><a href="#ocr">OCR</a> images/PDFs/Office docs to markdown or JSON (multipart; Office docs need LibreOffice on the server)</td></tr>
                         <tr><td>POST</td><td><code>/v1/ocrmd</code></td><td>API Key</td><td>Same OCR pipeline as <code>/v1/ocr</code>, returns raw <code>text/markdown</code></td></tr>
                         <tr><td>POST</td><td><code>/v1/search</code></td><td>API Key</td><td><a href="#web-search">Web search</a> via the configured provider (also served at <code>/api/search</code>)</td></tr>
                         <tr><td>POST</td><td><code>/v1/systemone</code></td><td>API Key</td><td><a href="#decisions-api">Decisions (System One)</a>: typed yes/no, choice and score answers with probabilities, text and images (also served at <code>/v1/decisions</code>; TypeSafe/Jev compatible)</td></tr>
@@ -355,7 +366,8 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                         <tr><td>GET</td><td><code>/v1/meshes/{id}</code></td><td>API Key</td><td>Poll a 3D job; <code>/content</code> downloads the GLB, <code>/content?variant=preview</code> the PNG preview; <code>GET /v1/meshes/models</code> lists models and limits</td></tr>
                         <tr><td>POST</td><td><code>/v1/audio/speech</code></td><td>API Key</td><td><a href="#voice">Text-to-speech</a></td></tr>
                         <tr><td>POST</td><td><code>/v1/audio/transcriptions</code></td><td>API Key</td><td><a href="#voice">Speech-to-text</a></td></tr>
-                        <tr><td>GET</td><td><code>/v1/models</code></td><td>API Key</td><td>List available models</td></tr>
+                        <tr><td>GET</td><td><code>/v1/models</code></td><td>API Key</td><td>List available models. Text models by default; <a href="#list-models"><code>?type=all</code></a> for every kind</td></tr>
+                        <tr><td>GET</td><td><code>/v1/me/limits</code></td><td>API Key</td><td>Your own <a href="#rate-limiting">RPM limits</a> and token budget</td></tr>
                     </tbody>
                 </table>
 
@@ -577,7 +589,7 @@ max_tokens    = min(requested_max_tokens, remaining, 65536)</code></pre>
                     <li><strong>Context overflow:</strong> If input tokens alone exceed the context window (minus buffer), MindRouter allows a minimal 256-token output. The backend may still reject the request if the input is genuinely too large for the model.</li>
                 </ul>
 
-                <h4>List Models</h4>
+                <h4 id="list-models">List Models</h4>
                 <pre><code>curl http://localhost:8000/v1/models \
   -H "Authorization: Bearer mr2_your-api-key"</code></pre>
 
@@ -590,6 +602,8 @@ max_tokens    = min(requested_max_tokens, remaining, 65536)</code></pre>
       "object": "model",
       "created": 1700000000,
       "owned_by": "mindrouter",
+      "type": "chat",
+      "endpoint": "/v1/chat/completions",
       "capabilities": {
         "multimodal": false,
         "embeddings": false,
@@ -606,8 +620,11 @@ max_tokens    = min(requested_max_tokens, remaining, 65536)</code></pre>
     }
   ]
 }</code></pre>
+                <p>The default list has the text models: chat, embedding and reranking. <code>GET /v1/models?type=all</code> adds the speech, image, video, 3D, decision and extraction models; <code>?type=tts</code> lists one kind. They are not in the default list because many chat programs offer everything in it as a chat model. A chat request that names one of them gets a <code>404</code> that says where to use it.</p>
                 <p>Fields include:</p>
                 <ul>
+                    <li><code>type</code> &mdash; <code>chat</code>, <code>embedding</code>, <code>reranking</code>, <code>tts</code>, <code>stt</code>, <code>image</code>, <code>video</code>, <code>mesh</code>, <code>decision</code> or <code>extract</code></li>
+                    <li><code>endpoint</code> &mdash; where the model is used</li>
                     <li><code>context_length</code> &mdash; effective context window (num_ctx injected per request)</li>
                     <li><code>model_max_context</code> &mdash; architectural maximum context the model supports</li>
                     <li><code>parameter_count</code> &mdash; model size (e.g. "7B", "70B")</li>
@@ -615,6 +632,7 @@ max_tokens    = min(requested_max_tokens, remaining, 65536)</code></pre>
                     <li><code>family</code> &mdash; model family (e.g. "llama", "qwen2")</li>
                     <li><code>capabilities.thinking</code> &mdash; whether the model supports thinking/reasoning mode</li>
                     <li><code>capabilities.tools</code> &mdash; whether the model supports tool/function calling</li>
+                    <li><code>sampling</code>: what MindRouter applies to this model's sampling. <code>default_temperature</code> and <code>default_top_p</code> are sent when a request leaves them out; <code>min_temperature</code> raises a lower requested temperature; <code>max_tokens</code> caps the output length. <code>null</code> means MindRouter does not set it and the model server's own default applies. A request's own <code>temperature</code> / <code>top_p</code> always win over the defaults. For reproducible work, send both explicitly and record what you sent.</li>
                 </ul>
                 <p>Configured <a href="#api-reference">aliases</a> are appended to the same <code>data</code> list. An alias entry inherits its target's metadata and adds <code>"is_alias": true</code> and <code>"alias_target"</code>.</p>
 
@@ -634,7 +652,7 @@ max_tokens    = min(requested_max_tokens, remaining, 65536)</code></pre>
                     </thead>
                     <tbody>
                         <tr><td><code>prompt</code></td><td>string</td><td><em>required</em></td><td>Text description of the desired image</td></tr>
-                        <tr><td><code>model</code></td><td>string</td><td>server default</td><td>Diffusion model name; omit to use the administrator-configured default. Image models are listed by <code>GET /v1/images/models</code> &mdash; they are deliberately absent from <code>GET /v1/models</code>, which lists only text models.</td></tr>
+                        <tr><td><code>model</code></td><td>string</td><td>server default</td><td>Diffusion model name; omit to use the administrator-configured default. Image models are listed by <code>GET /v1/images/models</code> and <code>GET /v1/models?type=image</code>; plain <code>GET /v1/models</code> lists only text models.</td></tr>
                         <tr><td><code>n</code></td><td>int</td><td>1</td><td>Number of images (capped server-side, default cap 4)</td></tr>
                         <tr><td><code>size</code></td><td>string</td><td>"1024x1024"</td><td>Must be on the administrator-configured allow-list (e.g. <code>512x512</code>, <code>768x768</code>, <code>1024x1024</code>, <code>1024x768</code>, <code>768x1024</code>); disallowed sizes return 400 listing the permitted values</td></tr>
                         <tr><td><code>response_format</code></td><td>string</td><td>"url"</td><td><code>"b64_json"</code> or <code>"url"</code>. <strong>Always use <code>b64_json</code> from API clients</strong> &mdash; see <em>Retrieving the image</em> below.</td></tr>
@@ -713,8 +731,8 @@ with open("idaho.png", "wb") as f:
                 <h5>Server-Side Guardrails</h5>
                 <p>Administrators configure defaults and limits that are applied to every request (values above a cap are clamped, not rejected, except for <code>size</code>): default model, default/maximum inference steps, default guidance scale, maximum image count per request, allowed sizes, and maximum dimensions.</p>
 
-                <p><strong>Error summary:</strong> <code>400</code> missing prompt / disallowed size / dimensions over limit / policy denial (<code>policy_violation</code>) / unusable prompt (<code>prompt_unclear</code>) &middot; <code>403</code> image generation not enabled for your account &middot; <code>404</code> unknown model &middot; <code>429</code> rate limit &middot; <code>503</code> image generation disabled or no healthy diffusion backend.</p>
-                <p><strong>Notes:</strong> generation is slow relative to chat (tens of seconds for high step counts &mdash; the gateway allows up to 5 minutes per attempt); request IDs use the <code>img-*</code> prefix; standard RPM rate limits apply.</p>
+                <p><strong>Error summary:</strong> <code>400</code> missing prompt / disallowed size / dimensions over limit / policy denial (<code>policy_violation</code>) / unusable prompt (<code>prompt_unclear</code>) &middot; <code>403</code> image generation not enabled for your account &middot; <code>404</code> unknown model &middot; <code>429</code> token quota or an <a href="#the-429-response">RPM limit</a> (yours or the model's) &middot; <code>503</code> image generation disabled or no healthy diffusion backend.</p>
+                <p><strong>Notes:</strong> generation is slow relative to chat (tens of seconds for high step counts &mdash; the gateway allows up to 5 minutes per attempt); request IDs use the <code>img-*</code> prefix.</p>
 
                 <h5 id="image-transparent">Transparent Backgrounds</h5>
                 <p>Add <code>"background": "transparent"</code> (the field OpenAI's Images API uses) to get a PNG whose background is transparent &mdash; an icon, emblem or cut-out subject that can sit on a coloured slide without a square round it. It works on <code>/v1/images/generations</code> and on <code>/v1/images/edits</code> (where it cuts out the edited result, not your upload).</p>
@@ -799,7 +817,7 @@ curl -s http://localhost:8000/v1/videos/$VID -H "Authorization: Bearer mr2_your-
 curl -L http://localhost:8000/v1/videos/$VID/content -H "Authorization: Bearer mr2_your-api-key" -o clip.mp4</code></pre>
                 <p><strong>Job object:</strong> <code>{ id, object: "video", status, progress, content_url, usage, &hellip; }</code>. Statuses: <code>queued &rarr; in_progress &rarr; completed</code> (or <code>failed</code> / <code>cancelled</code>). <code>content_url</code> is <code>null</code> until completed.</p>
                 <p><strong>Limits &amp; behavior:</strong> one clip renders at a time (serialized queue); default one in-flight job per user (else <code>429</code>); 50&nbsp;GB per-user storage cap (<code>507</code> when exceeded &mdash; DELETE finished clips to reclaim); 30s max length; fps 24. <strong>MindRouter renders single clips only</strong> &mdash; multi-shot assembly, stitching, and cross-shot coherence are the consuming app's responsibility.</p>
-                <p><strong>Errors:</strong> <code>401</code> missing/invalid key &middot; <code>400</code> bad size/duration/quality &middot; <code>403</code> not enabled &middot; <code>404</code> unknown model or job &middot; <code>429</code> concurrency/quota &middot; <code>507</code> storage cap &middot; <code>503</code> disabled.</p>
+                <p><strong>Errors:</strong> <code>401</code> missing/invalid key &middot; <code>400</code> bad size/duration/quality &middot; <code>403</code> not enabled &middot; <code>404</code> unknown model or job &middot; <code>429</code> concurrency, quota or an <a href="#rate-limiting">RPM limit</a> &middot; <code>507</code> storage cap &middot; <code>503</code> disabled.</p>
                 <p>Full reference: <a href="https://github.com/ui-insight/MindRouter/blob/main/docs/video-api.md">docs/video-api.md</a>. End-to-end studio/storyboard recipe (images &rarr; keyframes &rarr; clips &rarr; stitch &rarr; narration): <a href="https://github.com/ui-insight/MindRouter/blob/main/docs/media-studio-integration.md">docs/media-studio-integration.md</a>.</p>
 
                 <h4 id="mesh-generation">Image to 3D (meshes)</h4>
@@ -843,7 +861,7 @@ curl -L "http://localhost:8000/v1/meshes/$MESH/content?variant=preview" -H "Auth
                 <p><strong>Output:</strong> every model returns glTF's convention (+Y up, the object's front facing +Z), so results from different models line up in the same viewer; textures are PBR (base color + metallic/roughness), embedded in the GLB as JPEG (normal maps, and the base color of a transparent material, stay PNG).</p>
                 <p><strong>Limits &amp; behavior:</strong> each mesh worker runs one job at a time, so a model takes as many jobs at once as it has workers (the rest wait in the queue), and jobs for different models run side by side; two in-flight jobs per user (<code>429</code>); a flat token charge per job (10,000 textured, 5,000 shape-only; refunded on failure or cancel); a 20&nbsp;GB per-user storage cap (<code>507</code>); finished jobs are deleted after 90 days.</p>
                 <p><strong>Hunyuan3D 2.1 license:</strong> the default model is provided by the University of Idaho under the Tencent Hunyuan 3D 2.1 Community License Agreement. Tencent is not affiliated with, associated with, sponsoring or endorsing this service. The license does not apply in the European Union, the United Kingdom or South Korea, its outputs may not be used to improve other AI models, and its Acceptable Use Policy applies (<a href="https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1/blob/main/LICENSE">license text</a>). TRELLIS.2 and Pixal3D (both MIT-licensed) are also supported when an administrator deploys them; <code>GET /v1/meshes/models</code> lists the models this deployment serves.</p>
-                <p><strong>Errors:</strong> <code>401</code> missing/invalid key &middot; <code>400</code> bad picture or option (the body names the field) &middot; <code>403</code> not enabled for your account &middot; <code>404</code> unknown model or job &middot; <code>409</code> content requested before the job finished &middot; <code>429</code> concurrency/quota &middot; <code>503</code> service off, model offline, or a model whose license an admin has not accepted &middot; <code>507</code> storage cap.</p>
+                <p><strong>Errors:</strong> <code>401</code> missing/invalid key &middot; <code>400</code> bad picture or option (the body names the field) &middot; <code>403</code> not enabled for your account &middot; <code>404</code> unknown model or job &middot; <code>409</code> content requested before the job finished &middot; <code>429</code> concurrency, quota or an <a href="#rate-limiting">RPM limit</a> &middot; <code>503</code> service off, model offline, or a model whose license an admin has not accepted &middot; <code>507</code> storage cap.</p>
                 <p>Full reference: <a href="https://github.com/ui-insight/MindRouter/blob/main/docs/mesh-api.md">docs/mesh-api.md</a>.</p>
 
                 <h3>Ollama-Compatible Endpoints</h3>
@@ -1119,6 +1137,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                     <li>Vision input via <code>input_image</code> parts (data URIs and https URLs)</li>
                     <li><code>truncation: "auto"</code> &mdash; on context overflow, the oldest conversation turns are dropped server-side (tool-call pairs kept intact; system messages and the newest turn always preserved) instead of failing with a context-length error</li>
                     <li>Parameters: <code>max_output_tokens</code>, <code>max_tool_calls</code>, <code>temperature</code>, <code>top_p</code>, <code>stream</code></li>
+                    <li>The Response object's <code>temperature</code> and <code>top_p</code> are the values the model runs at: yours if you sent them, otherwise the model's MindRouter default (see <code>sampling</code> on <code>/v1/models</code>), or <code>null</code> when the model server's own default applies. They are not OpenAI's 1.0 defaults.</li>
                 </ul>
 
                 <h5>Hosted Web Search</h5>
@@ -1150,7 +1169,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                     </thead>
                     <tbody>
                         <tr><td>GET</td><td><code>/healthz</code></td><td>None</td><td>Liveness probe (always 200 if app is running)</td></tr>
-                        <tr><td>GET</td><td><code>/readyz</code></td><td>None</td><td>Readiness probe (checks DB + healthy backends)</td></tr>
+                        <tr><td>GET</td><td><code>/readyz</code></td><td>None</td><td>Readiness probe (checks the database, that its schema is at this release's revision, and healthy backends)</td></tr>
                         <tr><td>GET</td><td><code>/metrics</code></td><td>None</td><td>Prometheus metrics (text format)</td></tr>
                         <tr><td>GET</td><td><code>/status</code></td><td>None</td><td>Cluster status summary (JSON)</td></tr>
                         <tr><td>GET</td><td><code>/api/cluster/total-tokens</code></td><td>None</td><td>Total tokens ever served (cached 10s)</td></tr>
@@ -1222,8 +1241,8 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                     <tbody>
                         <tr><td>GET</td><td><code>/api/admin/users</code></td><td>List users (filterable by group, searchable by name/email)</td></tr>
                         <tr><td>POST</td><td><code>/api/admin/users</code></td><td>Create a new user with group-based quota defaults</td></tr>
-                        <tr><td>GET</td><td><code>/api/admin/users/{id}</code></td><td>User detail with usage stats, API keys, monthly usage</td></tr>
-                        <tr><td>PATCH</td><td><code>/api/admin/users/{id}</code></td><td>Update user profile, group, and quota overrides</td></tr>
+                        <tr><td>GET</td><td><code>/api/admin/users/{id}</code></td><td>User detail with usage stats, API keys, monthly usage. <code>quota.rpm_limit</code> is the person's aggregate RPM limit in effect; <code>quota.rpm_limit_source</code> says where it comes from (<code>user</code>, <code>group</code> or <code>default</code>)</td></tr>
+                        <tr><td>PATCH</td><td><code>/api/admin/users/{id}</code></td><td>Update a user's profile, group or active status. Quota overrides are set on the user's admin page</td></tr>
                         <tr><td>DELETE</td><td><code>/api/admin/users/{id}</code></td><td>Hard-delete a user: keys, requests, chats, images, videos, stored responses (and files) removed; blog posts, email log, and admin-audit entries kept with the user reference detached. 409 if a dependent record cannot be removed; self-deletion blocked. Also available from the user detail page (type the username to confirm)</td></tr>
                         <tr><td>POST</td><td><code>/api/admin/users/{id}/reset-password</code></td><td>Set a new password on a local account (min 8 chars; SSO accounts rejected). Also available from the user detail page</td></tr>
                         <tr><td>POST</td><td><code>/api/admin/api-keys/{id}/revoke</code></td><td>Revoke any user's API key (personal or service). Idempotent. Also available as Revoke buttons on Admin &rarr; API Keys and the user detail page</td></tr>
@@ -1238,9 +1257,9 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                         <tr><th>Method</th><th>Path</th><th>Description</th></tr>
                     </thead>
                     <tbody>
-                        <tr><td>GET</td><td><code>/api/admin/groups</code></td><td>List all groups with user counts</td></tr>
-                        <tr><td>POST</td><td><code>/api/admin/groups</code></td><td>Create a new group with quota defaults</td></tr>
-                        <tr><td>PATCH</td><td><code>/api/admin/groups/{id}</code></td><td>Update group defaults (token budget, RPM, weight, etc.)</td></tr>
+                        <tr><td>GET</td><td><code>/api/admin/groups</code></td><td>List all groups with user counts. A group whose <code>rpm_limit</code> is null uses the response's top-level <code>default_rpm_limit</code></td></tr>
+                        <tr><td>POST</td><td><code>/api/admin/groups</code></td><td>Create a new group with quota defaults. Leave out <code>rpm_limit</code> to use the MindRouter-wide default</td></tr>
+                        <tr><td>PATCH</td><td><code>/api/admin/groups/{id}</code></td><td>Update group defaults (token budget, RPM, weight, etc.); current members get the change at once. <code>"rpm_limit": null</code> puts the group back on the MindRouter-wide default</td></tr>
                         <tr><td>DELETE</td><td><code>/api/admin/groups/{id}</code></td><td>Delete a group. Returns 409 <code>Cannot delete group with active users. Reassign users first.</code> while any user is still assigned — reassign every member to another group (Admin &rarr; Users, filter by the group, edit each user) and the delete succeeds</td></tr>
                     </tbody>
                 </table>
@@ -1343,7 +1362,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                     <li><strong>Dark mode toggle</strong> &mdash; saved to browser localStorage, persists across sessions</li>
                     <li><strong>Live token usage</strong> &mdash; usage statistics poll every 1 second for real-time feedback without page refresh</li>
                     <li><strong>Lifetime vs rolling usage</strong> &mdash; displays both <em>Lifetime Token Usage</em> (all-time total, never resets) and <em>Current Period Usage</em> (resets when the budget period rolls over)</li>
-                    <li><strong>Quota details</strong> &mdash; current RPM limit shown in the Quota Details card</li>
+                    <li><strong>Quota details</strong> &mdash; the RPM limit in effect, and any models with their own RPM limit, in the Quota Details card</li>
                     <li><strong>API key expiration warnings</strong> &mdash; keys within 7 days of expiration show a yellow countdown; expired keys display an &ldquo;Expired&rdquo; badge; &ldquo;Last Used&rdquo; column shows last authentication time</li>
                 </ul>
 
@@ -1357,11 +1376,11 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                         <tr><td>Overview</td><td><code>/admin</code></td><td>System metrics overview, health alert banner for unhealthy backends/offline nodes, pending request badges, system force offline/online toggle</td></tr>
                         <tr><td>Backends</td><td><code>/admin/backends</code></td><td>Backend health, models, enable/disable/drain controls</td></tr>
                         <tr><td>Nodes</td><td><code>/admin/nodes</code></td><td>GPU node management, sidecar status, hardware specs, take offline/bring online/force drain controls</td></tr>
-                        <tr><td>Models</td><td><code>/admin/models</code></td><td>Model management: multimodal and thinking overrides, full metadata overrides (family, parameters, quantization, context length, etc.), Ollama pull/delete</td></tr>
+                        <tr><td>Models</td><td><code>/admin/models</code></td><td>Model management: multimodal and thinking overrides, full metadata overrides (family, parameters, quantization, context length, etc.), RPM limit per model, Ollama pull/delete</td></tr>
                         <tr><td>GPU Metrics</td><td><code>/admin/metrics</code></td><td>Real-time GPU utilization, memory, temperature, power charts with time range controls</td></tr>
                         <tr><td>Users</td><td><code>/admin/users</code></td><td>User accounts with search, group filter, and pagination</td></tr>
                         <tr><td>User Detail</td><td><code>/admin/users/{id}</code></td><td>Individual user profile, usage stats, API keys, monthly usage chart, quota overrides, masquerade (view dashboard as user)</td></tr>
-                        <tr><td>Groups</td><td><code>/admin/groups</code></td><td>Group management: create, edit, delete groups with quota defaults and scheduler weights</td></tr>
+                        <tr><td>Groups</td><td><code>/admin/groups</code></td><td>Group management: create, edit, delete groups with quota defaults and scheduler weights; the MindRouter-wide default aggregate <a href="#rate-limiting">RPM limit</a></td></tr>
                         <tr><td>API Keys</td><td><code>/admin/api-keys</code></td><td>All API keys across users with search, status filter, and pagination</td></tr>
                         <tr><td>Requests</td><td><code>/admin/requests</code></td><td>Pending API key and quota increase requests, approve/deny</td></tr>
                         <tr><td>Audit Log</td><td><code>/admin/audit</code></td><td>Inference request history with filtering, search, and CSV/JSON export</td></tr>
@@ -1382,7 +1401,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                         <tr><td>Meshes</td><td><code>/admin/meshes</code></td><td>Image-to-3D: <code>/v1/meshes</code> on/off, default model, face and texture ranges, per-model caps and settings (Hunyuan3D octree resolution, steps and guidance; TRELLIS.2 / Pixal3D pipeline), license terms and acceptance (Hunyuan3D takes no jobs until an admin accepts its license), costs, storage cap, per-user access grants</td></tr>
                         <tr><td>Email</td><td><code>/admin/email</code></td><td>Compose and send announcement email to selected users or groups, with recipient count preview and test send</td></tr>
                         <tr><td>Data Retention</td><td><code>/admin/retention</code></td><td>Retention policies for request, conversation, telemetry, request-image, stored-response, and Conversations-API data; archive statistics; an archive browser; and a <strong>Purge</strong> tab for immediate, per-category deletion older than a chosen cutoff (typed <code>PURGE</code> confirmation)</td></tr>
-                        <tr><td>Backup &amp; Restore</td><td><code>/admin/backup</code></td><td>Export or restore MindRouter configuration (nodes, backends, users, groups, API keys, quotas, models, settings, blog posts). Role-scoped since 2.9.9 &mdash; full admins get a restorable dump; read-only auditors get the same configuration with password hashes, API key hashes, and secret settings nulled, and that redacted file cannot be used to restore</td></tr>
+                        <tr><td>Backup &amp; Restore</td><td><code>/admin/backup</code></td><td>Export or restore MindRouter configuration (nodes, backends, users, groups, API keys, quotas, models, settings, blog posts). A restore adds what is missing and leaves existing entries as they are, so after restoring into a new database check the built-in groups' token budgets and RPM limits: those groups already exist there with their initial values. Role-scoped since 2.9.9 &mdash; full admins get a restorable dump; read-only auditors get the same configuration with password hashes, API key hashes, and secret settings nulled, and that redacted file cannot be used to restore</td></tr>
                     </tbody>
                 </table>
 
@@ -1417,7 +1436,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                 </ol>
 
                 <h3>Admin Models Page</h3>
-                <p>The Models page at <code>/admin/models</code> provides comprehensive model management. Models are grouped by name (since the same model may appear on multiple backends) and presented with their current metadata and override status.</p>
+                <p>The Models page at <code>/admin/models</code> provides comprehensive model management. Models are grouped by name (since the same model may appear on multiple backends) and presented with their current metadata and override status. Decision and extraction models are listed too, with their servers and RPM limit; the other settings do not apply to them. So are the default speech models when their server is set only by URL.</p>
 
                 <h4>Capability Overrides</h4>
                 <p>MindRouter auto-detects model capabilities during discovery, but admins can override the detected values:</p>
@@ -1426,6 +1445,9 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                     <li><strong>Thinking override</strong> &mdash; Toggle or reset the <code>supports_thinking</code> flag for all instances. Use this for models that support thinking/reasoning mode but are not detected automatically.</li>
                     <li>Resetting an override returns the field to auto-detected values from the next discovery cycle.</li>
                 </ul>
+
+                <h4>RPM Limit</h4>
+                <p>Open a model's row to set how many requests per minute each person may send to it. It applies on top of each person's aggregate limit. Blank or <code>0</code> removes it. The limit belongs to the model's name, so set it again if the model is renamed. Limits of models that are no longer in the table are kept and listed above it, where they can be removed. See <a href="#rate-limiting">Rate Limiting</a>.</p>
 
                 <h4>Metadata Overrides</h4>
                 <p>Admins can override any model metadata field across all instances of a model via the metadata edit form. Overridable fields:</p>
@@ -1678,7 +1700,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                 <h3>Default Groups</h3>
                 <table class="table table-bordered table-sm">
                     <thead class="table-light">
-                        <tr><th>Group</th><th>Token Budget</th><th>RPM</th><th>Sched. Weight</th><th>Role</th></tr>
+                        <tr><th>Group</th><th>Token Budget</th><th>Aggregate RPM</th><th>Sched. Weight</th><th>Role</th></tr>
                     </thead>
                     <tbody>
                         <tr><td><code>students</code></td><td>100,000</td><td>30</td><td>1</td><td>&mdash;</td></tr>
@@ -1691,7 +1713,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                         <tr><td><code>other</code></td><td>100,000</td><td>30</td><td>1</td><td>&mdash;</td></tr>
                     </tbody>
                 </table>
-                <p>These 8 groups are created automatically by the database migration. Admins can create additional groups, edit defaults, or delete empty groups via the admin UI or API.</p>
+                <p>These 8 groups are created automatically by the database migration. Admins can create additional groups, edit defaults, or delete empty groups via the admin UI or API. Each has its own aggregate RPM limit; blank it to use the MindRouter-wide default (see <a href="#rate-limiting">Rate Limiting</a>).</p>
 
                 <h3>Auditor Role Details</h3>
                 <p>The auditor role provides complete read-only visibility into MindRouter administration. This is useful for:</p>
@@ -1743,10 +1765,10 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                 </ul>
 
                 <h3>Quota Inheritance &amp; Overrides</h3>
-                <p>When a user is created, their quota defaults are inherited from their group. Admins can override any quota value per-user:</p>
+                <p>Users inherit their limits from their group, and a change to the group reaches its members at once. Admins can override any of them per user:</p>
                 <ul>
                     <li><strong>Token budget</strong> &mdash; inherited from group, overridable per user</li>
-                    <li><strong>RPM limit</strong> &mdash; inherited from group, overridable per user or per API key</li>
+                    <li><strong>Aggregate RPM limit</strong> &mdash; inherited from group (or the MindRouter-wide default if the group has none), overridable per user; a model's own limit applies on top (see <a href="#rate-limiting">Rate Limiting</a>)</li>
                     <li><strong>Weight override</strong> &mdash; if set, overrides the group's scheduler weight for this user</li>
                 </ul>
 
@@ -1764,9 +1786,9 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                 <p>Each user has a quota record with:</p>
                 <ul>
                     <li><strong>Token budget</strong> &mdash; Total tokens allowed per period. Deducted on each completed request (prompt + completion tokens).</li>
-                    <li><strong>RPM limit</strong> &mdash; Maximum requests per minute. Enforced cluster-wide via Redis (shared across all workers). API key overrides take precedence over the user's quota RPM.</li>
+                    <li><strong>Aggregate RPM limit</strong> &mdash; Maximum requests per minute to all models together. Enforced cluster-wide via Redis (shared across all workers). See <a href="#rate-limiting">Rate Limiting</a>.</li>
                 </ul>
-                <p>When a quota is exceeded, the request is rejected with HTTP 429. Token budget is checked first, then RPM. If Redis is unavailable, RPM enforcement fails open (requests are allowed).</p>
+                <p>When a quota is exceeded, the request is rejected with HTTP 429. Token budget is checked first, then RPM.</p>
 
                 <h3>Rolling Budget Period</h3>
                 <p>Token budgets use <strong>rolling 30-day windows</strong> per user, not calendar months. Usage is tracked continuously and the oldest usage falls off as the window advances.</p>
@@ -1867,7 +1889,7 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                     </tbody>
                 </table>
                 <p>The <code>BackendEngine</code> enum has exactly these eleven values. The registry builds an <code>OllamaAdapter</code> for <code>ollama</code> backends and a <code>DlpAdapter</code> for <code>dlp</code>, a <code>DecisionAdapter</code> for <code>decision</code>, for <code>extract</code> (the Clairic extraction server behind <code>/v1/systemone/extract</code>) and for <code>matting</code> (the background-removal server behind <code>background: "transparent"</code>; while it is unhealthy callers get the opaque picture), and a <code>VLLMAdapter</code> for every other engine, so diffusion, video, mesh and voice servers must expose the same OpenAI-compatible <code>/health</code> and <code>/v1/models</code> surface as vLLM. Discovery then assigns modality by engine before looking at the model name: every model found on a <code>diffusion</code> backend becomes <code>IMAGE_GENERATION</code>, every model on a <code>video</code> backend becomes <code>VIDEO_GENERATION</code>, every model on a <code>mesh</code> backend (the image-to-3D <code>mesh-worker/</code>, reached through <code>/v1/meshes</code>) becomes <code>MESH_GENERATION</code>, every model on a <code>tts</code> backend becomes <code>TTS</code>, and every model on an <code>stt</code> backend becomes <code>STT</code>.</p>
-                <p><strong>Registering a voice backend (2.9.10+).</strong> <code>tts</code> and <code>stt</code> were added by migration 072 so speech services join the registry like any other backend, gaining health checks, circuit breakers and load balancing. Both reference implementations already speak the required surface &mdash; Kokoro advertises <code>kokoro</code>/<code>tts-1</code>/<code>tts-1-hd</code> and speaches advertises its whisper model &mdash; so no adapter work is needed. Register through the admin API (<code>POST /api/admin/backends/register</code> with <code>"engine": "tts"</code> or <code>"stt"</code>); the Admin &rarr; Backends form does not yet offer these engines. Until a voice backend is registered, requests continue to use the single <code>voice.tts_url</code> / <code>voice.stt_url</code> values on Admin &rarr; Voice Config, which remain the fallback. The upstream credential still comes from <code>voice.tts_api_key</code> / <code>voice.stt_api_key</code> &mdash; <code>backends</code> has no per-backend credential column.</p>
+                <p><strong>Registering a voice backend (2.9.10+).</strong> <code>tts</code> and <code>stt</code> were added by migration 072 so speech services join the registry like any other backend, gaining health checks, circuit breakers and load balancing. Both reference implementations already speak the required surface &mdash; Kokoro advertises <code>kokoro</code>/<code>tts-1</code>/<code>tts-1-hd</code> and speaches advertises its whisper model &mdash; so no adapter work is needed. Register it on Admin &rarr; Backends (engine TTS or STT) or through the admin API (<code>POST /api/admin/backends/register</code> with <code>"engine": "tts"</code> or <code>"stt"</code>). Requests are then scheduled like chat requests: to the least busy healthy server that has the model, within its Max Concurrent, and to another one if it fails. Requests that arrive at the same instant can exceed that limit several times over, because each worker can fill it on its own: with 8 workers, a server limited to 2 got up to 7 at once in a test. The single <code>voice.tts_url</code> / <code>voice.stt_url</code> values on Admin &rarr; Voice Config are used when no registered server is available. If such a URL names a registered server, that server's state counts, so disabling every speech server turns speech off. The upstream credential still comes from <code>voice.tts_api_key</code> / <code>voice.stt_api_key</code> &mdash; <code>backends</code> has no per-backend credential column.</p>
 
                 <h3>Registration</h3>
                 <p><strong>Register a node:</strong></p>
@@ -1927,7 +1949,7 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                 <h3>Context Length (num_ctx)</h3>
                 <p>MindRouter automatically manages context length for Ollama backends:</p>
                 <ul>
-                    <li><strong>Auto-discovery</strong> &mdash; During model discovery, <code>context_length</code> is set to <code>min(model_max_context, 32768)</code> to prevent small models from consuming excessive VRAM. The architectural maximum is stored separately as <code>model_max_context</code>.</li>
+                    <li><strong>Auto-discovery</strong> &mdash; During model discovery, <code>context_length</code> is set to the <code>num_ctx</code> in the model's Modelfile or, if there is none, to <code>min(model_max_context, 32768)</code>, to prevent small models from consuming excessive VRAM. If a model's details cannot be read, the saved value is kept. The architectural maximum is stored separately as <code>model_max_context</code>.</li>
                     <li><strong>num_ctx injection</strong> &mdash; For every Ollama request, MindRouter injects <code>num_ctx</code> matching the model's configured <code>context_length</code>.</li>
                     <li><strong>Enforcement toggle</strong> &mdash; By default, MindRouter overrides any user-supplied <code>num_ctx</code> to prevent GPU memory oversubscription. Admins can toggle this in Site Settings (<code>/admin/settings</code>) to allow users to set their own <code>num_ctx</code>.</li>
                     <li><strong>Manual override</strong> &mdash; Admins can set <code>context_length_override</code> per model via the admin UI to use a custom value instead of the auto-discovered one.</li>
@@ -1962,7 +1984,17 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                     <li><strong>High throughput</strong> (+20 points) &mdash; based on recent tokens/second</li>
                     <li><strong>Priority</strong> (+N &times; 10 points) &mdash; from the backend's configured <code>priority</code> value</li>
                 </ul>
-                <p>Hard constraints (multimodal capability, embedding support, model availability) are checked before soft scoring.</p>
+                <p>Hard constraints (multimodal capability, embedding support, model availability) are checked before soft scoring. With cache-aware routing on, a long conversation's previous backend is preferred ahead of these scores (next section).</p>
+
+                <h3 id="cache-aware-routing">Cache-Aware Routing (Conversation Affinity)</h3>
+                <p>Each vLLM backend keeps the prompts it has just processed in its prefix cache. When a conversation's next turn reaches the same backend, only the new messages are prefilled; on any other backend the whole conversation is prefilled again. For a long agent session that is the difference between seconds and minutes, and while a backend prefills a very long prompt, other requests on it wait. Scoring on load alone spreads a conversation's turns across a model's backends, so MindRouter can also choose the backend by where the conversation is cached:</p>
+                <ul>
+                    <li><strong>Same backend for the next turn.</strong> A chat request at or above the configured size (8,000 estimated tokens by default) goes to the backend that served the same conversation's previous turn, ahead of the load scores.</li>
+                    <li><strong>Load still wins when it should.</strong> If that backend is down, full, or has more than the allowed number of extra requests in flight compared with the least busy backend (4 by default), ordinary scoring picks the backend, and the conversation follows the new backend from then on.</li>
+                    <li><strong>How a conversation is recognized.</strong> MindRouter hashes the request's messages with a secret key, per API key and model, and remembers for 20 to 30 minutes which backend served it. The next turn starts with the same messages, so its hashes match. Two API keys never share routing, and no message content is stored.</li>
+                    <li><strong>Every chat API.</strong> OpenAI chat completions, Anthropic messages, the Responses API and Ollama chat all qualify.</li>
+                </ul>
+                <p>Fair-share ordering between users does not change: affinity only chooses among the backends that can take the request. Administrators turn it on under Admin &rarr; Settings &rarr; Conversation Affinity (off by default), where the minimum prompt size and the extra in-flight allowance are set. Each routing decision logs the outcome as <code>affinity</code> on <code>job_routed</code>: <code>hit</code>, <code>busy</code>, <code>unavailable</code> or <code>miss</code>. Measured on gemma-4-31b with two backends and agent sessions of 130k to 230k tokens, turns that changed backend took a median 131 s, against 19.5 s for turns that stayed.</p>
 
                 <h3>Priority Gating</h3>
                 <p>When multiple requests are waiting for the same model, the scheduler ensures the <strong>highest-priority waiter proceeds first</strong>. Priority is determined by the user's group scheduler weight and deficit counter, preventing lower-priority requests from starving higher-priority ones during contention.</p>
@@ -1987,7 +2019,7 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                 <p>Once streaming has begun and the first chunk has been sent to the client, a backend failure <strong>terminates the SSE stream immediately</strong> with no error event. The client receives an abrupt end-of-stream. Retries are not possible after the first chunk because the response format has already been committed.</p>
                             <h3>Silence Limits on a Stream</h3>
                 <p>A streamed response is watched for silence with two separate limits. Before the <strong>first byte</strong> arrives the limit is <code>BACKEND_REQUEST_TIMEOUT_PER_ATTEMPT</code> (180 s): a backend that says nothing at all is treated as hung, and the request is retried on another replica. Once the stream <strong>has started</strong>, the limit is <code>BACKEND_STREAM_IDLE_TIMEOUT</code> (600 s). The second is longer on purpose: some model servers send a tool call only when it is complete (Kimi K3 on vLLM does), so an agent writing a large file through one tool call produces minutes of silence in the middle of a healthy response. A stream that exceeds either limit ends with an error that says which one was hit.</p>
-                <p>Two other timeouts can cut a silent stream first: a node's own proxy in front of a backend (commonly <code>proxy_read_timeout 300s</code>), and the front proxy between clients and MindRouter (720 s in the shipped <code>nginx/nginx.conf</code>). Raise the node proxy's value for backends that serve such models.</p>
+                <p>Two other timeouts can cut a silent stream first: a node's own proxy in front of a backend (commonly <code>proxy_read_timeout 300s</code>), and the front proxy between clients and MindRouter (780 s in the shipped <code>nginx/nginx.conf</code>). Raise the node proxy's value for backends that serve such models.</p>
             </section>
 
             <hr>
@@ -2008,11 +2040,72 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
             <!-- Rate Limiting -->
             <section id="rate-limiting">
                 <h2>Rate Limiting</h2>
-                <p>MindRouter enforces two types of rate limits. Both return HTTP 429 when exceeded &mdash; clients should implement exponential backoff.</p>
+                <p>MindRouter enforces two types of rate limits. Both return HTTP 429 when exceeded. The response says which one, and when to retry (see <a href="#the-429-response">The 429 Response</a>).</p>
                 <ul>
                     <li><strong>Token quota</strong> &mdash; Rolling token budget per user (period defaults to 30 days). When the budget is exhausted, all requests are rejected until the period resets. Configured per group, overridable per user.</li>
-                    <li><strong>Requests per minute (RPM)</strong> &mdash; Enforced cluster-wide via Redis using an atomic INCR + EXPIRE counter over a <strong>fixed</strong> 60-second window (the TTL is set only on the first request of a window, not refreshed per request). The limit is shared across all application workers, so a user configured for 120 RPM gets exactly 120 RPM regardless of which worker handles the request. Configured per group, overridable per user or per API key. If Redis is unavailable, RPM enforcement fails open (requests are allowed).</li>
+                    <li><strong>Requests per minute (RPM)</strong> &mdash; Enforced cluster-wide via Redis using an atomic counter over a <strong>fixed</strong> 60-second window that starts with its first request. The limit is shared across all application workers, so a user configured for 120 RPM gets exactly 120 RPM regardless of which worker handles the request. If Redis is unavailable, each worker counts by itself.</li>
                 </ul>
+
+                <h3>The two RPM limits</h3>
+                <p>Both limits are per person, and every request has to fit both.</p>
+                <ul>
+                    <li><strong>Your aggregate RPM limit</strong> covers everything you send, to all models together. If you use three models at once, they all count toward it. It normally comes from your group.</li>
+                    <li><strong>A model's RPM limit</strong> covers what you send to that one model. It is usually set on large models that cannot take many requests, and applies to everyone, admins included. It comes on top of your aggregate limit, so it can only restrict.</li>
+                </ul>
+                <p>Example: your group has an aggregate limit of 120, and <code>Org/Big-Model</code> has a limit of 20. You can send 20 requests a minute to <code>Org/Big-Model</code> and 100 to other models in the same minute, or 120 to other models.</p>
+                <p>A request refused by either limit is not counted, so running into a model's limit does not use up what is left for other models. A video, 3D or OCR request refused because too many jobs are in progress does count, and so does an image prompt sent to the API that the content policy refuses. Limits are checked before a request starts, so an answer that is already streaming always completes. Video and 3D jobs count as one request per submit; web searches do not count.</p>
+                <p>Your limits are on your dashboard, and clients can read them from <code>GET /v1/me/limits</code>: <code>rpm_limit</code> is your aggregate limit (<code>0</code> = no limit) and <code>model_rpm_limits</code> lists the models that have a limit of their own.</p>
+
+                <h3 id="the-429-response">The 429 Response</h3>
+                <p>The body says which limit you reached and what your limits are, in words (<code>detail</code>) and in a form for programs (<code>rate_limit</code>):</p>
+                <pre><code>{
+  "detail": "Rate limit exceeded: 20 requests per minute (current: 20). This limit applies to the model 'Org/Big-Model'. Try again in 37 seconds.",
+  "rate_limit": {
+    "exceeded": "model",
+    "model": "Org/Big-Model",
+    "retry_after_seconds": 37,
+    "limits": {
+      "aggregate": {"requests_per_minute": 120, "current": 45, "resets_in_seconds": 21, "source": "group", "group": "staff"},
+      "model": {"model": "Org/Big-Model", "requests_per_minute": 20, "current": 20, "resets_in_seconds": 37}
+    }
+  }
+}</code></pre>
+                <table class="table table-bordered table-sm">
+                    <thead class="table-light">
+                        <tr><th>Field</th><th>Meaning</th></tr>
+                    </thead>
+                    <tbody>
+                        <tr><td><code>exceeded</code></td><td><code>model</code>: slow down for this model only. <code>aggregate</code>: slow down for all models (also when both limits are reached). <code>token_budget</code>: your token budget is used up; waiting a minute does not help</td></tr>
+                        <tr><td><code>model</code></td><td>The model whose limit you reached, by its real name if you used an alias. <code>null</code> when it is not a model's limit</td></tr>
+                        <tr><td><code>retry_after_seconds</code></td><td>When this same request will fit again: the longer wait, if both limits are reached. RPM limits also send it as the <code>Retry-After</code> header</td></tr>
+                        <tr><td><code>limits.aggregate</code></td><td>Your aggregate limit, the requests counted in the current minute, and when that minute ends (<code>resets_in_seconds</code>). <code>source</code> says where it comes from: <code>group</code>, <code>user</code> (set for you), <code>api_key</code> or <code>default</code>. <code>null</code> = no aggregate limit</td></tr>
+                        <tr><td><code>limits.model</code></td><td>The same for the model you asked for. <code>null</code> = it has no limit of its own</td></tr>
+                        <tr><td><code>limits.token_budget</code></td><td>Only for <code>token_budget</code>: <code>tokens</code>, <code>used</code> and <code>resets_at</code>. Video and 3D jobs are charged up front, so there it can also mean that too little is left for the job; <code>needed</code> is what the job costs. If that is more than the whole budget, waiting does not help and <code>retry_after_seconds</code> is <code>null</code></td></tr>
+                    </tbody>
+                </table>
+                <p><code>rate_limit</code> is at the top level of the body in every API style. <code>/v1/responses</code> has its usual <code>error</code> object in place of <code>detail</code>; <code>/v1/ocrmd</code> answers in plain text, so it sends only the sentence and the header.</p>
+                <p>The OpenAI Python library retries a 429 twice by itself and waits as long as <code>Retry-After</code> says, so a request over a limit usually just takes up to a minute longer. To react yourself, for example by using another model meanwhile, turn that off:</p>
+                <pre><code>client = openai.OpenAI(base_url="https://your-mindrouter/v1", api_key=key, max_retries=0)
+try:
+    reply = client.chat.completions.create(model=model, messages=messages)
+except openai.RateLimitError as e:
+    limit = e.response.json().get("rate_limit", {})
+    if limit.get("exceeded") == "model":
+        pause_model(model, limit["retry_after_seconds"])  # limit["model"] is its real name, if this is an alias
+    elif limit.get("exceeded") == "aggregate":
+        pause_all_models(limit["limits"]["aggregate"]["resets_in_seconds"])
+    else:
+        raise</code></pre>
+
+                <h3>Setting the Limits (Admins)</h3>
+                <p>The aggregate limit is the first of these that is set:</p>
+                <ol>
+                    <li><strong>API key</strong> &mdash; a limit on the key itself. It can only be set in the database.</li>
+                    <li><strong>Person</strong> &mdash; the <em>Aggregate RPM Limit Override</em> on the user's admin page.</li>
+                    <li><strong>Group</strong> &mdash; the <em>Aggregate RPM Limit</em> under Admin &rarr; Groups. Blank uses the default.</li>
+                    <li><strong>MindRouter-wide default</strong> &mdash; at the top of Admin &rarr; Groups; 60 until changed.</li>
+                </ol>
+                <p><code>0</code> on a person, a group or the default means no aggregate limit. A model's limit is set under Admin &rarr; Models (open the model's row), also for decision, extraction and speech models; blank or <code>0</code> means it has none. A number above someone's aggregate limit changes nothing for them: to let people send more to small models, raise the aggregate limit and give the large models a limit.</p>
             </section>
 
             <hr>
@@ -2042,12 +2135,20 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                     <li><code>POST /v1/ocrmd</code> returns <strong>just the text, as Markdown</strong> (<code>Content-Type: text/markdown</code>); the <code>degraded</code> flag comes as an <code>X-OCR-Degraded</code> header. Use it when you only want the text: to save it, or to pass it on, for example as the <code>state</code> of an <a href="#extract-api">extraction</a> request.</li>
                 </ul>
 
-                <h4>Supported Formats</h4>
-                <ul>
-                    <li><strong>Images:</strong> PNG, JPEG, WebP, GIF, TIFF, BMP (including multi-frame GIF/TIFF)</li>
-                    <li><strong>PDF:</strong> Converted to page images at configurable DPI (default 200)</li>
-                    <li><strong>Office:</strong> DOCX, PPTX, XLSX &mdash; converted to PDF via LibreOffice, then to images</li>
-                </ul>
+                <h4 id="ocr-formats">Supported Formats</h4>
+                <p>Images and PDFs work on every MindRouter installation. Office documents also need LibreOffice on the server, which is optional when MindRouter is installed:</p>
+                <table class="table table-sm">
+                    <thead><tr><th scope="col">Format</th><th scope="col">With LibreOffice (default install)</th><th scope="col">Without LibreOffice</th></tr></thead>
+                    <tbody>
+                        <tr><th scope="row">Images: PNG, JPEG, WebP, GIF, TIFF, BMP (including multi-frame GIF and TIFF)</th><td>Yes</td><td>Yes</td></tr>
+                        <tr><th scope="row">PDF</th><td>Yes, converted to page images at a configurable DPI (default 200)</td><td>Yes</td></tr>
+                        <tr><th scope="row">Office: DOCX, PPTX, XLSX, and the older DOC, PPT, XLS</th><td>Yes, laid out into PDF pages by LibreOffice, then read like a PDF</td><td>No: refused with <code>415 Unsupported Media Type</code></td></tr>
+                    </tbody>
+                </table>
+                {% if office_ocr_available is defined %}
+                <p><strong>On this server:</strong> {% if office_ocr_available %}Office documents are supported (LibreOffice is installed).{% else %}Office documents are <strong>not</strong> supported (this installation was built without LibreOffice). Save or export them as PDF and send the PDF instead.{% endif %}</p>
+                {% endif %}
+                <p><strong>Why LibreOffice.</strong> MindRouter uses LibreOffice for one job: preparing Office documents for OCR. It lays the document out into pages, the way it would print, and those pages go to the OCR model as images. The model then sees the document as a person would, so it keeps the reading order of columns, text boxes, tables and slides, and reads text that exists only inside pictures, such as a scanned page pasted into a report or a screenshot on a slide. LibreOffice also opens the older DOC, PPT and XLS formats. It is a large dependency, though, so administrators can leave it out for a much smaller installation. Without it, <code>/v1/ocr</code> and <code>/v1/ocrmd</code> still read images and PDFs, and answer an Office document with <code>415</code> and a message asking for a PDF; nothing is charged to your quota. Chat attachments are not affected either way: the chat reads the text of DOCX, XLSX and PPTX files directly.</p>
 
                 <h4>How It Works</h4>
                 <ol>
@@ -2069,7 +2170,7 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                 <table class="table table-sm">
                     <thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Description</th></tr></thead>
                     <tbody>
-                        <tr><td><code>file</code></td><td>file</td><td><em>required</em></td><td>The document to OCR (image, PDF, or Office file)</td></tr>
+                        <tr><td><code>file</code></td><td>file</td><td><em>required</em></td><td>The document to OCR: an image, a PDF, or an Office file where the server has LibreOffice (see <a href="#ocr-formats">Supported Formats</a>)</td></tr>
                         <tr><td><code>model</code></td><td>string</td><td>Admin-configured</td><td>Multimodal model to use (must support vision)</td></tr>
                         <tr><td><code>output_format</code></td><td>string</td><td><code>markdown</code></td><td><code>markdown</code> or <code>json</code></td></tr>
                         <tr><td><code>chunk_size</code></td><td>int</td><td>6</td><td>Pages per chunk for multi-page documents</td></tr>
@@ -2498,22 +2599,35 @@ with TypeSafeClient() as client:
             <section id="mcp-servers">
                 <h2><i class="bi bi-plug"></i> MCP Servers</h2>
                 <p>MindRouter provides <a href="https://modelcontextprotocol.io/" target="_blank">Model Context Protocol (MCP)</a> servers that expose MindRouter APIs as tools for agentic systems like <strong>Claude Code</strong>, <strong>CoWork</strong>, <strong>Cursor</strong>, and other MCP-compatible clients.</p>
-                <p>Two connection options are available:</p>
+                <div class="alert alert-warning mb-3" id="mcp-sse-removed">
+                    <strong>Changed in 2.9.122: MindRouter speaks only the MCP Streamable HTTP transport.</strong>
+                    The legacy HTTP+SSE transport (MCP specification 2024-11-05) was removed:
+                    requests to <code>/mcp/sse</code> and <code>/mcp/messages/</code> now return
+                    <code>410 Gone</code> with directions. If your MCP client is configured with
+                    <code>"type": "sse"</code> or a URL ending in <code>/mcp/sse</code>, change it to
+                    <code>"type": "http"</code> and <code>https://mindrouter.uidaho.edu/mcp</code>, keeping the
+                    same <code>Authorization: Bearer</code> header (see Option 1). Claude Desktop extension
+                    users must install the updated extension, version 2.0.0 (see Option 2). A client that
+                    cannot speak Streamable HTTP can use the local stdio server (Option 3) instead.
+                </div>
+
+                <p>Three connection options are available:</p>
                 <ul>
-                    <li><strong>Hosted SSE server (recommended)</strong> &mdash; Connect directly to MindRouter&rsquo;s built-in MCP endpoint. No local dependencies or setup required.</li>
+                    <li><strong>Hosted server (recommended)</strong> &mdash; Connect directly to MindRouter&rsquo;s built-in MCP endpoint, <code>POST /mcp</code>, over the Streamable HTTP transport. No local dependencies or setup required.</li>
+                    <li><strong>Claude Desktop extension</strong> &mdash; A one-click install for the Claude Desktop app. It bridges Claude Desktop to the hosted endpoint.</li>
                     <li><strong>Local stdio server</strong> &mdash; Run the MCP server on your machine. Requires Python and a few packages.</li>
                 </ul>
 
                 <div class="bg-light border rounded p-3 mb-3">
                     <pre class="mb-0" style="font-size: 0.85rem;">Agent (Claude Code, Cursor, CoWork, etc.)
-  &boxvr;&horbar;&horbar; SSE transport      &longrightarrow; MindRouter SSE MCP Server (hosted) &longrightarrow; Search backend
-  &boxvr;&horbar;&horbar; Desktop Extension  &longrightarrow; SSE bridge (.mcpb)    &longrightarrow; SSE &longrightarrow; MindRouter MCP Server
+  &boxvr;&horbar;&horbar; Streamable HTTP    &longrightarrow; POST /mcp on MindRouter (hosted)    &longrightarrow; Search backend
+  &boxvr;&horbar;&horbar; Desktop Extension  &longrightarrow; stdio bridge (.mcpb) &longrightarrow; POST /mcp &longrightarrow; MindRouter MCP server
   &boxur;&horbar;&horbar; stdio transport    &longrightarrow; MCP Server (local Python process)  &longrightarrow; HTTPS &longrightarrow; MindRouter API</pre>
                 </div>
 
                 <h3>Available Tools</h3>
                 <table class="table table-sm table-bordered">
-                    <thead><tr><th>Tool</th><th>Tool Name</th><th>Description</th><th>Hosted SSE</th><th>Local Source</th></tr></thead>
+                    <thead><tr><th>Tool</th><th>Tool Name</th><th>Description</th><th>Hosted endpoint</th><th>Local Source</th></tr></thead>
                     <tbody>
                         <tr>
                             <td><strong>Web Search</strong></td>
@@ -2526,7 +2640,7 @@ with TypeSafeClient() as client:
                 </table>
 
                 <h3>Option 1: Hosted Server (Recommended)</h3>
-                <p>The simplest way to connect. MindRouter hosts the MCP server &mdash; no Python, no dependencies, no local processes. Just add a few lines to your MCP client config.</p>
+                <p>The simplest way to connect. MindRouter hosts the MCP server &mdash; no Python, no dependencies, no local processes. Just add a few lines to your MCP client config. MindRouter uses the MCP <strong>Streamable HTTP</strong> transport (MCP specification 2025-03-26 and later), so the client type is <code>"http"</code>.</p>
 
                 <h4>1. Get your API key</h4>
                 <p>Generate an API key from the <a href="/dashboard/api-keys">API Keys</a> page in the MindRouter dashboard.</p>
@@ -2548,12 +2662,22 @@ with TypeSafeClient() as client:
 <pre><code>claude mcp add --transport http \
   -H "Authorization: Bearer mr2_your_key_here" \
   mindrouter https://mindrouter.uidaho.edu/mcp</code></pre>
+                <p>Or in Codex (CLI or desktop app), which reads the key from an environment variable:</p>
+<pre><code>codex mcp add mindrouter --url https://mindrouter.uidaho.edu/mcp \
+  --bearer-token-env-var MINDROUTER_API_KEY</code></pre>
+                <p>That adds this to <code>~/.codex/config.toml</code>; export <code>MINDROUTER_API_KEY=mr2_your_key_here</code> before starting Codex:</p>
+<pre><code>[mcp_servers.mindrouter]
+url = "https://mindrouter.uidaho.edu/mcp"
+bearer_token_env_var = "MINDROUTER_API_KEY"</code></pre>
 
-                <p><strong>Legacy SSE endpoint (deprecated).</strong> Clients that
-                cannot speak Streamable HTTP may still use <code>"type": "sse"</code>
-                against <code>https://mindrouter.uidaho.edu/mcp/sse</code>. That
-                transport is deprecated by the MCP specification and will be removed
-                in a future release &mdash; please migrate to <code>/mcp</code>.</p>
+                <p><strong>Moving from the old SSE endpoint.</strong> <code>"type": "sse"</code>
+                with <code>https://mindrouter.uidaho.edu/mcp/sse</code> no longer works: that
+                transport was removed in 2.9.122 and the address returns <code>410 Gone</code>.
+                Change the type to <code>"http"</code> and the URL to
+                <code>https://mindrouter.uidaho.edu/mcp</code>, as above. In Claude Code, remove
+                the old entry with <code>claude mcp remove mindrouter</code> and add it again
+                with the command above, with the same <code>--scope</code> as the old entry if
+                you gave it one (for example <code>--scope user</code>).</p>
 
                 <h4>3. Verify</h4>
                 <p>In Claude Code, run <code>/mcp</code> to confirm the connection and the <code>web_search</code> tool is listed. In other clients, check your MCP server status panel.</p>
@@ -2561,6 +2685,13 @@ with TypeSafeClient() as client:
                 <div class="alert alert-info mb-3">
                     <strong>Authentication:</strong> The hosted MCP server authenticates with your MindRouter API key via the <code>Authorization: Bearer</code> or <code>X-API-Key</code> header. Each search deducts the same token cost as the REST API.
                 </div>
+
+                <p><strong>For client authors:</strong> send each JSON-RPC message as a <code>POST</code>
+                to <code>/mcp</code> with <code>Accept: application/json, text/event-stream</code> (other
+                values get <code>406 Not Acceptable</code>) and your API key on every request. Replies are
+                SSE-framed by default. The server is stateless: it issues no <code>Mcp-Session-Id</code> and sends no
+                server-initiated messages, so there is no session to keep and nothing to resume. A missing
+                or invalid key gets <code>401</code> with <code>{"error": "..."}</code>.</p>
 
                 <h3>Option 2: Claude Desktop Extension</h3>
                 <p>For <strong>Claude Desktop</strong> (the standalone app), install the MindRouter extension for one-click setup &mdash; no terminal, no dependencies, no config files.</p>
@@ -2572,15 +2703,19 @@ with TypeSafeClient() as client:
                 <p>Double-click the <code>.mcpb</code> file, or open Claude Desktop and go to <strong>Settings &rarr; Extensions &rarr; Advanced settings &rarr; Install Extension&hellip;</strong> and select the file.</p>
 
                 <h4>3. Configure</h4>
-                <p>Enter your MindRouter API key when prompted. The server URL defaults to <code>https://mindrouter.uidaho.edu/mcp/sse</code> &mdash; change it only if you run your own MindRouter instance.</p>
+                <p>Enter your MindRouter API key when prompted. The server URL defaults to <code>https://mindrouter.uidaho.edu/mcp</code> &mdash; change it only if you run your own MindRouter instance.</p>
 
-                <p><em>Note:</em> the desktop extension still bridges over the legacy
-                SSE transport. It continues to work for the duration of the
-                deprecation window and will be migrated to <code>/mcp</code> in a
-                future release.</p>
+                <p><strong>Upgrading from version 1.x of the extension:</strong> versions
+                before 2.0.0 connected through the legacy SSE transport, which was removed in
+                2.9.122, so they no longer connect: Claude Desktop shows MindRouter as failed or
+                disconnected, and the extension&rsquo;s log shows <code>SSE connect failed: 410</code>.
+                Version 1.x cannot show the server&rsquo;s directions and does not update itself.
+                Download <code>mindrouter.mcpb</code> again and
+                install it over the old one, entering your API key again if asked. A saved server
+                URL ending in the removed <code>/mcp/sse</code> address is converted to <code>/mcp</code> automatically.</p>
 
                 <div class="alert alert-info mb-3">
-                    <strong>How it works:</strong> The extension runs a lightweight bridge script (bundled inside the <code>.mcpb</code>) that connects to MindRouter&rsquo;s hosted SSE server and translates it to the stdio transport that Claude Desktop expects. Claude Desktop provides the Node.js runtime &mdash; no local installation required.
+                    <strong>How it works:</strong> The extension runs a lightweight bridge script (bundled inside the <code>.mcpb</code>). Claude Desktop talks to it over stdio, and it relays each MCP message to MindRouter&rsquo;s <code>POST /mcp</code> endpoint (Streamable HTTP) with your API key, then passes the reply back. Claude Desktop provides the Node.js runtime &mdash; no local installation required.
                 </div>
 
                 <h3>Option 3: Local stdio Server</h3>
@@ -2624,18 +2759,18 @@ with TypeSafeClient() as client:
 
                 <h3>Connection Options Comparison</h3>
                 <table class="table table-sm table-bordered">
-                    <thead><tr><th>Feature</th><th>Hosted SSE</th><th>Desktop Extension</th><th>Local stdio</th></tr></thead>
+                    <thead><tr><th>Feature</th><th>Hosted (Streamable HTTP)</th><th>Desktop Extension</th><th>Local stdio</th></tr></thead>
                     <tbody>
                         <tr><td><strong>Best for</strong></td><td>Claude Code, Cursor, CoWork</td><td>Claude Desktop app</td><td>Self-hosted / advanced</td></tr>
                         <tr><td><strong>Setup</strong></td><td>3-line JSON config or CLI</td><td>Double-click <code>.mcpb</code> file</td><td>Install Python + packages</td></tr>
                         <tr><td><strong>Dependencies</strong></td><td>None</td><td>None (runtime bundled)</td><td>Python 3.11+, <code>mcp[cli]</code>, <code>httpx</code></td></tr>
-                        <tr><td><strong>Transport</strong></td><td>SSE over HTTPS</td><td>SSE bridge &rarr; stdio</td><td>stdio (local process)</td></tr>
+                        <tr><td><strong>Transport</strong></td><td>Streamable HTTP over HTTPS (<code>POST /mcp</code>)</td><td>stdio &rarr; bridge &rarr; <code>POST /mcp</code></td><td>stdio (local process)</td></tr>
                         <tr><td><strong>Technical skill</strong></td><td>Edit JSON or run CLI</td><td>None</td><td>Python environment setup</td></tr>
                     </tbody>
                 </table>
 
                 <h3>Other MCP-Compatible Clients</h3>
-                <p>Both hosted and local MCP servers work with any MCP-compatible client:</p>
+                <p>The hosted server works with any MCP client that supports the Streamable HTTP transport; the local stdio server works with any MCP client:</p>
                 <ul>
                     <li><strong>Cursor</strong> &mdash; Configure in <code>.cursor/mcp.json</code></li>
                     <li><strong>CoWork</strong> &mdash; Add in your workspace MCP configuration</li>
@@ -2685,11 +2820,11 @@ cp -r agentic_ai/skills/web-search .claude/skills/</code></pre>
 
                 <h3>Skills vs MCP Servers</h3>
                 <table class="table table-sm table-bordered">
-                    <thead><tr><th>Feature</th><th>Skills</th><th>MCP (Hosted SSE)</th><th>MCP (Local stdio)</th></tr></thead>
+                    <thead><tr><th>Feature</th><th>Skills</th><th>MCP (Hosted)</th><th>MCP (Local stdio)</th></tr></thead>
                     <tbody>
-                        <tr><td><strong>Format</strong></td><td>Markdown + YAML frontmatter</td><td>SSE endpoint (server-hosted)</td><td>Python MCP server</td></tr>
+                        <tr><td><strong>Format</strong></td><td>Markdown + YAML frontmatter</td><td>Streamable HTTP endpoint (server-hosted, <code>POST /mcp</code>)</td><td>Python MCP server</td></tr>
                         <tr><td><strong>Setup</strong></td><td>Copy folder into agent&rsquo;s skill directory</td><td>3-line JSON config</td><td>Install Python + packages + config</td></tr>
-                        <tr><td><strong>Scope</strong></td><td>Any agent that reads markdown skill files</td><td colspan="2">Any MCP-compatible client</td></tr>
+                        <tr><td><strong>Scope</strong></td><td>Any agent that reads markdown skill files</td><td>MCP clients with Streamable HTTP support</td><td>Any MCP client</td></tr>
                         <tr><td><strong>Dependencies</strong></td><td>None (uses curl / shell)</td><td>None</td><td>Python, <code>mcp[cli]</code>, <code>httpx</code></td></tr>
                     </tbody>
                 </table>
@@ -2891,8 +3026,8 @@ docker run --rm --gpus all nvidia/cuda:12.2.0-base-ubuntu22.04 nvidia-smi</code>
                 <ul>
                     <li><strong>Inflight streaming token counting</strong> &mdash; Atomically tracks tokens currently being streamed across all workers, enabling accurate real-time throughput metrics.</li>
                     <li><strong>Per-user quota token caching</strong> &mdash; Caches per-user token counters (<code>quota:tokens:{user_id}</code>) for fast atomic increments without hitting the database on every request.</li>
-                    <li><strong>RPM rate limiting</strong> &mdash; Cluster-wide requests-per-minute enforcement via atomic INCR + EXPIRE counters (<code>rpm:user:{user_id}</code>) over a fixed 60-second window. Shared across all workers.</li>
-                    <li><strong>Graceful degradation</strong> &mdash; All features that depend on Redis continue to work without it. Token quota enforcement falls back to database queries, RPM enforcement fails open (requests are allowed), and inflight token counts default to zero. No functionality is lost; only caching and rate limiting benefits are reduced.</li>
+                    <li><strong>RPM rate limiting</strong> &mdash; Cluster-wide requests-per-minute enforcement via atomic counters (<code>rpm:user:{user_id}</code> for the aggregate limit, plus <code>:model:{name}</code> for a model with its own limit) over a fixed 60-second window. Shared across all workers.</li>
+                    <li><strong>Graceful degradation</strong> &mdash; All features that depend on Redis continue to work without it. Token quota enforcement falls back to database queries, RPM limits are counted by each worker separately, and inflight token counts default to zero. No functionality is lost; only caching and rate limiting benefits are reduced.</li>
                 </ul>
             </section>
 
@@ -2935,18 +3070,18 @@ docker run --rm --gpus all nvidia/cuda:12.2.0-base-ubuntu22.04 nvidia-smi</code>
                 </ul>
 
                 <h3>Archive Database</h3>
-                <p>The archive database is a second MariaDB container (<code>mariadb-archive</code>) defined in <code>docker-compose.yml</code>. It runs alongside the primary database and stores archived records in FK-free tables that mirror the app schema.</p>
+                <p>The archive database is a second MariaDB container (<code>mariadb-archive</code>, listening on port 3307) that both Compose files start alongside the primary database. It stores archived records in FK-free tables that mirror the app schema.</p>
 
-                <p>The archive DB is <strong>optional</strong>. If <code>ARCHIVE_DATABASE_URL</code> is not set, the retention system still works — expired data is simply deleted without archival.</p>
+                <p>The archive DB is <strong>optional</strong>. The app uses it only when <code>ARCHIVE_DATABASE_URL</code> is set; otherwise the retention system still works, but expired data is deleted without archival, even though the <code>mariadb-archive</code> container is running.</p>
 
                 <h4>Configuration</h4>
-                <p>Add the following environment variable to enable archival:</p>
-<pre>ARCHIVE_DATABASE_URL=mysql+pymysql://mindrouter_archive:&lt;password&gt;@mariadb-archive:3306/mindrouter_archive</pre>
-
-                <p>The Docker Compose files include a <code>mariadb-archive</code> service that is started automatically. In production, configure the archive password variables in your <code>.env.prod</code> file:</p>
-<pre>MYSQL_ARCHIVE_ROOT_PASSWORD=&lt;secure-root-password&gt;
-MYSQL_ARCHIVE_PASSWORD=&lt;secure-password&gt;
-ARCHIVE_DATABASE_URL=mysql+pymysql://mindrouter_archive:&lt;secure-password&gt;@mariadb-archive:3306/mindrouter_archive</pre>
+                <p>The URL depends on the stack, because the two stacks set up the archive container differently:</p>
+                <ul>
+                    <li><strong><code>docker-compose.prod.yml</code></strong> (the production stack in <code>deploy/DEPLOYMENT.md</code>): the archive container is created with the same user, password and database name as the primary one. Set this in <code>.env</code> (it is in <code>.env.prod.example</code>), with the password from <code>MYSQL_PASSWORD</code>:
+<pre>ARCHIVE_DATABASE_URL=mysql+pymysql://mindrouter:&lt;MYSQL_PASSWORD&gt;@mariadb-archive:3307/mindrouter</pre></li>
+                    <li><strong><code>docker-compose.yml</code></strong> (host networking): the archive container has its own user and database, <code>mindrouter_archive</code>, with passwords from <code>MYSQL_ARCHIVE_ROOT_PASSWORD</code> and <code>MYSQL_ARCHIVE_PASSWORD</code> in <code>.env</code>, and the compose file already sets <code>ARCHIVE_DATABASE_URL=mysql+pymysql://mindrouter_archive:&lt;MYSQL_ARCHIVE_PASSWORD&gt;@127.0.0.1:3307/mindrouter_archive</code> for the app.</li>
+                </ul>
+                <p>At startup the app logs <code>archive_db_initialized</code> when it reaches the archive database, or <code>archive_db_init_failed</code> when it cannot.</p>
 
                 <p>Archive tables are created automatically at startup via <code>create_all(checkfirst=True)</code> — no Alembic migration is needed for the archive database.</p>
 
@@ -3081,15 +3216,17 @@ ARCHIVE_DATABASE_URL=mysql+pymysql://mindrouter_archive:&lt;secure-password&gt;@
             <!-- Voice (TTS / STT) -->
             <section id="voice">
                 <h2>Voice (TTS / STT)</h2>
-                <p>MindRouter provides OpenAI-compatible <strong>Text-to-Speech</strong> (TTS) and <strong>Speech-to-Text</strong> (STT) endpoints that proxy to self-hosted GPU services. Audio is processed entirely on institutional infrastructure &mdash; no data leaves the cluster.</p>
+                <p>MindRouter provides OpenAI-compatible <strong>Text-to-Speech</strong> (TTS) and <strong>Speech-to-Text</strong> (STT) endpoints that run on self-hosted GPU servers. Audio is processed entirely on institutional infrastructure &mdash; no data leaves the cluster.</p>
 
                 <h3>Overview</h3>
                 <ul>
                     <li><strong>TTS</strong> &mdash; Powered by <a href="https://github.com/hexgrad/kokoro" target="_blank">Kokoro</a> (or any service exposing an OpenAI-compatible <code>/v1/audio/speech</code> endpoint)</li>
                     <li><strong>STT</strong> &mdash; Powered by <a href="https://github.com/guillaumekln/faster-whisper" target="_blank">faster-whisper</a> / <a href="https://github.com/speaches-ai/speaches" target="_blank">Speaches</a> (or any service exposing an OpenAI-compatible <code>/v1/audio/transcriptions</code> endpoint)</li>
                     <li>Both endpoints require API key authentication (same keys used for chat/completions)</li>
-                    <li>Each request is logged with its own modality (<code>tts</code> or <code>stt</code>) and a configurable token cost is deducted from the user's quota</li>
-                    <li>The built-in Chat UI integrates both features: <strong>Read Aloud</strong> buttons on assistant messages (TTS) and a <strong>microphone button</strong> for voice input (STT)</li>
+                    <li>Each request is logged with its own modality (<code>tts</code> or <code>stt</code>), model, server and time, and a configurable token cost is deducted from the user's quota. A failed request is free. What was said is not stored, only its size</li>
+                    <li>Requests are scheduled like chat requests. When all speech servers stay busy (30 seconds for TTS, 120 for STT) you get a <code>503</code> with <code>Retry-After</code></li>
+                    <li><code>GET /v1/models?type=tts</code> and <code>?type=stt</code> list the models</li>
+                    <li>The built-in Chat UI integrates both features: <strong>Read Aloud</strong> buttons on assistant messages (TTS) and a <strong>microphone button</strong> for voice input (STT). These are recorded, but do not count toward limits or quota</li>
                 </ul>
 
                 <h3>API Endpoints</h3>
@@ -3145,7 +3282,7 @@ response.stream_to_file("output.mp3")</code></pre>
 
                 <h4>Speech-to-Text &mdash; <code>POST /v1/audio/transcriptions</code></h4>
                 <p>Transcribes an audio file to text.</p>
-                <p><strong>Long-audio constraints.</strong> The upstream proxy timeout on this endpoint is <strong>600 seconds</strong> (hardcoded in <code>voice_api.py</code>; the chat UI's own microphone proxy uses a shorter 120-second timeout). Upload size is bounded by the gateway's <code>client_max_body_size</code> (<code>50m</code> as shipped) &mdash; a one-hour MP3 at 128&nbsp;kbps is roughly 57&nbsp;MB and will be rejected with a <code>413</code> before it reaches the app. The whole file is buffered in memory before forwarding, there is no server-side segmentation (one file = one upstream request), and the quota cost is flat regardless of duration. For long recordings, split the audio client-side and submit each segment separately.</p>
+                <p><strong>Long-audio constraints.</strong> The upstream proxy timeout on this endpoint is <strong>600 seconds</strong> (set in <code>voice_api.py</code>; the chat UI's own microphone proxy uses a shorter 120-second timeout). Upload size is bounded by the gateway's <code>client_max_body_size</code> (<code>50m</code> as shipped) &mdash; a one-hour MP3 at 128&nbsp;kbps is roughly 57&nbsp;MB and will be rejected with a <code>413</code> before it reaches the app. The whole file is buffered in memory before forwarding, there is no server-side segmentation (one file = one upstream request), and the quota cost is flat regardless of duration. For long recordings, split the audio client-side and submit each segment separately.</p>
 
                 <p><strong>Request (multipart form):</strong></p>
                 <table class="table table-bordered table-sm">
@@ -3330,7 +3467,7 @@ Hello from MindRouter!</code></pre>
                         <tr><th>Setting</th><th>Config Key</th><th>Default</th><th>Description</th></tr>
                     </thead>
                     <tbody>
-                        <tr><td>Service URL</td><td><code>voice.tts_url</code></td><td><em>none</em></td><td>Base URL of the TTS service (e.g., <code>http://kokoro:8880</code>)</td></tr>
+                        <tr><td>Service URL</td><td><code>voice.tts_url</code></td><td><em>none</em></td><td>Base URL of the TTS service (e.g., <code>http://kokoro:8880</code>), used when no registered TTS server is available</td></tr>
                         <tr><td>API Key</td><td><code>voice.tts_api_key</code></td><td><em>none</em></td><td>Bearer token for the upstream TTS service (if required)</td></tr>
                         <tr><td>Available Voices</td><td><code>voice_api.tts_voices</code></td><td><code>af_heart, af_bella, am_adam, am_michael</code></td><td>Newline-separated list of voice IDs users can select</td></tr>
                         <tr><td>Default Voice</td><td><code>voice_api.default_voice</code></td><td><code>"af_heart"</code></td><td>Voice assigned to new users who haven't chosen one</td></tr>
@@ -3343,7 +3480,7 @@ Hello from MindRouter!</code></pre>
                         <tr><th>Setting</th><th>Config Key</th><th>Default</th><th>Description</th></tr>
                     </thead>
                     <tbody>
-                        <tr><td>Service URL</td><td><code>voice.stt_url</code></td><td><em>none</em></td><td>Base URL of the STT service (e.g., <code>http://whisper:8000</code>)</td></tr>
+                        <tr><td>Service URL</td><td><code>voice.stt_url</code></td><td><em>none</em></td><td>Base URL of the STT service (e.g., <code>http://whisper:8000</code>), used when no registered STT server is available</td></tr>
                         <tr><td>API Key</td><td><code>voice.stt_api_key</code></td><td><em>none</em></td><td>Bearer token for the upstream STT service (if required)</td></tr>
                         <tr><td>Default Model</td><td><code>voice.stt_model</code></td><td><code>"whisper-large-v3-turbo"</code></td><td>Whisper model passed to the upstream service</td></tr>
                     </tbody>
@@ -3378,14 +3515,15 @@ Hello from MindRouter!</code></pre>
                         <tr><th>HTTP Status</th><th>Condition</th></tr>
                     </thead>
                     <tbody>
-                        <tr><td><code>400</code></td><td>Empty or blank input text (TTS)</td></tr>
-                        <tr><td><code>404</code></td><td>TTS or STT is not enabled by the admin</td></tr>
+                        <tr><td><code>400</code></td><td>Empty or blank input text (TTS); empty or unreadable audio, or an unknown model (STT)</td></tr>
+                        <tr><td><code>404</code></td><td>TTS or STT is not enabled by the admin, or no TTS server has the model</td></tr>
                         <tr><td><code>429</code></td><td>User's token quota exceeded or RPM rate limit hit</td></tr>
-                        <tr><td><code>500</code></td><td>TTS/STT service URL not configured</td></tr>
-                        <tr><td><code>502</code></td><td>Upstream TTS/STT service returned an error, timed out, or is unreachable</td></tr>
+                        <tr><td><code>500</code></td><td>No TTS/STT server is configured</td></tr>
+                        <tr><td><code>502</code></td><td>The TTS/STT servers returned an error, timed out, or are unreachable</td></tr>
+                        <tr><td><code>503</code></td><td>All TTS/STT servers stayed busy (30 seconds for TTS, 120 for STT) or are down; see <code>Retry-After</code></td></tr>
                     </tbody>
                 </table>
-                <p>Failed requests are recorded with the error message but do not deduct tokens from the user's quota.</p>
+                <p>Requests that fail once accepted are recorded with the error message but do not deduct tokens from the user's quota. Requests refused at once (400, 404, 429, 500, or 503 because no server is up) are not recorded.</p>
             </section>
 
             <hr>
@@ -3530,6 +3668,8 @@ Hello from MindRouter!</code></pre>
                         <tr><td><code>chat.temperature</code></td><td>float</td><td><code>null</code></td><td>Default temperature for chat requests (range: 0.0&ndash;2.0). Null means use model default.</td><td>Chat Configuration</td></tr>
                         <tr><td><code>chat.think</code></td><td>bool/string</td><td><code>null</code></td><td>Default thinking mode for chat: <code>true</code>, <code>false</code>, <code>"low"</code>, <code>"medium"</code>, <code>"high"</code>, or null (no default)</td><td>Chat Configuration</td></tr>
                         <tr><td><code>reasoning.default_effort</code></td><td>string</td><td><code>"medium"</code></td><td>Gateway reasoning level sent when thinking is on and no level was given, on models that have levels; blank = each model's own default (Admin &rarr; Settings)</td></tr>
+                        <tr><td><code>rate_limits.default_rpm</code></td><td>int</td><td><code>60</code></td><td>MindRouter-wide aggregate <a href="#rate-limiting">RPM limit</a> for groups without their own; <code>0</code> = no limit. Applies within 30 seconds</td><td>Groups</td></tr>
+                        <tr><td><code>rate_limits.model_rpm</code></td><td>JSON object</td><td><code>{}</code></td><td>Each model's own RPM limit: name &rarr; limit. Applies within 30 seconds</td><td>Models</td></tr>
                         <tr><td><code>catalog.auto_enrich</code></td><td>bool</td><td><code>false</code></td><td>Enable automatic model description enrichment</td><td>Site Settings</td></tr>
                         <tr><td><code>catalog.enrich_model</code></td><td>string</td><td><code>""</code></td><td>Model name used for LLM enrichment calls</td><td>Site Settings</td></tr>
                         <tr><td><code>catalog.enrich_api_key</code></td><td>string</td><td><code>""</code></td><td>API key for internal MindRouter enrichment calls</td><td>Site Settings</td></tr>
@@ -3537,16 +3677,16 @@ Hello from MindRouter!</code></pre>
                         <tr><td><code>decisions.enabled</code></td><td>bool</td><td><code>false</code></td><td>Enable the <a href="#decisions-api">decisions API</a> (<code>/v1/systemone</code>)</td><td>Site Settings</td></tr>
                         <tr><td><code>decisions.default_model</code></td><td>string</td><td><code>"qwen/qwen3.8-27b"</code></td><td>Model used for <code>jev-latest</code> or a missing <code>model</code>: a vLLM model or an upstream name</td><td>Site Settings</td></tr>
                         <tr><td><code>decisions.allowed_models</code></td><td>JSON array</td><td><code>["qwen/qwen3.8-27b"]</code></td><td>vLLM chat models that may be letter-scored</td><td>Site Settings</td></tr>
-                        <tr><td><code>decisions.upstreams</code></td><td>JSON object</td><td><code>{}</code></td><td>Decision models served by their own System One server: name &rarr; <code>url</code>, <code>api_key</code>, <code>model</code>, <code>images</code>, <code>timeout</code></td><td>Site Settings</td></tr>
+                        <tr><td><code>decisions.upstreams</code></td><td>JSON object</td><td><code>{}</code></td><td>Decision models served by their own System One server: name &rarr; <code>url</code>, <code>api_key</code>, <code>model</code>, <code>images</code>, <code>timeout</code>, <code>replicas</code> (more copies, each <code>url</code> + <code>api_key</code>; registered copies are scheduled with fair share and failover)</td><td>Site Settings</td></tr>
                         <tr><td><code>decisions.fallbacks</code></td><td>JSON object</td><td><code>{}</code></td><td>Model that answers instead when a decisions model is not working: name &rarr; name</td><td>Site Settings</td></tr>
                         <tr><td><code>decisions.permutations</code> / <code>decisions.temperature</code></td><td>JSON object</td><td>per type</td><td>Letter-scoring tuning: option orders averaged and probability temperature, per question type</td><td>Site Settings</td></tr>
                         <tr><td><code>extract.enabled</code></td><td>bool</td><td><code>false</code></td><td>Enable the <a href="#extract-api">extraction API</a> (<code>/v1/systemone/extract</code>)</td><td>Site Settings</td></tr>
                         <tr><td><code>extract.default_model</code></td><td>string</td><td><code>"clairic"</code></td><td>Server used for <code>extract-latest</code> or a missing <code>model</code></td><td>Site Settings</td></tr>
-                        <tr><td><code>extract.upstreams</code></td><td>JSON object</td><td><code>{}</code></td><td>Extraction servers: name &rarr; <code>url</code>, <code>api_key</code>, <code>model</code>, <code>timeout</code>, <code>images</code>, <code>documents</code></td><td>Site Settings</td></tr>
+                        <tr><td><code>extract.upstreams</code></td><td>JSON object</td><td><code>{}</code></td><td>Extraction servers: name &rarr; <code>url</code>, <code>api_key</code>, <code>model</code>, <code>timeout</code>, <code>images</code>, <code>documents</code>, <code>replicas</code> (more copies, each <code>url</code> + <code>api_key</code>; registered copies are scheduled with fair share and failover)</td><td>Site Settings</td></tr>
                         <tr><td><code>extract.fallbacks</code></td><td>JSON object</td><td><code>{}</code></td><td>Server that answers instead when an extraction server is not working: name &rarr; name</td><td>Site Settings</td></tr>
                         <tr><td><code>extract.max_state_chars</code></td><td>int</td><td><code>262144</code></td><td>Longest state accepted, in characters</td><td>Site Settings</td></tr>
                         <tr><td><code>extract.max_fields</code></td><td>int</td><td><code>64</code></td><td>Most fields in one request (256 at most)</td><td>Site Settings</td></tr>
-                        <tr><td><code>extract.backend_concurrency</code></td><td>int</td><td><code>4</code></td><td>Requests one app worker sends one server at a time</td><td>Site Settings</td></tr>
+                        <tr><td><code>extract.backend_concurrency</code></td><td>int</td><td><code>4</code></td><td>Requests one app worker sends one unscheduled server at a time (a scheduled copy uses its backend&rsquo;s max concurrent)</td><td>Site Settings</td></tr>
                         <tr><td><code>extract.diagnostics</code></td><td>bool</td><td><code>false</code></td><td>Keep the runtime's diagnostic keys in answers</td><td>Site Settings</td></tr>
                         <tr><td><code>search.enabled</code></td><td>bool</td><td><code>true</code></td><td>Enable/disable the <code>/v1/search</code> API</td><td>Search</td></tr>
                         <tr><td><code>search.provider</code></td><td>string</td><td><code>"brave"</code></td><td>Active search provider: <code>brave</code> or <code>searxng</code></td><td>Search</td></tr>
@@ -3573,7 +3713,7 @@ Hello from MindRouter!</code></pre>
             <!-- Section 14: Configuration Reference -->
             <section id="configuration-reference">
                 <h2>Configuration Reference</h2>
-                <p>All settings are loaded from environment variables or <code>.env</code> / <code>.env.prod</code> files. Variable names are case-insensitive.</p>
+                <p>All settings are loaded from environment variables. Under Docker Compose they come from the host <code>.env</code> file next to the compose file (and, for installs of <code>docker-compose.prod.yml</code> from before 2.9.124, <code>.env.prod</code>). Variable names are case-insensitive.</p>
 
                 <h3>Application</h3>
                 <table class="table table-bordered table-sm">
@@ -3583,7 +3723,7 @@ Hello from MindRouter!</code></pre>
                     <tbody>
                         <tr><td><code>APP_NAME</code></td><td>str</td><td><code>MindRouter</code></td><td>Application name</td></tr>
                         <tr><td><code>APP_VERSION</code></td><td>str</td><td><em>(from pyproject.toml)</em></td><td>Application version (read dynamically at startup)</td></tr>
-                        <tr><td><code>APP_BASE_URL</code></td><td>str</td><td><code>https://your-domain.example.com</code> (placeholder &mdash; <strong>must be set per deployment</strong>; Docker Compose passes it as <code>${APP_BASE_URL:-}</code>, so an unset variable arrives empty and the placeholder never applies)</td><td>Public HTTPS origin of this install. Used to build absolute URLs &mdash; notably <a href="#sso">SSO</a> redirect URIs and the SAML <code>Destination</code>/<code>Recipient</code> check, which are derived from this value in preference to forwarded request headers. If it is left blank, those URLs fall back to the request's own scheme and <code>Host</code> header &mdash; and the two paths differ: the OIDC driver honors <code>X-Forwarded-Proto</code> when deriving the scheme, while the SAML adapter uses <code>request.url.scheme</code> and never reads it. Behind a TLS-terminating proxy a blank <code>APP_BASE_URL</code> therefore yields <code>http://</code> SAML URLs. Keep it set.</td></tr>
+                        <tr><td><code>APP_BASE_URL</code></td><td>str</td><td><code>https://your-domain.example.com</code> (placeholder: <strong>must be set per deployment</strong>. <code>docker-compose.yml</code> passes it as <code>${APP_BASE_URL:-}</code>, so an unset variable arrives empty; under <code>docker-compose.prod.yml</code> a key missing from <code>.env</code> means this placeholder)</td><td>Public HTTPS origin of this install. Used to build absolute URLs, notably <a href="#sso">SSO</a> redirect URIs and the SAML <code>Destination</code>/<code>Recipient</code> check, which are built from this value and never from request headers. If it is blank, every SSO login is refused with an error banner and <code>sso_app_base_url_missing</code> in the log. Keep it set.</td></tr>
                         <tr><td><code>DEBUG</code></td><td>bool</td><td><code>false</code></td><td>Enable debug mode</td></tr>
                         <tr><td><code>RELOAD</code></td><td>bool</td><td><code>false</code></td><td>Auto-reload on code changes (development)</td></tr>
                     </tbody>
@@ -3610,6 +3750,7 @@ Hello from MindRouter!</code></pre>
                     </thead>
                     <tbody>
                         <tr><td><code>REDIS_URL</code></td><td>str</td><td><code>None</code></td><td>Redis connection string (optional)</td></tr>
+                        <tr><td><code>RATE_LIMIT_LOCAL_FALLBACK</code></td><td>bool</td><td><code>true</code></td><td>While Redis is unreachable, each worker counts requests per minute by itself. <code>false</code> stops enforcing RPM limits until Redis is back</td></tr>
                     </tbody>
                 </table>
 
@@ -3620,9 +3761,9 @@ Hello from MindRouter!</code></pre>
                     </thead>
                     <tbody>
                         <tr><td><code>SECRET_KEY</code></td><td>str</td><td><code>dev-secret-key-...</code></td><td>JWT/session signing key (<strong>change in production</strong>)</td></tr>
-                        <tr><td><code>JWT_ALGORITHM</code></td><td>str</td><td><code>HS256</code></td><td>JWT signing algorithm</td></tr>
-                        <tr><td><code>JWT_EXPIRATION_HOURS</code></td><td>int</td><td><code>24</code></td><td>JWT token lifetime</td></tr>
-                        <tr><td><code>SESSION_COOKIE_NAME</code></td><td>str</td><td><code>mindrouter_session</code></td><td>Session cookie name</td></tr>
+                        <tr><td><code>JWT_ALGORITHM</code></td><td>str</td><td><code>HS256</code></td><td>Not used: nothing reads it</td></tr>
+                        <tr><td><code>JWT_EXPIRATION_HOURS</code></td><td>int</td><td><code>24</code></td><td>Not used: nothing reads it</td></tr>
+                        <tr><td><code>SESSION_COOKIE_NAME</code></td><td>str</td><td><code>mindrouter_session</code></td><td>Not used: nothing reads it</td></tr>
                         <tr><td><code>SESSION_COOKIE_SECURE</code></td><td>bool</td><td><code>false</code></td><td>HTTPS-only cookies</td></tr>
                         <tr><td><code>SESSION_COOKIE_HTTPONLY</code></td><td>bool</td><td><code>true</code></td><td>JavaScript-inaccessible cookies</td></tr>
                         <tr><td><code>SESSION_COOKIE_SAMESITE</code></td><td>str</td><td><code>lax</code></td><td>SameSite cookie policy</td></tr>
@@ -3744,7 +3885,7 @@ Hello from MindRouter!</code></pre>
 
                 <h4>JIT Provisioning and Account Linking</h4>
                 <ul>
-                    <li><strong>Just-in-time provisioning</strong> &mdash; a user who has never signed in is created on first successful login. The new account gets <strong>no password hash</strong> &mdash; it is SSO-only and cannot use the local login form, and there is currently no admin UI or API for adding a local password to it (that would take a separate local account or direct database access) &mdash; lands in that provider's <code>*_DEFAULT_GROUP</code>, and has its quota seeded from that group. <strong>The group must already exist</strong> &mdash; create it on the admin <a href="#users-groups-quotas">Groups</a> page first.</li>
+                    <li><strong>Just-in-time provisioning</strong> &mdash; a user who has never signed in is created on first successful login. The new account gets <strong>no password hash</strong> &mdash; it is SSO-only and cannot use the local login form, and there is currently no admin UI or API for adding a local password to it (that would take a separate local account or direct database access) &mdash; lands in that provider's <code>*_DEFAULT_GROUP</code>, and gets its limits from that group. <strong>The group must already exist</strong> &mdash; create it on the admin <a href="#users-groups-quotas">Groups</a> page first.</li>
                     <li><strong>Username generation</strong> &mdash; the local part of the username hint (ePPN / <code>preferred_username</code>) or of the email address, with the first 8 characters of the subject appended on collision.</li>
                     <li><strong>Lookup order</strong> &mdash; MindRouter matches on (provider, subject) first, then falls back to email.</li>
                     <li><strong>Linking is restricted to unclaimed accounts</strong> &mdash; an email match is adopted <em>only</em> if that account carries no identity at all: <code>azure_oid</code> unset <strong>and</strong> <code>sso_provider</code> unset. The check is on <em>any</em> value, not on a <em>different</em> one, so the <strong>same</strong> provider presenting a <strong>new</strong> subject is refused too. Otherwise the login is <strong>refused</strong> and logged as <code>sso_email_link_refused</code>. Unclaimed accounts &mdash; notably local password accounts &mdash; <em>are</em> linked, and the local password is retained so both login methods keep working. This guard applies to the Azure driver as well as to the shared Google / OIDC / SAML path.</li>
@@ -3764,7 +3905,7 @@ Hello from MindRouter!</code></pre>
                     <li><strong>Signed assertions, no SHA-1.</strong> Strict mode requires signed assertions (<code>wantAssertionsSigned</code>; message-level signing is not required), and <code>rejectDeprecatedAlgorithm</code> blocks SHA-1 signatures.</li>
                     <li><strong>Both SSO cookies are signed with <code>SECRET_KEY</code>.</strong> The OIDC state cookie and the SAML <code>saml_request_id</code> cookie share the same signer, so a weak or leaked <code>SECRET_KEY</code> weakens SSO CSRF and SP-initiated-only enforcement. Rotating it invalidates in-flight logins &mdash; users mid-redirect must start over.</li>
                     <li><strong>IdP metadata must be HTTPS.</strong> The metadata document carries the signing certificate &mdash; the only trust anchor &mdash; so a plain-http <code>SAML_IDP_METADATA_URL</code> disables the provider. For a stronger anchor, pin the certificate locally with the explicit <code>SAML_IDP_ENTITY_ID</code> / <code>SAML_IDP_SSO_URL</code> / <code>SAML_IDP_X509_CERT</code> trio instead of fetching metadata.</li>
-                    <li><strong>Public URLs are derived from <code>APP_BASE_URL</code> rather than from request headers &mdash; keep it set.</strong> When <code>APP_BASE_URL</code> is configured, a spoofed <code>X-Forwarded-Host</code> / <code>X-Forwarded-Proto</code> cannot influence OIDC redirect URIs or SAML <code>Destination</code> / <code>Recipient</code> validation. If it is left <em>blank</em>, the code falls back to the request's own scheme and <code>Host</code> header &mdash; the OIDC path consults <code>X-Forwarded-Proto</code>, the SAML adapter does not &mdash; which is exactly why leaving it set matters.</li>
+                    <li><strong>Public URLs are derived from <code>APP_BASE_URL</code> rather than from request headers: keep it set.</strong> When <code>APP_BASE_URL</code> is configured, a spoofed <code>X-Forwarded-Host</code> / <code>X-Forwarded-Proto</code> cannot influence OIDC redirect URIs or SAML <code>Destination</code> / <code>Recipient</code> validation. If it is left <em>blank</em>, SSO logins are refused (fail closed) rather than built from client-controlled headers, so keep it set.</li>
                 </ul>
 
                 <h4>Installing with SSO Support</h4>
@@ -3821,7 +3962,7 @@ Hello from MindRouter!</code></pre>
                 </table>
 
                 <h3>Quotas</h3>
-                <p>Quota defaults are now managed per-group in the database via <code>/admin/groups</code>. The environment variables below are <strong>deprecated</strong> (used only for initial migration seeding) and will be removed in a future release.</p>
+                <p>Quota defaults are now managed per-group in the database via <code>/admin/groups</code>. The environment variables below are <strong>deprecated and not used</strong>: nothing in the app reads them, and they will be removed in a future release.</p>
                 <table class="table table-bordered table-sm">
                     <thead class="table-light">
                         <tr><th>Variable</th><th>Type</th><th>Default</th><th>Description</th></tr>
@@ -3895,7 +4036,7 @@ Hello from MindRouter!</code></pre>
                         <tr><td><code>MAX_REQUEST_SIZE</code></td><td>int</td><td><code>52428800</code></td><td><strong>Inert.</strong> Defined in <code>settings.py</code> but nothing in the application reads it, so the app enforces no global body limit. The effective limit is the reverse proxy's <code>client_max_body_size</code> (<code>50m</code> in <code>nginx/nginx.conf</code>); raise that, not this.</td></tr>
                         <tr><td><code>BACKEND_REQUEST_TIMEOUT</code></td><td>int</td><td><code>300</code></td><td>Total request timeout (seconds)</td></tr>
                         <tr><td><code>BACKEND_REQUEST_TIMEOUT_PER_ATTEMPT</code></td><td>int</td><td><code>180</code></td><td>Per-attempt timeout (seconds, high for large model prefills). For a streamed response this bounds the wait for the first byte only</td></tr>
-                        <tr><td><code>BACKEND_STREAM_IDLE_TIMEOUT</code></td><td>int</td><td><code>600</code></td><td>How long a stream may stay silent after it has started (seconds). Keep it below the front proxy's <code>proxy_read_timeout</code> (720 s)</td></tr>
+                        <tr><td><code>BACKEND_STREAM_IDLE_TIMEOUT</code></td><td>int</td><td><code>600</code></td><td>How long a stream may stay silent after it has started (seconds). Keep it below the front proxy's <code>proxy_read_timeout</code> (780 s)</td></tr>
                         <tr><td><code>BACKEND_RETRY_MAX_ATTEMPTS</code></td><td>int</td><td><code>3</code></td><td>Max total retry attempts</td></tr>
                         <tr><td><code>STRUCTURED_OUTPUT_RETRY_ON_INVALID</code></td><td>bool</td><td><code>true</code></td><td>Retry on invalid structured output</td></tr>
                     </tbody>
@@ -3952,8 +4093,8 @@ Hello from MindRouter!</code></pre>
                         <tr><th>Variable</th><th>Type</th><th>Default</th><th>Description</th></tr>
                     </thead>
                     <tbody>
-                        <tr><td><code>METRICS_ENABLED</code></td><td>bool</td><td><code>true</code></td><td>Enable Prometheus metrics</td></tr>
-                        <tr><td><code>METRICS_PREFIX</code></td><td>str</td><td><code>mindrouter</code></td><td>Metrics name prefix</td></tr>
+                        <tr><td><code>METRICS_ENABLED</code></td><td>bool</td><td><code>true</code></td><td>Not used: <code>/metrics</code> is always served, without authentication</td></tr>
+                        <tr><td><code>METRICS_PREFIX</code></td><td>str</td><td><code>mindrouter</code></td><td>Not used: nothing reads it</td></tr>
                         <tr><td><code>OTEL_ENABLED</code></td><td>bool</td><td><code>false</code></td><td>Enable OpenTelemetry</td></tr>
                         <tr><td><code>OTEL_EXPORTER_OTLP_ENDPOINT</code></td><td>str</td><td><code>None</code></td><td>OpenTelemetry exporter endpoint</td></tr>
                     </tbody>
@@ -4104,45 +4245,18 @@ Content-Type: application/json
                 <p>When deploying MindRouter to production, apply the following security measures:</p>
                 <ul>
                     <li><strong>Secure session cookies</strong> &mdash; Set <code>SESSION_COOKIE_SECURE=True</code> to ensure session cookies are only sent over HTTPS.</li>
-                    <li><strong>Security headers</strong> &mdash; Add <code>Strict-Transport-Security</code> (HSTS), <code>X-Frame-Options</code>, and <code>Content-Security-Policy</code> (CSP) headers at the reverse proxy layer (e.g., nginx).</li>
+                    <li><strong>Security headers:</strong> the app sets no HSTS, <code>X-Frame-Options</code> or CSP headers itself. The production stack's <code>nginx/nginx.conf</code> already sends them, with a CSP that allows what the UI needs; do not add a second, stricter CSP, which would break the UI. Behind another proxy (such as the Apache variant), add equivalent headers there.</li>
                     <li><strong>Restrict CORS origins</strong> &mdash; Set <code>CORS_ORIGINS</code> to only the specific domains that need API access. Do not use <code>*</code> in production.</li>
                 </ul>
 
-                <h3>Transparent Data Encryption (TDE)</h3>
-                <p>MindRouter enables MariaDB Transparent Data Encryption to protect data at rest.
-                   TDE encrypts all InnoDB tablespaces, redo logs, and temporary files on disk using AES-256.
-                   Data is decrypted transparently when accessed through the MySQL protocol &mdash; no application code changes required.</p>
-
-                <h4>What TDE protects</h4>
+                <h3>Encryption at rest</h3>
+                <p>MindRouter does not encrypt its databases itself. MariaDB Transparent Data Encryption (TDE) was used until March 2026 and then removed, because regenerated or mismatched keys made data permanently unrecoverable.
+                   Chat messages, audit logs and attachment text are stored in the database files as plain data, so protect them at the storage layer:</p>
                 <ul>
-                    <li>InnoDB data files (<code>.ibd</code>) containing chat messages, audit logs, and attachment text</li>
-                    <li>InnoDB redo logs (write-ahead logs)</li>
-                    <li>Temporary files created during query execution</li>
+                    <li>Put the database volumes, and the host data directories (artifacts, chat files, video, mesh, logs), on an encrypted disk, for example LUKS on Linux.</li>
+                    <li>Encrypt database backups, and keep them separate from the keys or passphrases that unlock them.</li>
                 </ul>
-                <p><strong>What TDE does NOT protect:</strong> Anyone with valid database credentials can still read plaintext data via SQL queries.
-                   TDE guards against stolen disks, leaked backups, and unauthorized filesystem access.</p>
-
-                <h4>Generating encryption keys</h4>
-<pre><code># From the project root:
-bash scripts/generate_encryption_keys.sh</code></pre>
-                <p>This generates independent key sets for the primary and archive databases under <code>mariadb/encryption/</code>.
-                   The script is idempotent &mdash; it skips generation if keys already exist.</p>
-
-                <h4>Key backup</h4>
-                <p class="text-danger"><strong>Critical:</strong> Back up the encryption key files to a secure offline location separate from the database backups.
-                   Without the keys, encrypted data is <strong>permanently unrecoverable</strong>.</p>
-                <ul>
-                    <li><code>mariadb/encryption/primary/keyfile.key</code> + <code>keyfile.enc</code></li>
-                    <li><code>mariadb/encryption/archive/keyfile.key</code> + <code>keyfile.enc</code></li>
-                </ul>
-
-                <h4>Verifying encryption is active</h4>
-<pre><code># Check which tablespaces are encrypted (ENCRYPTION_SCHEME=1 means encrypted):
-SELECT NAME, ENCRYPTION_SCHEME
-FROM information_schema.INNODB_TABLESPACES_ENCRYPTION
-WHERE ENCRYPTION_SCHEME = 1;</code></pre>
-                <p>After enabling TDE and restarting MariaDB, background encryption threads will encrypt existing tablespaces in-place.
-                   This happens automatically and does not block normal queries.</p>
+                <p>Anyone with valid database credentials can read the data through SQL either way, so keep the database ports private (the production stack publishes none) and the credentials in <code>.env</code> readable only by the deployment user.</p>
             </section>
 
             <hr>
@@ -4447,13 +4561,13 @@ WHERE ENCRYPTION_SCHEME = 1;</code></pre>
             <!-- Section 13: Deployment -->
             <section id="deployment">
                 <h2>Deployment</h2>
-                <p>MindRouter is designed for deployment on Linux servers with NVIDIA GPUs. The full deployment guide covers:</p>
+                <p>MindRouter is designed for deployment on Linux servers with NVIDIA GPUs: one gateway host runs the production stack, and GPU nodes run the inference engines and a sidecar agent. Install the gateway with the <a href="https://github.com/ui-insight/MindRouter/blob/main/docs/installer.md">installer</a> or by hand from the <a href="https://github.com/ui-insight/MindRouter/blob/main/deploy/DEPLOYMENT.md">deployment guide</a> (see <a href="#getting-started">Getting Started</a>). The installer does the guide's settings, certificate, build and start, first admin and verification steps, and upgrades the install later. The full deployment guide covers:</p>
                 <ul>
-                    <li>Rocky Linux 8 prerequisites and dependency installation</li>
+                    <li>Docker and Git prerequisites (commands for Rocky Linux 8)</li>
                     <li>SSL/TLS configuration (self-signed and Let's Encrypt)</li>
-                    <li>Apache reverse proxy setup</li>
+                    <li>The stack's nginx container for TLS on ports 80 and 443 (a host Apache is documented as an alternative)</li>
                     <li>Firewall and SELinux configuration</li>
-                    <li>Docker Compose production stack</li>
+                    <li>Docker Compose production stack, and the first admin account</li>
                     <li>Database migrations</li>
                     <li>GPU sidecar agent deployment</li>
                     <li>Node and backend registration</li>
@@ -4461,20 +4575,21 @@ WHERE ENCRYPTION_SCHEME = 1;</code></pre>
                 </ul>
 
                 <h3>Docker Compose Services</h3>
-                <p>The production stack consists of the following containers:</p>
+                <p>The production stack consists of the following containers. Only nginx publishes ports on the host; the others are reached on the stack's private network:</p>
                 <table class="table table-bordered table-sm">
                     <thead class="table-light">
                         <tr><th>Service</th><th>Port</th><th>Description</th></tr>
                     </thead>
                     <tbody>
+                        <tr><td><code>nginx</code></td><td>80, 443</td><td>TLS termination and reverse proxy in front of the app</td></tr>
                         <tr><td><code>app</code></td><td>8000</td><td>Main FastAPI application (multi-worker)</td></tr>
-                        <tr><td><code>mcp</code></td><td>8001</td><td>MCP SSE server (single-worker &mdash; required for session affinity)</td></tr>
                         <tr><td><code>mariadb</code></td><td>3306</td><td>Primary MariaDB database</td></tr>
                         <tr><td><code>mariadb-archive</code></td><td>3307</td><td>Archive database for tiered data retention</td></tr>
                         <tr><td><code>redis</code></td><td>6379</td><td>Redis for token counters and caching</td></tr>
+                        <tr><td><code>storage-init</code></td><td>none</td><td>One-off: gives the app's data directories (files, chat uploads, videos, meshes, logs) to the app's user, then exits</td></tr>
                     </tbody>
                 </table>
-                <p>The <code>mcp</code> service runs the <a href="#mcp-servers">MCP SSE server</a> as a dedicated single-worker process. The MCP SSE transport stores sessions in memory, so it must run with exactly one worker to ensure that SSE connections and subsequent POST messages are handled by the same process. The main <code>app</code> service proxies all <code>/mcp/*</code> requests to this container transparently.</p>
+                <p>The <a href="#mcp-servers">MCP server</a> is part of the <code>app</code> service: <code>POST /mcp</code> (Streamable HTTP) is stateless, so every worker serves it and any worker can answer any request. Releases before 2.9.122 also ran a separate single-worker <code>mcp</code> service on port 8001 for the legacy <code>/mcp/sse</code> transport, in <code>docker-compose.yml</code> only (<code>docker-compose.prod.yml</code> never had it). That service was removed. The usual <code>docker compose up -d app</code> leaves its old container running, so after upgrading a host that runs <code>docker-compose.yml</code>, check that <code>/mcp/sse</code> now returns <code>410</code>, then remove the container once by name: <code>docker rm -f mindrouter-mcp-1</code> (the name is <code>&lt;project&gt;-mcp-1</code>; <code>docker ps -a --filter name=mcp</code> shows it).</p>
 
                 <h3>GPU Sidecar Deployment</h3>
                 <p>The GPU sidecar agent runs on each inference node to expose per-GPU hardware metrics and enable auto-discovery of inference endpoints.

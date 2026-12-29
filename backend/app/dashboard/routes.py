@@ -43,8 +43,18 @@ from backend.app.core.quota_budget import (
     effective_token_budget,
     parse_budget_override,
 )
+from backend.app.core.rpm_limits import (
+    DEFAULT_RPM_KEY,
+    aggregate_rpm,
+    load_rpm_settings,
+    model_limits_by_name,
+    parse_rpm_field,
+    reset_rpm_settings_cache,
+)
 from backend.app.db import crud, chat_crud
-from backend.app.db.models import ApiKeyStatus, BackendEngine, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole
+from backend.app.db.models import (
+    ENGINE_LABELS, ApiKeyStatus, BackendEngine, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole,
+)
 from backend.app.db.session import get_async_db, get_async_db_context
 from backend.app.services.inference import InferenceService
 from backend.app.logging_config import get_logger
@@ -338,10 +348,14 @@ async def public_dashboard(
     if user_id:
         user = await crud.get_user_by_id(db, user_id)
 
+    # OCR reads Office documents only where LibreOffice is installed.
+    from backend.app.services.ocr import office_ocr_available
+
     return templates.TemplateResponse(
-        "public/index.html",
+        request, "public/index.html",
         {
             "request": request,
+            "office_ocr_available": office_ocr_available(),
             "app_name": settings.app_name,
             "total_backends": len(all_backends),
             "healthy_backends": len(healthy_backends),
@@ -366,9 +380,13 @@ async def documentation(
     if user_id:
         user = await crud.get_user_by_id(db, user_id)
 
+    # The OCR section says whether this installation reads Office documents
+    # (they need LibreOffice, which is optional at install time).
+    from backend.app.services.ocr import office_ocr_available
+
     return templates.TemplateResponse(
-        "public/documentation.html",
-        {"request": request, "user": user},
+        request, "public/documentation.html",
+        {"request": request, "user": user, "office_ocr_available": office_ocr_available()},
     )
 
 
@@ -544,7 +562,7 @@ async def models_catalog(
     ][:15]
 
     return templates.TemplateResponse(
-        "public/models.html",
+        request, "public/models.html",
         {
             "request": request,
             "user": user,
@@ -650,7 +668,7 @@ def _login_page(request: Request, error: Optional[str] = None):
     """Render the login page with the enabled SSO providers."""
     providers = enabled_providers(org_name=branding_service.get_branding().get("org_name"))
     return templates.TemplateResponse(
-        "public/login.html",
+        request, "public/login.html",
         {
             "request": request,
             "error": error,
@@ -780,7 +798,7 @@ async def agreement_page(
         return RedirectResponse(url="/dashboard", status_code=302)
 
     return templates.TemplateResponse(
-        "user/agreement.html",
+        request, "user/agreement.html",
         {
             "request": request,
             "user": user,
@@ -836,7 +854,7 @@ async def view_agreement(
 
     agreement = await crud.get_agreement(db)
     return templates.TemplateResponse(
-        "user/use_agreement.html",
+        request, "user/use_agreement.html",
         {
             "request": request,
             "user": user,
@@ -896,6 +914,10 @@ async def user_dashboard(
     if quota and group_budget > 0:
         usage_percent = min(100, (tokens_used_display / group_budget) * 100)
 
+    # Requests per minute: the aggregate limit, and the models with their own
+    rpm_settings = await load_rpm_settings(db)
+    rpm_limit, _ = aggregate_rpm(user, quota, rpm_settings)
+
     # Key limit info
     max_keys = user.group.max_api_keys if user.group else 16
     active_key_count = await crud.count_user_active_api_keys(db, effective_id)
@@ -919,7 +941,7 @@ async def user_dashboard(
     service_key_requests = await crud.get_user_service_key_requests(db, effective_id)
 
     return templates.TemplateResponse(
-        "user/dashboard.html",
+        request, "user/dashboard.html",
         {
             "request": request,
             "user": user,
@@ -927,6 +949,8 @@ async def user_dashboard(
             "quota": quota,
             "tokens_used_display": tokens_used_display,
             "group_budget": group_budget,
+            "rpm_limit": rpm_limit,
+            "model_rpm_limits": model_limits_by_name(rpm_settings),
             "usage_percent": usage_percent,
             "pw_error": pw_error,
             "pw_success": pw_success,
@@ -1182,7 +1206,7 @@ async def create_api_key(
 
     # Show the key to user (only time they'll see it)
     return templates.TemplateResponse(
-        "user/key_created.html",
+        request, "user/key_created.html",
         {
             "request": request,
             "api_key": full_key,
@@ -1341,7 +1365,7 @@ async def request_quota_form(
     user = await crud.get_user_by_id(db, user_id)
 
     return templates.TemplateResponse(
-        "user/request_quota.html",
+        request, "user/request_quota.html",
         {"request": request, "user": user},
     )
 
@@ -1477,7 +1501,7 @@ async def admin_dashboard(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/dashboard.html",
+        request, "admin/dashboard.html",
         {
             "request": request,
             "user": user,
@@ -1579,7 +1603,7 @@ async def admin_users(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/users.html",
+        request, "admin/users.html",
         {
             "request": request,
             "user": user,
@@ -1623,7 +1647,7 @@ async def admin_requests(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/requests.html",
+        request, "admin/requests.html",
         {
             "request": request,
             "user": user,
@@ -1825,6 +1849,24 @@ async def admin_revoke_service_key(
     return RedirectResponse(url="/admin/api-keys?type_filter=service", status_code=302)
 
 
+def _configured_model_rows(model) -> list:
+    """A model named in a setting, in the shape of its ``models`` rows if it had
+    any (see services/configured_models.py), for the models page to list."""
+    from types import SimpleNamespace
+
+    from backend.app.db.models import Model
+
+    blank = {column.key: None for column in Model.__table__.columns}
+    rows = []
+    for server in model.servers:
+        backend = server.backend or SimpleNamespace(
+            id=None, name="Not registered", url=server.url, node=None,
+            engine=SimpleNamespace(value=model.engine), status=SimpleNamespace(value="not monitored"),
+        )
+        rows.append(SimpleNamespace(**{**blank, "name": model.name, "backend": backend}))
+    return rows
+
+
 @dashboard_router.get("/admin/models", response_class=HTMLResponse)
 async def admin_models(
     request: Request,
@@ -1861,20 +1903,43 @@ async def admin_models(
 
     # Model aliases
     aliases = await crud.get_all_model_aliases(db)
-    model_names = sorted(grouped_models.keys())
 
     from backend.app.core.reasoning import FORWARD_HISTORY_DEFAULT, FORWARD_HISTORY_KEY
     forward_history = bool(await crud.get_config_json(db, FORWARD_HISTORY_KEY, FORWARD_HISTORY_DEFAULT))
 
+    # Decision and extraction models, and speech models set only by URL, have no
+    # rows. List them with the others. Only speech models can be an alias's
+    # target: the decision and extraction endpoints do not resolve aliases to them.
+    from backend.app.services.configured_models import get_configured_models
+    configured = await get_configured_models(db, all_backends, grouped_models)
+    model_names = sorted([*grouped_models, *(name for name, m in configured.items() if m.engine in ("tts", "stt"))])
+    grouped_models = dict(sorted(
+        {**grouped_models, **{name: _configured_model_rows(m) for name, m in configured.items()}}.items(),
+        key=lambda item: item[0].casefold(),
+    ))
+
+    # Requests-per-minute limits, by model. A limit outlives its model's rows
+    # (they go when no server reports the model), so list those apart.
+    rpm_settings = await load_rpm_settings(db)
+    rpm_limits = {name: rpm_settings.for_model(name) for name in grouped_models}
+    listed = {name.casefold() for name in grouped_models}
+    unlisted_rpm_limits = {
+        name: limit for name, limit in sorted(rpm_settings.models.items()) if name.casefold() not in listed
+    }
+
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/models.html",
+        request, "admin/models.html",
         {
             "request": request,
             "user": user,
             **masq,
             "forward_history": forward_history,
+            "rpm_limits": rpm_limits,
+            "unlisted_rpm_limits": unlisted_rpm_limits,
+            "default_rpm": rpm_settings.default,
             "grouped_models": grouped_models,
+            "configured_models": configured,
             "ollama_backends": ollama_backends,
             "aliases": aliases,
             "model_names": model_names,
@@ -2194,6 +2259,58 @@ async def reset_model_reasoning_history(
     )
 
 
+@dashboard_router.post("/admin/models/set-rpm-limit")
+async def set_model_rpm_limit(
+    request: Request,
+    model_name: str = Form(...),
+    rpm_limit: str = Form(""),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Set how many requests per minute each person may send to a model.
+
+    Blank or 0 removes the model's limit; people's aggregate limits still apply.
+    See core/rpm_limits.py.
+    """
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    try:
+        limit = parse_rpm_field(rpm_limit) or None
+    except ValueError as e:
+        return RedirectResponse(url="/admin/models?error=" + quote_plus(str(e)), status_code=302)
+
+    if limit is not None:
+        # Removing a limit needs no model: it may be gone from every server.
+        from backend.app.db.models import Model
+        from sqlalchemy import select
+        known = await db.execute(select(Model.id).where(Model.name == model_name).limit(1))
+        if known.scalar_one_or_none() is None:
+            from backend.app.services.configured_models import get_configured_models
+            if model_name not in await get_configured_models(db, await crud.get_all_backends(db)):
+                return RedirectResponse(url="/admin/models?error=Model+not+found", status_code=302)
+
+    # End the read transaction: from MariaDB 11.6 the locking read in there would
+    # fail if another admin saved a limit since it began.
+    await db.commit()
+    previous = await crud.set_model_rpm_limit(db, model_name, limit)
+    await crud.log_admin_action(
+        db, user_id=user_id, action="model.set_rpm_limit",
+        entity_type="model", entity_id=model_name,
+        before_value={"rpm_limit": previous}, after_value={"rpm_limit": limit},
+        ip_address=get_client_ip(request),
+    )
+    await db.commit()
+    reset_rpm_settings_cache()
+
+    outcome = "rpm_limit_removed" if limit is None else "rpm_limit_set"
+    return RedirectResponse(url=f"/admin/models?success={outcome}", status_code=302)
+
+
 @dashboard_router.post("/admin/models/toggle-tools")
 async def toggle_model_tools(
     request: Request,
@@ -2420,7 +2537,7 @@ async def admin_nodes(
     settings = get_settings()
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/nodes.html",
+        request, "admin/nodes.html",
         {
             "request": request,
             "user": user,
@@ -2751,12 +2868,13 @@ async def admin_backends(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/backends.html",
+        request, "admin/backends.html",
         {
             "request": request,
             "user": user,
             **masq,
             "backends": backend_data,
+            "engine_labels": ENGINE_LABELS,
             "nodes": nodes,
             "success": success,
             "error": error,
@@ -3060,7 +3178,7 @@ async def admin_metrics(
     masq = await _admin_masquerade_context(request, user, db)
     current_tz = await crud.get_config_json(db, "display.timezone", _tz_cache["name"])
     return templates.TemplateResponse(
-        "admin/metrics.html",
+        request, "admin/metrics.html",
         {"request": request, "user": user, "current_timezone": current_tz, **masq},
     )
 
@@ -3082,7 +3200,7 @@ async def admin_energy(
     current_tz = await crud.get_config_json(db, "display.timezone", _tz_cache["name"])
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/energy.html",
+        request, "admin/energy.html",
         {"request": request, "user": user, **masq, "current_timezone": current_tz},
     )
 
@@ -3220,7 +3338,7 @@ async def admin_audit(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/audit.html",
+        request, "admin/audit.html",
         {
             "request": request,
             "user": user,
@@ -3336,7 +3454,7 @@ async def _render_web_search_audit(
     choices = await crud.distinct_web_search_values(db)
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/audit.html",
+        request, "admin/audit.html",
         {
             "request": request,
             "user": user,
@@ -3733,7 +3851,7 @@ async def admin_admin_audit(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/admin_audit.html",
+        request, "admin/admin_audit.html",
         {
             "request": request,
             "user": user,
@@ -3773,16 +3891,53 @@ async def admin_groups(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/groups.html",
+        request, "admin/groups.html",
         {
             "request": request,
             "user": user,
             **masq,
             "groups": groups_with_counts,
+            "default_rpm": (await load_rpm_settings(db)).default,
             "success": success,
             "error": error,
         },
     )
+
+
+@dashboard_router.post("/admin/groups/default-rpm")
+async def set_default_rpm(
+    request: Request,
+    default_rpm: str = Form(""),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Set the MindRouter-wide requests-per-minute default, used by every
+    group without a limit of its own."""
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    try:
+        limit = parse_rpm_field(default_rpm, blank_ok=False)
+    except ValueError as e:
+        return RedirectResponse(url="/admin/groups?error=" + quote_plus(str(e)), status_code=302)
+
+    previous = (await load_rpm_settings(db)).default
+    await crud.set_config(
+        db, DEFAULT_RPM_KEY, limit,
+        description="Requests per minute per person for groups without their own limit (0 = no limit)",
+    )
+    await crud.log_admin_action(
+        db, user_id=user_id, action="settings.set_default_rpm", entity_type="config",
+        before_value={"default_rpm": previous}, after_value={"default_rpm": limit},
+        ip_address=get_client_ip(request),
+    )
+    await db.commit()
+    reset_rpm_settings_cache()
+    return RedirectResponse(url="/admin/groups?success=default_rpm", status_code=302)
 
 
 @dashboard_router.post("/admin/groups")
@@ -3792,7 +3947,7 @@ async def create_group(
     display_name: str = Form(...),
     description: Optional[str] = Form(None),
     token_budget: int = Form(100000),
-    rpm_limit: int = Form(30),
+    rpm_limit: str = Form(""),
     scheduler_weight: int = Form(1),
     is_admin: Optional[str] = Form(None),
     is_auditor: Optional[str] = Form(None),
@@ -3810,6 +3965,11 @@ async def create_group(
         return RedirectResponse(url="/dashboard", status_code=302)
 
     try:
+        group_rpm = parse_rpm_field(rpm_limit)
+    except ValueError as e:
+        return RedirectResponse(url="/admin/groups?error=" + quote_plus(str(e)), status_code=302)
+
+    try:
         existing = await crud.get_group_by_name(db, name)
         if existing:
             return RedirectResponse(url="/admin/groups?error=Group+name+already+exists", status_code=302)
@@ -3820,7 +3980,7 @@ async def create_group(
             display_name=display_name,
             description=description if description else None,
             token_budget=token_budget,
-            rpm_limit=rpm_limit,
+            rpm_limit=group_rpm,
             scheduler_weight=scheduler_weight,
             is_admin=(is_admin == "on"),
             is_auditor=(is_auditor == "on"),
@@ -3830,7 +3990,7 @@ async def create_group(
         await crud.log_admin_action(
             db, user_id=user_id, action="group.create",
             entity_type="group", entity_id=name,
-            after_value={"display_name": display_name, "token_budget": token_budget},
+            after_value={"display_name": display_name, "token_budget": token_budget, "rpm_limit": group_rpm},
             ip_address=get_client_ip(request),
         )
         await db.commit()
@@ -3846,7 +4006,7 @@ async def edit_group(
     display_name: str = Form(...),
     description: Optional[str] = Form(None),
     token_budget: int = Form(100000),
-    rpm_limit: int = Form(30),
+    rpm_limit: str = Form(""),
     scheduler_weight: int = Form(1),
     is_admin: Optional[str] = Form(None),
     is_auditor: Optional[str] = Form(None),
@@ -3864,12 +4024,15 @@ async def edit_group(
         return RedirectResponse(url="/dashboard", status_code=302)
 
     try:
+        group_rpm = parse_rpm_field(rpm_limit)
+        previous = await crud.get_group_by_id(db, group_id)
+        previous_rpm = previous.rpm_limit if previous else None
         await crud.update_group(
             db, group_id,
             display_name=display_name,
             description=description if description else None,
             token_budget=token_budget,
-            rpm_limit=rpm_limit,
+            rpm_limit=group_rpm,
             scheduler_weight=scheduler_weight,
             is_admin=(is_admin == "on"),
             is_auditor=(is_auditor == "on"),
@@ -3879,7 +4042,8 @@ async def edit_group(
         await crud.log_admin_action(
             db, user_id=user_id, action="group.edit",
             entity_type="group", entity_id=str(group_id),
-            after_value={"display_name": display_name, "token_budget": token_budget},
+            before_value={"rpm_limit": previous_rpm},
+            after_value={"display_name": display_name, "token_budget": token_budget, "rpm_limit": group_rpm},
             ip_address=get_client_ip(request),
         )
         await db.commit()
@@ -4111,10 +4275,13 @@ async def admin_user_detail(
     monthly_usage = await crud.get_user_monthly_usage(db, user_id)
     groups = await crud.get_all_groups(db)
     recent_ips = await crud.get_user_recent_ips(db, user_id, days=90)
+    rpm_settings = await load_rpm_settings(db)
+    effective_rpm, rpm_source = aggregate_rpm(stats["user"], stats.get("quota"), rpm_settings)
+    inherited_rpm, _ = aggregate_rpm(stats["user"], None, rpm_settings)
 
     masq = await _admin_masquerade_context(request, admin_user, db)
     return templates.TemplateResponse(
-        "admin/user_detail.html",
+        request, "admin/user_detail.html",
         {
             "request": request,
             "user": admin_user,
@@ -4127,6 +4294,9 @@ async def admin_user_detail(
             # whose override had capped them at 10 tokens.
             "effective_budget": effective_token_budget(stats["user"], stats.get("quota")),
             "budget_source": budget_source(stats["user"], stats.get("quota")),
+            "effective_rpm": effective_rpm,
+            "rpm_source": rpm_source,
+            "inherited_rpm": inherited_rpm,
             "monthly_usage": monthly_usage,
             "groups": groups,
             "recent_ips": recent_ips,
@@ -4145,7 +4315,7 @@ async def edit_user(
     college: Optional[str] = Form(None),
     department: Optional[str] = Form(None),
     intended_use: Optional[str] = Form(None),
-    rpm_limit: Optional[int] = Form(None),
+    rpm_limit_override: Optional[str] = Form(None),
     weight_override: Optional[str] = Form(None),
     token_budget_override: Optional[str] = Form(None),
     db: AsyncSession = Depends(get_async_db),
@@ -4160,6 +4330,12 @@ async def edit_user(
         return RedirectResponse(url="/dashboard", status_code=302)
 
     try:
+        # Blank inherits the group's limit, whichever group that is. Parsed
+        # before anything is changed: a redirect still commits what was.
+        rpm_override = parse_rpm_field(rpm_limit_override)
+        target = await crud.get_user_by_id(db, user_id)
+        previous_group_id = target.group_id if target else None
+
         # Update user fields
         await crud.update_user(
             db, user_id,
@@ -4173,9 +4349,9 @@ async def edit_user(
         # Update quota if provided
         quota = await crud.get_user_quota(db, user_id)
         previous_override = quota.token_budget_override if quota else None
+        previous_rpm = quota.rpm_limit_override if quota else None
         if quota:
-            if rpm_limit is not None:
-                quota.rpm_limit = rpm_limit
+            quota.rpm_limit_override = rpm_override
             quota.weight_override = int(weight_override) if weight_override and weight_override.strip() else None
             # Blank inherits the group budget (NULL), 0 is unlimited, else the
             # budget in tokens. Validated loudly: a bad value redirects with
@@ -4186,9 +4362,14 @@ async def edit_user(
         await crud.log_admin_action(
             db, user_id=session_user_id, action="user.edit",
             entity_type="user", entity_id=str(user_id),
-            before_value={"token_budget_override": previous_override},
+            before_value={
+                "group_id": previous_group_id,
+                "rpm_limit_override": previous_rpm,
+                "token_budget_override": previous_override,
+            },
             after_value={
                 "group_id": group_id, "full_name": full_name,
+                "rpm_limit_override": quota.rpm_limit_override if quota else None,
                 "token_budget_override": quota.token_budget_override if quota else None,
             },
             ip_address=get_client_ip(request),
@@ -4257,7 +4438,7 @@ async def create_local_user(
         # Created in MindRouter by an administrator: a MindRouter account, not
         # one that exists only through an app (bulk-email audiences, migration 088).
         new_user.last_direct_login_at = datetime.now(timezone.utc)
-        await crud.create_quota(db, user_id=new_user.id, rpm_limit=group.rpm_limit)
+        await crud.create_quota(db, user_id=new_user.id)
         await crud.log_admin_action(
             db, user_id=session_user_id, action="user.create",
             entity_type="user", entity_id=str(new_user.id),
@@ -4403,7 +4584,7 @@ async def admin_api_keys(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/api_keys.html",
+        request, "admin/api_keys.html",
         {
             "request": request,
             "user": user,
@@ -4636,7 +4817,7 @@ async def admin_conversations(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/conversations.html",
+        request, "admin/conversations.html",
         {
             "request": request,
             "user": user,
@@ -4856,7 +5037,7 @@ async def admin_chat_config(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/chat_config.html",
+        request, "admin/chat_config.html",
         {
             "request": request,
             "user": user,
@@ -5117,7 +5298,7 @@ async def admin_voice_config(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/voice_config.html",
+        request, "admin/voice_config.html",
         {
             "request": request,
             "user": user,
@@ -5230,7 +5411,6 @@ async def admin_voice_config_post(
 # ---------------------------------------------------------------------------
 
 
-@dashboard_router.get("/admin/ocr-config")
 def _ocr_model_choices(all_models, aliases):
     """Names offered as the OCR default: every multimodal model, plus each
     alias whose target is one. Returns (sorted names, {alias: target})."""
@@ -5239,6 +5419,10 @@ def _ocr_model_choices(all_models, aliases):
     return sorted(names | set(alias_map)), alias_map
 
 
+# The route decorator belongs here, on the page handler. From 2026-09-23 it
+# sat on _ocr_model_choices above, so GET /admin/ocr-config ran that helper
+# and answered 422 (its arguments are not query parameters).
+@dashboard_router.get("/admin/ocr-config")
 async def admin_ocr_config(
     request: Request,
     success: Optional[str] = None,
@@ -5261,13 +5445,18 @@ async def admin_ocr_config(
     aliases = await crud.get_all_model_aliases(db)
     multimodal_models, multimodal_aliases = _ocr_model_choices(all_models, aliases)
 
+    # Office documents need LibreOffice, optional at install time; show
+    # which this installation has, since the API refuses them without it.
+    from backend.app.services.ocr import libreoffice_path
+
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/ocr_config.html",
+        request, "admin/ocr_config.html",
         {
             "request": request,
             "user": user,
             **masq,
+            "libreoffice_path": libreoffice_path(),
             "multimodal_models": multimodal_models,
             "multimodal_aliases": multimodal_aliases,
             "enabled": await crud.get_config_json(db, "ocr.enabled", True),
@@ -5481,7 +5670,7 @@ async def admin_images_config(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/images_config.html",
+        request, "admin/images_config.html",
         {
             "request": request,
             "user": user,
@@ -5790,7 +5979,7 @@ async def admin_video_config(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/video_config.html",
+        request, "admin/video_config.html",
         {
             "request": request,
             "user": user,
@@ -5989,7 +6178,7 @@ async def admin_mesh_config(
     }
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/mesh_config.html",
+        request, "admin/mesh_config.html",
         {
             "request": request,
             "user": user,
@@ -6287,7 +6476,7 @@ async def admin_settings(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/settings.html",
+        request, "admin/settings.html",
         {
             "request": request,
             "user": user,
@@ -6494,13 +6683,10 @@ async def admin_settings_post(
                 url="/admin/settings?error=" + quote_plus("Sampling policy: " + "; ".join(errors)[:300]),
                 status_code=302,
             )
-        value = {
-            name: {k: v for k, v in (("min_temperature", pol.min_temperature), ("max_tokens", pol.max_tokens)) if v is not None}
-            for name, pol in policies.items()
-        }
+        value = {name: pol.to_config() for name, pol in policies.items()}
         await crud.set_config(
             db, _SAMPLING_KEY, value,
-            description="Per-model sampling floor (min_temperature) and max_tokens cap applied at the gateway",
+            description="Per-model sampling defaults (temperature, top_p), floor (min_temperature) and max_tokens cap applied at the gateway",
         )
         await crud.log_admin_action(
             db, user_id=user_id, action="settings.set_sampling_policies",
@@ -6841,7 +7027,7 @@ async def admin_branding(
     brand = await branding_service.load_branding(db)
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/branding.html",
+        request, "admin/branding.html",
         {
             "request": request,
             "user": user,
@@ -7078,7 +7264,7 @@ async def admin_retention(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/retention.html",
+        request, "admin/retention.html",
         {
             "request": request,
             "user": user,
@@ -7280,7 +7466,7 @@ async def admin_backup(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/backup.html",
+        request, "admin/backup.html",
         {
             "request": request,
             "user": user,
@@ -7357,7 +7543,7 @@ async def admin_backup_restore(
 
     if not backup_file or not hasattr(backup_file, "read"):
         return templates.TemplateResponse(
-            "admin/backup.html",
+            request, "admin/backup.html",
             {
                 "request": request,
                 "user": user,
@@ -7372,7 +7558,7 @@ async def admin_backup_restore(
         data = json.loads(contents)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         return templates.TemplateResponse(
-            "admin/backup.html",
+            request, "admin/backup.html",
             {
                 "request": request,
                 "user": user,
@@ -7384,7 +7570,7 @@ async def admin_backup_restore(
 
     if "metadata" not in data:
         return templates.TemplateResponse(
-            "admin/backup.html",
+            request, "admin/backup.html",
             {
                 "request": request,
                 "user": user,
@@ -7405,7 +7591,7 @@ async def admin_backup_restore(
         await db.commit()
     except crud.RedactedBackupError as exc:
         return templates.TemplateResponse(
-            "admin/backup.html",
+            request, "admin/backup.html",
             {
                 "request": request,
                 "user": user,
@@ -7420,7 +7606,7 @@ async def admin_backup_restore(
         # hashes — into the page.
         logger.exception("backup_restore_failed")
         return templates.TemplateResponse(
-            "admin/backup.html",
+            request, "admin/backup.html",
             {
                 "request": request,
                 "user": user,
@@ -7432,7 +7618,7 @@ async def admin_backup_restore(
 
     total_inserted = sum(v["inserted"] for v in summary.values())
     return templates.TemplateResponse(
-        "admin/backup.html",
+        request, "admin/backup.html",
         {
             "request": request,
             "user": user,
@@ -7459,7 +7645,7 @@ async def admin_queue(
         return RedirectResponse(url="/dashboard", status_code=302)
 
     return templates.TemplateResponse(
-        "admin/queue.html",
+        request, "admin/queue.html",
         {"request": request, "user": user},
     )
 
@@ -7505,7 +7691,7 @@ async def admin_search_config(
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
-        "admin/search_config.html",
+        request, "admin/search_config.html",
         {
             "request": request,
             "user": user,
@@ -7653,7 +7839,7 @@ async def admin_search_config_post(
 
         masq = await _admin_masquerade_context(request, user, db)
         return templates.TemplateResponse(
-            "admin/search_config.html",
+            request, "admin/search_config.html",
             {
                 "request": request,
                 "user": user,

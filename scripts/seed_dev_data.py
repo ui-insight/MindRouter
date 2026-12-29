@@ -126,7 +126,7 @@ async def seed_users():
                     group_id=group.id,
                 )
                 print(f"Created user: {user.username} (group: {group.display_name})")
-                await crud.create_quota(db=db, user_id=user.id, rpm_limit=group.rpm_limit)
+                await crud.create_quota(db=db, user_id=user.id)
                 print(f"  Created quota: {group.token_budget} tokens")
 
             # Accept a supplied key (ADMIN_API_KEY) or mint one.

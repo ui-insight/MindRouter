@@ -127,8 +127,17 @@
                                     <h6>Quota Overrides</h6>
                                     <div class="row">
                                         <div class="col-md-6 mb-3">
-                                            <label for="rpm_limit" class="form-label">RPM Limit</label>
-                                            <input type="number" class="form-control" id="rpm_limit" name="rpm_limit" value="{{ stats.quota.rpm_limit }}">
+                                            <label for="rpm_limit_override" class="form-label">Aggregate RPM Limit Override</label>
+                                            <input type="number" class="form-control" id="rpm_limit_override" name="rpm_limit_override" min="0" step="1"
+                                                   value="{{ stats.quota.rpm_limit_override if stats.quota.rpm_limit_override is not none else '' }}"
+                                                   placeholder="blank = inherit group limit" aria-describedby="rpm_limit_help">
+                                            <div id="rpm_limit_help" class="form-text">
+                                                Requests per minute to all models together. Blank follows the group, also after a group change ({% if inherited_rpm == 0 %}no limit{% else %}{{ "{:,}".format(inherited_rpm) }}/min{% endif %} now);
+                                                <code>0</code> means no limit. Currently in effect:
+                                                <strong>{% if effective_rpm == 0 %}no limit{% else %}{{ "{:,}".format(effective_rpm) }}/min{% endif %}</strong>
+                                                ({{ {"user": "per-user override", "group": "group", "default": "MindRouter default"}[rpm_source] }}).
+                                                A model&rsquo;s own limit applies on top.
+                                            </div>
                                         </div>
                                         <div class="col-md-6 mb-3">
                                             <label for="weight_override" class="form-label">Weight Override</label>

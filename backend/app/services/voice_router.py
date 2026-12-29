@@ -2,7 +2,7 @@
 #
 # mindrouter - LLM Inference Translator and Load Balancer
 #
-# voice_router.py: Pick a TTS/STT service for one request
+# voice_router.py: Pick a TTS/STT service to ask for its voices
 #
 # Prefers a registered backend (health-checked, circuit-broken
 # and load-balanced like every other modality) and falls back to
@@ -26,6 +26,9 @@ embeddings, rerank, image and video which are all registry-routed.
 This module is the seam. Callers ask for a target; whether that target came
 from the registry or the legacy config key is an implementation detail, so
 voice services can be migrated one at a time with no flag day.
+
+Since 2.9.139 only the list of voices (/api/tts-voices) asks here: speech
+requests go through the scheduler (services/speech.py).
 """
 
 import random

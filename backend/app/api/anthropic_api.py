@@ -126,9 +126,11 @@ async def messages(
 
     # Handle streaming vs non-streaming
     if canonical.stream:
+        # Check before the 200 goes out: the generator runs too late for a 429.
+        await service._check_quota(user, api_key, model=canonical.model)
         return StreamingResponse(
             _stream_anthropic_events(
-                service.stream_chat_completion(canonical, user, api_key, request),
+                service.stream_chat_completion(canonical, user, api_key, request, skip_quota_check=True),
                 request_id,
                 model,
             ),
@@ -373,4 +375,7 @@ async def anthropic_models(
 ):
     """Serve model list at the Anthropic base path for CoWork compatibility."""
     from backend.app.api.models_api import list_models
-    return await list_models(request=request, db=db, auth=auth)
+    models = await list_models(request=request, db=db, auth=auth)
+    for model in getattr(models, "data", ()):
+        model.type = "model"  # what this field says in Anthropic's list
+    return models

@@ -270,7 +270,7 @@ def mock_quota():
     quota.tokens_used = 0
     quota.budget_period_start = datetime.now(timezone.utc)
     quota.budget_period_days = 30
-    quota.rpm_limit = 60
+    quota.rpm_limit_override = None
     quota.weight_override = None
 
     return quota

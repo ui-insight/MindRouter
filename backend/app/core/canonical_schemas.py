@@ -561,6 +561,12 @@ class CanonicalModelInfo(BaseModel):
     created: int
     owned_by: str = "mindrouter"
 
+    # What kind of model this is (api/models_api.py TYPES: chat, embedding,
+    # reranking, tts, stt, image, video, mesh, decision, extract) and the
+    # endpoint that uses it.
+    type: str = "chat"
+    endpoint: Optional[str] = None
+
     # Extended info
     capabilities: Optional[Dict[str, bool]] = None  # vision, embeddings, structured_output
     backends: Optional[List[str]] = None  # List of backend names
@@ -575,6 +581,11 @@ class CanonicalModelInfo(BaseModel):
     # Reasoning controls this model understands (core/reasoning.py
     # ReasoningProfile.describe): toggleable, native levels, default level.
     reasoning: Optional[Dict[str, Any]] = None
+
+    # Gateway sampling for this model (core/sampling_policy.py
+    # SamplingPolicy.describe): default_temperature, default_top_p,
+    # min_temperature, max_tokens; None = the model server decides.
+    sampling: Optional[Dict[str, Any]] = None
 
     # Alias info
     is_alias: Optional[bool] = None

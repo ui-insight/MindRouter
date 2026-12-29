@@ -184,7 +184,7 @@ async def find_or_create_sso_user(
     user.last_direct_login_at = user.last_login_at
     await db.flush()
 
-    await crud.create_quota(db=db, user_id=user.id, rpm_limit=group.rpm_limit)
+    await crud.create_quota(db=db, user_id=user.id)
 
     logger.info(
         "sso_user_provisioned",

@@ -245,7 +245,6 @@ def test_negative_grant_is_refused():
 def test_missing_quota_row_is_created_rather_than_dropping_the_grant():
     body = _crud_fn_src()
     assert "create_quota(" in body
-    assert "rpm_limit=" in body
 
 
 def test_grant_is_replacement_not_addition():

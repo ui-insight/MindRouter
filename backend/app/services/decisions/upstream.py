@@ -25,12 +25,17 @@ Which caller-facing model name goes where is the admin setting
 
 ``model`` is the name sent upstream (``null`` omits it, which lets Laya's
 router pick a checkpoint by language); ``api_key`` is the upstream's bearer
-token, if it requires one.
+token, if it requires one. ``replicas`` lists more copies of the same model,
+each ``{"url": ..., "api_key": ...}``; everything else (model, timeout,
+images) is shared.
 
 An upstream may also be registered as a backend with engine ``decision`` and
 the same URL (Clef is): it is then health-polled, has a circuit breaker and is
-skipped while down (``registry.decision_server_state``). An unregistered
-upstream is dialed blind and answers 502 on every request until fixed.
+skipped while down (``registry.decision_server_state``). Registered copies are
+scheduled like LLM backends (core/scheduler/upstream_dispatch.py): fair share,
+the least busy healthy copy, each copy's ``max_concurrent``, and failover to
+another copy. A model with no usable registered copy is dialed blind at its
+first unregistered address, as before, and answers 502 until fixed.
 
 The reply is not trusted: every answer is checked against the question that
 was asked and reduced to TypeSafe's fields before it reaches the caller, so a
@@ -39,9 +44,10 @@ client never sees a shape its SDK would reject.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -61,8 +67,11 @@ SCORE_SEMANTICS_UPSTREAM = "upstream_model_probability"
 MAX_PLAUSIBLE_TOKENS = 2_000_000
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/\-]{0,99}$")
+_URL_RE = re.compile(r"^https?://[^\s/]+")
 _DEFAULT_TIMEOUT = 30.0
 _MAX_TIMEOUT = 120.0
+# Copies of one model a setting entry may list besides its own url.
+MAX_REPLICAS = 16
 
 
 @dataclass(frozen=True)
@@ -73,6 +82,50 @@ class Upstream:
     model: str | None = None  # sent upstream as ``model``; None omits the field
     timeout: float = _DEFAULT_TIMEOUT
     images: bool = False      # the upstream accepts the ``images`` extension (Clef does; Laya does not)
+    # More copies of the same model: ((url, api_key), ...). Kept out of repr: they carry keys.
+    replicas: tuple = field(default=(), repr=False)
+
+    @property
+    def servers(self) -> tuple:
+        """Every copy of the model as (url, api_key), its own url first."""
+        return ((self.url, self.api_key), *self.replicas)
+
+
+def _same_server(url: str) -> str:
+    from backend.app.core.telemetry.registry import normalize_server_url
+
+    return normalize_server_url(url)
+
+
+def parse_replicas(name: str, raw: Any, primary_url: str) -> tuple[tuple | None, str | None]:
+    """Validate an entry's ``replicas``: a list of ``{"url", "api_key"}``, none
+    of them the entry's own url or each other. Returns (replicas, problem)."""
+    if raw is None:
+        return (), None
+    if not isinstance(raw, list):
+        return None, f"{name}: 'replicas' must be a list of objects with a 'url'"
+    if len(raw) > MAX_REPLICAS:
+        return None, f"{name}: at most {MAX_REPLICAS} replicas"
+    seen = {_same_server(primary_url)}
+    out = []
+    for i, replica in enumerate(raw):
+        where = f"{name}: replica {i + 1}"
+        if not isinstance(replica, dict):
+            return None, f"{where} must be an object with a 'url'"
+        unknown = set(replica) - {"url", "api_key"}
+        if unknown:
+            return None, f"{where} has unknown keys {sorted(unknown)} (a replica takes only url and api_key)"
+        url, api_key = replica.get("url"), replica.get("api_key")
+        if not isinstance(url, str) or not _URL_RE.match(url):
+            return None, f"{where}: 'url' must be an http(s) URL"
+        if api_key is not None and (not isinstance(api_key, str) or not api_key.strip()):
+            return None, f"{where}: 'api_key' must be a non-empty string or null"
+        same = _same_server(url)
+        if same in seen:
+            return None, f"{where}: {url} is already listed for this model"
+        seen.add(same)
+        out.append((url.rstrip("/"), api_key))
+    return tuple(out), None
 
 
 def parse_upstreams(raw: Any) -> tuple[dict[str, Upstream], list[str]]:
@@ -91,12 +144,12 @@ def parse_upstreams(raw: Any) -> tuple[dict[str, Upstream], list[str]]:
         if not isinstance(spec, dict):
             problems.append(f"{name}: must be an object with a 'url'")
             continue
-        unknown = set(spec) - {"url", "api_key", "model", "timeout", "images"}
+        unknown = set(spec) - {"url", "api_key", "model", "timeout", "images", "replicas"}
         if unknown:
             problems.append(f"{name}: unknown keys {sorted(unknown)}")
             continue
         url = spec.get("url")
-        if not isinstance(url, str) or not re.match(r"^https?://[^\s/]+", url):
+        if not isinstance(url, str) or not _URL_RE.match(url):
             problems.append(f"{name}: 'url' must be an http(s) URL")
             continue
         api_key, model, timeout = spec.get("api_key"), spec.get("model"), spec.get("timeout", _DEFAULT_TIMEOUT)
@@ -113,8 +166,12 @@ def parse_upstreams(raw: Any) -> tuple[dict[str, Upstream], list[str]]:
         if not isinstance(accepts_images, bool):
             problems.append(f"{name}: 'images' must be true or false")
             continue
+        replicas, problem = parse_replicas(name, spec.get("replicas"), url)
+        if problem:
+            problems.append(problem)
+            continue
         out[name] = Upstream(name=name, url=url.rstrip("/"), api_key=api_key, model=model, timeout=float(timeout),
-                             images=accepts_images)
+                             images=accepts_images, replicas=replicas)
     return out, problems
 
 
@@ -123,32 +180,72 @@ def parse_upstreams(raw: Any) -> tuple[dict[str, Upstream], list[str]]:
 KEY_PLACEHOLDER = "(stored)"
 
 
+def _mask_one(spec: Any) -> Any:
+    return {**spec, "api_key": KEY_PLACEHOLDER} if isinstance(spec, dict) and spec.get("api_key") else spec
+
+
 def mask_keys(raw: Any) -> Any:
-    """The upstreams setting with every api_key replaced by a placeholder, for
-    display. A bearer token is never rendered back into a page."""
+    """The upstreams setting with every api_key (replicas' too) replaced by a
+    placeholder, for display. A bearer token is never rendered back into a page."""
     if not isinstance(raw, dict):
         return raw
-    return {
-        name: ({**spec, "api_key": KEY_PLACEHOLDER} if isinstance(spec, dict) and spec.get("api_key") else spec)
-        for name, spec in raw.items()
-    }
+    out = {}
+    for name, spec in raw.items():
+        spec = _mask_one(spec)
+        if isinstance(spec, dict) and isinstance(spec.get("replicas"), list):
+            spec = {**spec, "replicas": [_mask_one(r) for r in spec["replicas"]]}
+        out[name] = spec
+    return out
+
+
+def _stored_keys_by_server(previous: Any) -> dict[str, str]:
+    """The stored keys of one entry, by normalized server url (its own and its replicas')."""
+    keys: dict[str, str] = {}
+    if not isinstance(previous, dict):
+        return keys
+    for server in [previous, *(previous.get("replicas") or [] if isinstance(previous.get("replicas"), list) else [])]:
+        if isinstance(server, dict) and isinstance(server.get("url"), str) and server.get("api_key"):
+            keys[_same_server(server["url"])] = server["api_key"]
+    return keys
 
 
 def restore_keys(submitted: Any, stored: Any) -> tuple[Any, list[str]]:
     """Replace placeholders in a submitted setting with the stored keys.
-    Returns (value, problems); a placeholder with no stored key is a problem."""
+    Returns (value, problems); a placeholder with no stored key is a problem.
+
+    An entry's own key is the one stored for that name. A replica's is the one
+    stored for the same server url under that name (its own url or a replica's),
+    so reordering replicas, or promoting one to the entry's url, keeps its key."""
     if not isinstance(submitted, dict):
         return submitted, []
     stored = stored if isinstance(stored, dict) else {}
     out, problems = {}, []
     for name, spec in submitted.items():
+        previous = stored.get(name)
         if isinstance(spec, dict) and spec.get("api_key") == KEY_PLACEHOLDER:
-            previous = stored.get(name)
             key = previous.get("api_key") if isinstance(previous, dict) else None
             if not key:
                 problems.append(f"{name}: no stored api_key to keep; enter the key")
                 continue
             spec = {**spec, "api_key": key}
+        if isinstance(spec, dict) and isinstance(spec.get("replicas"), list):
+            by_server = None
+            replicas, broken = [], False
+            for i, replica in enumerate(spec["replicas"]):
+                if isinstance(replica, dict) and replica.get("api_key") == KEY_PLACEHOLDER:
+                    if by_server is None:
+                        by_server = _stored_keys_by_server(previous)
+                    url = replica.get("url")
+                    key = by_server.get(_same_server(url)) if isinstance(url, str) else None
+                    if not key:
+                        problems.append(f"{name}: replica {i + 1} has no stored api_key to keep; enter the key")
+                        broken = True
+                        break
+                    replica = {**replica, "api_key": key}
+                replicas.append(replica)
+            if broken:
+                continue
+            spec = {**spec, "replicas": replicas}
         out[name] = spec
     return out, problems
 
@@ -178,9 +275,13 @@ class SystemOneUpstreamBackend:
         return current[1]
 
     async def answer(
-        self, upstream: Upstream, state: Any, questions: dict[str, Any], *, concurrency: int = 4,
+        self, upstream: Upstream, state: Any, questions: dict[str, Any], *, concurrency: int | None = 4,
         images: list[str] | None = None,
     ) -> UpstreamAnswer:
+        """Forward one request to ``upstream.url``. ``concurrency`` bounds the
+        calls this process sends that model at once; None means the caller
+        already holds a scheduler slot on this server (upstream_dispatch.py),
+        whose fleet-wide ``max_concurrent`` is the limit instead."""
         # Only TypeSafe's question fields go upstream. Anything else a caller
         # put on a question is not sent under MindRouter's credential.
         questions = {
@@ -199,8 +300,9 @@ class SystemOneUpstreamBackend:
         verify = bool(getattr(get_settings(), "internal_tls_verify", True))
         timeout = httpx.Timeout(connect=10.0, read=upstream.timeout, write=10.0, pool=10.0)
 
+        gate = contextlib.nullcontext() if concurrency is None else self._gate(upstream.name, concurrency)
         try:
-            async with self._gate(upstream.name, concurrency), httpx.AsyncClient(timeout=timeout, verify=verify) as client:
+            async with gate, httpx.AsyncClient(timeout=timeout, verify=verify) as client:
                 resp = await client.post(f"{upstream.url}/v1/systemone", json=payload, headers=headers)
         except httpx.HTTPError as e:
             logger.warning("decision_upstream_unreachable", upstream=upstream.name, error=str(e)[:200])

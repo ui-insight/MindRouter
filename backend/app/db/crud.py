@@ -27,6 +27,7 @@ from sqlalchemy.orm import selectinload
 
 from backend.app.db.models import (
     MODELLESS_ENGINES,
+    SERVICE_MODALITIES,
     AdminAuditLog,
     ApiKey,
     App,
@@ -103,7 +104,7 @@ async def create_group(
     display_name: str,
     description: Optional[str] = None,
     token_budget: int = 100000,
-    rpm_limit: int = 30,
+    rpm_limit: Optional[int] = None,
     scheduler_weight: int = 1,
     is_admin: bool = False,
     is_auditor: bool = False,
@@ -167,18 +168,6 @@ async def update_group(db: AsyncSession, group_id: int, **kwargs) -> Optional[Gr
         if hasattr(group, key):
             setattr(group, key, value)
     await db.flush()
-
-    # Propagate quota-related fields to existing user quotas
-    quota_fields = {}
-    if "rpm_limit" in kwargs:
-        quota_fields["rpm_limit"] = kwargs["rpm_limit"]
-    if quota_fields:
-        user_ids = select(User.id).where(User.group_id == group_id)
-        await db.execute(
-            update(Quota).where(Quota.user_id.in_(user_ids)).values(**quota_fields)
-        )
-        await db.flush()
-
     return group
 
 
@@ -1353,16 +1342,13 @@ async def get_user_quota(db: AsyncSession, user_id: int) -> Optional[Quota]:
     return result.scalar_one_or_none()
 
 
-async def create_quota(
-    db: AsyncSession,
-    user_id: int,
-    rpm_limit: int,
-) -> Quota:
-    """Create quota for a user and initialise Redis counter to 0."""
-    quota = Quota(
-        user_id=user_id,
-        rpm_limit=rpm_limit,
-    )
+async def create_quota(db: AsyncSession, user_id: int) -> Quota:
+    """Create quota for a user and initialise Redis counter to 0.
+
+    Token budget and RPM limit are left unset: both are inherited from the
+    group when a request arrives (core/quota_budget.py, core/rpm_limits.py).
+    """
+    quota = Quota(user_id=user_id)
     db.add(quota)
     await db.flush()
 
@@ -1679,6 +1665,15 @@ async def get_extract_servers(db: AsyncSession) -> list:
     return [(row[0], row[1], row[2]) for row in result.all()]
 
 
+async def get_servers_with_models(db: AsyncSession, engine: BackendEngine) -> list:
+    """(id, url, status, model names) of every backend with this engine, for
+    speech requests, which look for a server that has their model."""
+    result = await db.execute(
+        select(Backend).where(Backend.engine == engine).order_by(Backend.id).options(selectinload(Backend.models))
+    )
+    return [(b.id, b.url, b.status, [m.name for m in b.models]) for b in result.scalars().all()]
+
+
 async def create_backend(
     db: AsyncSession,
     name: str,
@@ -1947,12 +1942,32 @@ async def get_models_for_backend(db: AsyncSession, backend_id: int) -> List[Mode
     return list(result.scalars().all())
 
 
+def _of_kind(modality: Optional[Modality]):
+    """Condition on Model: this modality, or with None any model a text request
+    can use. Without it a chat request naming a speech or image model would be
+    routed to that server. An unknown modality counts as text."""
+    if modality is not None:
+        return Model.modality == modality
+    return or_(Model.modality.is_(None), Model.modality.notin_(SERVICE_MODALITIES))
+
+
+async def get_model_kind(db: AsyncSession, model_name: str) -> Optional[Modality]:
+    """The modality of a model by name, whatever its backends' health."""
+    result = await db.execute(
+        select(Model.modality)
+        .join(Backend, Model.backend_id == Backend.id)
+        .where(and_(Model.name == model_name, Backend.engine.notin_(MODELLESS_ENGINES)))
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
 async def get_backends_with_model(
     db: AsyncSession,
     model_name: str,
     modality: Optional[Modality] = None,
 ) -> List[Backend]:
-    """Get backends that have a specific model."""
+    """Get backends that have a specific model (of this kind, see _of_kind)."""
     query = (
         select(Backend)
         .join(Model)
@@ -1963,11 +1978,10 @@ async def get_backends_with_model(
                 # Model-less engines (DLP, decision servers) serve no chat inference and
                 # must never be routable, even if a stale Model row survives an engine change.
                 Backend.engine.notin_(MODELLESS_ENGINES),
+                _of_kind(modality),
             )
         )
     )
-    if modality:
-        query = query.where(Model.modality == modality)
     result = await db.execute(query.options(selectinload(Backend.models)))
     return list(result.scalars().all())
 
@@ -1984,16 +1998,14 @@ async def get_model_backend_statuses(
     a model whose backends may come back (wait briefly) from one an admin
     took out of service (answer at once).
     """
-    conditions = [
-        Model.name == model_name,
-        Backend.engine.notin_(MODELLESS_ENGINES),
-    ]
-    if modality:
-        conditions.append(Model.modality == modality)
     result = await db.execute(
         select(Backend.status)
         .join(Model, Model.backend_id == Backend.id)
-        .where(and_(*conditions))
+        .where(and_(
+            Model.name == model_name,
+            Backend.engine.notin_(MODELLESS_ENGINES),
+            _of_kind(modality),
+        ))
         .distinct()
     )
     return {status for (status,) in result.all()}
@@ -2066,8 +2078,9 @@ async def get_mesh_model_backends(db: AsyncSession) -> Dict[str, List[int]]:
     return out
 
 
-async def model_is_configured(db: AsyncSession, model_name: str) -> bool:
-    """Is this model known to the fleet at all, regardless of backend health?
+async def model_is_configured(db: AsyncSession, model_name: str, modality: Optional[Modality] = None) -> bool:
+    """Is this model (of this kind, see _of_kind) known to the fleet at all,
+    regardless of backend health?
 
     ``get_backends_with_model`` filters on ``BackendStatus.HEALTHY``, so it
     answers "can I route to this right now" — not "does this model exist".
@@ -2084,6 +2097,7 @@ async def model_is_configured(db: AsyncSession, model_name: str) -> bool:
                 # Mirror the routable-model filter: model-less engines serve no
                 # inference, so a stale Model row there is not "configured".
                 Backend.engine.notin_(MODELLESS_ENGINES),
+                _of_kind(modality),
             )
         )
         .limit(1)
@@ -2112,8 +2126,12 @@ async def upsert_model(
     feed_forward_length: Optional[int] = None,
     parent_model: Optional[str] = None,
     model_max_context: Optional[int] = None,
+    fallback_context_length: Optional[int] = None,
 ) -> Model:
     """Create or update a model record.
+
+    ``context_length=None`` means discovery could not tell: a saved value is
+    kept, and ``fallback_context_length`` is used only when there is none.
 
     Uses SELECT FOR UPDATE to prevent race conditions where concurrent
     discovery cycles could create duplicate rows for the same
@@ -2164,7 +2182,12 @@ async def upsert_model(
         # IMAGE_GENERATION that discovery heuristics don't detect.
         if modality != Modality.CHAT or model.modality == Modality.CHAT:
             model.modality = modality
-        model.context_length = model.context_length_override if model.context_length_override is not None else (context_length if context_length is not None else model.context_length)
+        if model.context_length_override is not None:
+            model.context_length = model.context_length_override
+        elif context_length is not None:
+            model.context_length = context_length
+        elif model.context_length is None:
+            model.context_length = fallback_context_length
         model.model_max_context = model_max_context if model_max_context is not None else model.model_max_context
         model.supports_multimodal = effective_multimodal
         model.supports_thinking = effective_thinking
@@ -2199,7 +2222,9 @@ async def upsert_model(
             name=name,
             modality=modality,
             reasoning_history_override=sibling_rh.scalar_one_or_none(),
-            context_length=context_length,
+            context_length=(
+                context_length if context_length is not None else fallback_context_length
+            ),
             model_max_context=model_max_context,
             supports_multimodal=effective_multimodal,
             supports_thinking=effective_thinking,
@@ -3277,11 +3302,8 @@ async def review_quota_request(
         quota = await get_user_quota(db, quota_request.user_id)
         if quota is None:
             # No quota row yet. Create one rather than dropping the grant —
-            # losing it silently is the bug this function exists to fix. RPM
-            # comes from the user's group, matching every other creation site.
-            _u = await get_user_by_id(db, quota_request.user_id)
-            _rpm = _u.group.rpm_limit if (_u and _u.group) else 30
-            quota = await create_quota(db, user_id=quota_request.user_id, rpm_limit=_rpm)
+            # losing it silently is the bug this function exists to fix.
+            quota = await create_quota(db, user_id=quota_request.user_id)
         quota.token_budget_override = int(amount)
 
     await db.flush()
@@ -4042,6 +4064,39 @@ async def set_config(
     await db.flush()
 
 
+async def set_model_rpm_limit(db: AsyncSession, model_name: str, limit: Optional[int]) -> Optional[int]:
+    """Set one model's requests-per-minute limit (None removes it) and return
+    the limit it had. See core/rpm_limits.py for what the number means.
+
+    The limits share one config value, so it is locked while it is changed:
+    two admins setting different models must not undo each other. The value
+    must come from the locking read itself; a plain read afterwards could
+    still see the transaction's older snapshot.
+    """
+    from backend.app.core.rpm_limits import MODEL_RPM_KEY
+
+    locked = await db.execute(
+        select(AppConfig).where(AppConfig.key == MODEL_RPM_KEY)
+        .with_for_update().execution_options(populate_existing=True)
+    )
+    row = locked.scalar_one_or_none()
+    try:
+        stored = _json.loads(row.value) if row is not None else None
+    except (ValueError, TypeError):
+        stored = None
+    limits = dict(stored) if isinstance(stored, dict) else {}
+    previous = None
+    for name in [n for n in limits if n.casefold() == model_name.casefold()]:
+        previous = limits.pop(name)
+    if limit is not None:
+        limits[model_name] = limit
+    await set_config(
+        db, MODEL_RPM_KEY, limits,
+        description="Requests per minute each person may send to a model, by model name (on top of their aggregate limit)",
+    )
+    return previous
+
+
 # ---------------------------------------------------------------------------
 # Use Agreement helpers
 # ---------------------------------------------------------------------------
@@ -4420,12 +4475,13 @@ async def get_top_active_users(
     )
     users_by_id = {u.id: u for u in user_result.scalars().all()}
 
-    # Top model per user in the window
+    # Top model per user in the window, by tokens like the table itself: read-aloud
+    # on the chat page is one request per sentence, and free.
     model_stmt = (
         select(
             Request.user_id,
             Request.model,
-            func.count(Request.id).label("cnt"),
+            func.coalesce(func.sum(Request.total_tokens), 0).label("cnt"),
         )
         .where(
             and_(
@@ -4649,6 +4705,18 @@ class RedactedBackupError(ValueError):
     """Raised when a restore is attempted from a redacted export."""
 
 
+def _keep_legacy_rpm_limits(data: dict) -> None:
+    """A backup from before 2.9.138 has only the RPM copy on each quota row.
+    Keep it as the person's own limit where it differs from their group's, as
+    migration 098 did for the live rows."""
+    group_rpm = {g.get("id"): g.get("rpm_limit") for g in data.get("groups", [])}
+    group_of = {u.get("id"): u.get("group_id") for u in data.get("users", [])}
+    for row in data.get("quotas", []):
+        group_id = group_of.get(row.get("user_id"))
+        if "rpm_limit_override" not in row and group_id in group_rpm and row.get("rpm_limit") != group_rpm[group_id]:
+            row["rpm_limit_override"] = row.get("rpm_limit")
+
+
 async def import_config_tables(db: AsyncSession, data: dict) -> dict:
     """Import configuration from a backup dict. Returns summary with inserted/skipped counts.
 
@@ -4668,6 +4736,7 @@ async def import_config_tables(db: AsyncSession, data: dict) -> dict:
     from backend.app.services.feature_access import normalize_legacy_image_access
 
     normalize_legacy_image_access(data)
+    _keep_legacy_rpm_limits(data)
 
     summary: dict[str, dict[str, int]] = {}
 

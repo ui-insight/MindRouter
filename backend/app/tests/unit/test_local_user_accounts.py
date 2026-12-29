@@ -134,10 +134,9 @@ def test_create_route_checks_duplicates(routes_src):
     assert "get_user_by_email" in create_src
 
 
-def test_create_route_creates_quota_from_group(routes_src):
+def test_create_route_creates_a_quota_that_follows_the_group(routes_src):
     create_src = routes_src.split('"/admin/users/create"')[1]
-    assert "create_quota" in create_src
-    assert "rpm_limit=group.rpm_limit" in create_src
+    assert "crud.create_quota(db, user_id=new_user.id)" in create_src
 
 
 def test_create_route_audit_logged(routes_src):

@@ -42,6 +42,7 @@ the in-app [`/documentation`](#api-reference) page):
 
 ### Operator / admin guides
 
+- [Installer](installer.md): `./install.sh` installs the production stack, upgrades it to new releases, takes over an install made by hand, changes the hostname, certificate or LibreOffice later, and runs unattended; what it asks, the files it writes, exit codes and troubleshooting
 - [UI branding & theming](branding.md) — rebrand a deployment for one institution: organization name, logos (navbar / footer / login), favicon, and accessible light/dark accent colors, from Admin → Branding
 - [Single sign-on configuration](sso-configuration.md) — step-by-step IdP setup for the four SSO providers (Azure AD / Entra ID, Google, generic OIDC including InCommon via CILogon, and native SAML 2.0), plus JIT provisioning and security notes
 - [Registered applications](registered-apps.md) — let a first-party app (e.g. VandalChat) exchange its users' Entra `id_token`s for their own MindRouter keys, so its users get per-user quota, telemetry and fair share without ever signing in here. No Entra administrator involvement required
@@ -55,8 +56,9 @@ MindRouter sits between API consumers and GPU inference servers, providing:
 - **Unified API Gateway** -- OpenAI-compatible `/v1/*`, Ollama-compatible `/api/*`, and Anthropic-compatible `/anthropic/v1/*` endpoints, all backed by the same pool of inference servers.
 - **Cross-Engine Routing** -- A request arriving as OpenAI format can be served by an Ollama backend (and vice versa). The translation layer handles all protocol conversion transparently.
 - **Fair-Share Scheduling** -- Weighted Deficit Round Robin (WDRR) ensures equitable GPU access across users with different roles and priorities.
+- **Cache-Aware Backend Selection**: when a model runs on several backends, long conversations and agent sessions stay on the backend that already holds their prompt in its prefix cache, so each new turn prefills only its new tokens instead of the whole conversation. Load balancing still takes over when that backend is down, full or much busier (an admin setting; see "Cache-aware routing" under Scheduling & Fair Share).
 - **Multi-Modal Support** -- Text chat, text completion, embeddings, vision-language models, structured JSON outputs, and tool calling (function calling).
-- **Per-User Quotas** -- Token budgets, requests-per-minute limits, and concurrent request caps, all configurable by group.
+- **Per-User Quotas** -- Token budgets and requests-per-minute limits, inherited from the user's group. The requests-per-minute limit covers all models together; a model can have a limit of its own as well.
 - **Full Audit Logging** -- Every prompt, response, and token count is recorded for compliance and review.
 - **Real-Time GPU Telemetry** -- Per-GPU utilization, memory, temperature, and power metrics via lightweight sidecar agents.
 - **Web Dashboards** -- Public status page, user self-service dashboard, admin control panel, and built-in chat interface.
@@ -113,10 +115,21 @@ For a deep dive into component interactions, data flow, and design decisions, se
 
 ### Prerequisites
 
-- Docker and Docker Compose
-- Python 3.11+ (for local development)
+- **A server install:** a Linux host (Rocky Linux 8 or 10, or Ubuntu 24.04) with Docker Engine and the Compose plugin 2.24 or later, plus git, openssl and curl. Ports 80 and 443 free, and ideally a DNS name and a TLS certificate for the host.
+- **Local development:** Docker with Compose, and Python 3.11+.
 
-### Quickstart with Docker Compose
+### Installing on a server
+
+The production stack (`docker-compose.prod.yml`: nginx with TLS, the app, MariaDB, an archive MariaDB and Redis) can be installed two ways:
+
+- **With the installer (recommended):** `git clone https://github.com/ui-insight/MindRouter.git && cd MindRouter && ./install.sh`. It asks for the hostname, a certificate (or makes a self-signed one), the data directory, the admin password and whether to include LibreOffice, then writes `.env` with new secrets, builds, migrates, creates the first admin and checks the result. Running it again upgrades to a newer release; `--status`, `--reconfigure` and unattended installs (`--non-interactive --answers`) are described in the [installer guide](installer.md).
+- **By hand:** [deploy/DEPLOYMENT.md](../deploy/DEPLOYMENT.md) does the same steps one command at a time, for operators who want to see or change each step, lay out data and secrets their own way, or use a host Apache instead of the stack's nginx. The installer can take over a hand-made install that uses the stack's own nginx, keeping its passwords, settings and directories; the Apache variant edits `docker-compose.prod.yml` and stays manual.
+
+Either way, installing Docker (DEPLOYMENT.md, Step 1) and registering GPU nodes and inference backends afterwards ([Backend Management](#backend-management), DEPLOYMENT.md Step 9) are done by hand. See [Deployment](#deployment) for more.
+
+### Quickstart with Docker Compose (development)
+
+For working on MindRouter itself, `docker-compose.yml` runs the app with development defaults:
 
 ```bash
 # 1. Clone and configure
@@ -151,11 +164,14 @@ env overrides: `ADMIN_PASSWORD` (admin password), `ADMIN_API_KEY` (use a
 supplied key instead of minting one), `MINT_ADMIN_KEY=1` (mint another key for
 an existing admin).
 
-!!! warning "Development credentials — not for production"
+!!! warning "Development credentials: not for production"
     `admin123` is a documented default and must never be left in place on a
-    reachable deployment. Seed production with
-    `ADMIN_PASSWORD='<strong secret>' python scripts/seed_dev_data.py`, then
-    change the password from the dashboard. This first admin is what lets you
+    reachable deployment. In production, `./install.sh` creates the first
+    admin (it asks for the password or generates one, and keeps the API key in
+    a private file). Installing by hand, create it with
+    `python -m backend.app.bootstrap admin`, which asks for the password and
+    prints only the new API key (see [Install-time commands](#install-time-commands)
+    and `deploy/DEPLOYMENT.md`, Step 8). This first admin is what lets you
     reach Admin → Branding, SSO configuration, and node registration.
 
 ### Accessing the Application
@@ -222,7 +238,7 @@ Every API response carries an `X-Request-ID` response header. The body `id` fiel
 
 ### Error Responses
 
-Error response format varies by API style. MindRouter registers **no `HTTPException` handler** (the only handler in `main.py` catches bare `Exception`), so on most endpoints FastAPI's default `{"detail": ...}` wrapper is applied to every error.
+Error response format varies by API style. On most endpoints an error body is `{"detail": ...}`. A 429 for a requests-per-minute limit or the token budget also has `rate_limit` next to `detail` (see [The 429 response](#the-429-response)).
 
 **Most OpenAI endpoints** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/score`, `/v1/tokenize`, `/v1/ocr`, `/v1/models`, `/v1/images/*`, `/v1/videos/*`, `/v1/search`) -- errors are wrapped in `detail`, whose value is either a nested OpenAI-style error object or a plain string:
 
@@ -260,6 +276,8 @@ Error response format varies by API style. MindRouter registers **no `HTTPExcept
 {"type": "error", "error": {"type": "not_found_error", "message": "..."}}
 ```
 
+Only an unknown or unavailable model gets this form. Most other errors are `{"detail": "..."}`; a 429 for one of your limits also has `rate_limit`.
+
 Common HTTP status codes:
 
 | Code | Meaning |
@@ -272,8 +290,9 @@ Common HTTP status codes:
 | 404 | Resource not found |
 | 409 | Conflict (duplicate name, URL, etc.) |
 | 413 | Request body exceeds the reverse proxy's `client_max_body_size` (`50m` in `nginx/nginx.conf`), or an uploaded OCR file exceeds the configured OCR max file size. The `MAX_REQUEST_SIZE` setting exists in `settings.py` but nothing in the application reads it -- the app itself enforces no global body limit. |
+| 415 | `/v1/ocr` and `/v1/ocrmd` only: an Office document (DOCX, PPTX, XLSX, DOC, PPT, XLS) sent to an installation built without LibreOffice (`INSTALL_LIBREOFFICE=false`). Refused before the upload is read or any quota is used; send the document as a PDF instead. See [OCR formats](#ocr-supported-formats). |
 | 422 | Request validation failed (malformed JSON, wrong types, missing required fields). Returned by FastAPI's built-in request validation. |
-| 429 | Rate limit exceeded. MindRouter does not include a `Retry-After` header on 429 responses. Clients should implement exponential backoff. |
+| 429 | A requests-per-minute limit or the token budget is reached: `rate_limit` in the body says which one, what it is and when to retry (see [The 429 response](#the-429-response)). Or too many jobs in progress: `detail` says how many. When there is a `Retry-After` header, wait that long |
 | 500 | Internal server error |
 | 503 | "No suitable backend: {reason}" -- Model doesn't support required capability (vision, structured output) |
 | 503 | "No backend capacity available (waited Ns)" -- All backends at max concurrent; timed out waiting |
@@ -284,7 +303,7 @@ Common HTTP status codes:
 
 > **Parsing errors:** branch on the HTTP status code, not on the body shape. Outside `/v1/responses` and `/v1/conversations`, `detail` may hold either a string or an `{"error": {...}}` object, so an OpenAI SDK that expects `error.message` at the top level will not find it and may surface the error as an opaque unknown-format failure.
 
-> **Model names are exact match, except for aliases.** MindRouter does not support prefix matching or fuzzy matching -- the `model` field must exactly match either a model name or a configured alias as shown in `/v1/models` or `/api/tags`. Aliases are resolved on every inference endpoint (chat completions, completions, embeddings, rerank, score, tokenize, OCR, images, Ollama, Anthropic, Responses, and video). Alias entries are listed alongside real models in `/v1/models` and `/api/tags`, tagged with `"is_alias": true` and `"alias_target": "<real model name>"`. Aliases are administrator-defined (Admin > Models) and stored in the `model_aliases` table, so the set available on any given deployment is entirely a matter of local configuration. A common convention is to name them for an intent rather than a model version -- for example `default-llm`, `default-llm-large`, `default-agent`, `default-coder`, `default-vision`, `default-embedding` -- so that clients can pin a role and let the operator repoint it as models are upgraded.
+> **Model names are exact match, except for aliases.** MindRouter does not support prefix matching or fuzzy matching -- the `model` field must exactly match either a model name or a configured alias as shown in `/v1/models` or `/api/tags`. Aliases are resolved on every inference endpoint (chat completions, completions, embeddings, rerank, score, tokenize, OCR, images, speech, transcription, Ollama, Anthropic, Responses, and video). Alias entries are listed alongside real models in `/v1/models` and `/api/tags`, tagged with `"is_alias": true` and `"alias_target": "<real model name>"`. Aliases are administrator-defined (Admin > Models) and stored in the `model_aliases` table, so the set available on any given deployment is entirely a matter of local configuration. A common convention is to name them for an intent rather than a model version -- for example `default-llm`, `default-llm-large`, `default-agent`, `default-coder`, `default-vision`, `default-embedding` -- so that clients can pin a role and let the operator repoint it as models are upgraded.
 
 ### OpenAI-Compatible Endpoints
 
@@ -305,13 +324,13 @@ These endpoints accept and return data in the OpenAI API format. Any OpenAI-comp
 | POST | `/v1/rerank` | API Key | Rerank documents against a query |
 | POST | `/v1/score` | API Key | Score similarity between text pairs |
 | POST | `/v1/tokenize` | API Key | Count input tokens for a chat request (exact for vLLM, tiktoken estimate for Ollama) |
-| POST | `/v1/ocr` | API Key | OCR images/PDFs/Office docs (multipart upload). `output_format=markdown` (default) or `json`; in JSON mode `content` is a JSON string `{"pages":[{"page_number","content"}]}` assembled by the gateway from one request per page — the model only transcribes. `degraded: true` marks a result whose generation hit its per-page token budget looping and was collapsed to one copy |
+| POST | `/v1/ocr` | API Key | OCR images/PDFs/Office docs (multipart upload; Office docs need LibreOffice on the server, see [OCR formats](#ocr-supported-formats)). `output_format=markdown` (default) or `json`; in JSON mode `content` is a JSON string `{"pages":[{"page_number","content"}]}` assembled by the gateway from one request per page — the model only transcribes. `degraded: true` marks a result whose generation hit its per-page token budget looping and was collapsed to one copy |
 | POST | `/v1/ocrmd` | API Key | Same OCR pipeline as `/v1/ocr`, returns raw `text/markdown` (header `X-OCR-Degraded: true` when a runaway generation was collapsed) |
 | POST | `/v1/search` | API Key | Web search via the configured provider (also served at `/api/search`); `"extra_snippets": true` asks Brave for up to five further excerpts per result, returned as `extra_snippets` on each item |
 | POST | `/v1/systemone` | API Key | **Experimental.** TypeSafe System One wire format (Jev-compatible; TypeSafe's SDK works with `TYPESAFE_BASE_URL` pointed here): one `state` plus a map of typed `noul` / `choice` / `score` questions in, one typed answer with probabilities and confidence per question out; no text generated. `model` picks the engine: a vLLM model scored by one-token letter likelihood, an upstream decision server (e.g. `clef`, `laya`), or `jev-latest` for the admin's default. Optional `images` (up to 4 base64 PNG/JPEG/WebP, Cloudflare Clef's extension) for models that can see. Also served at `/v1/decisions`. Off unless `decisions.enabled`. See [decisions-api.md](decisions-api.md) A model that is not working is answered by its configured fallback (`decisions.fallbacks`); the response names the model that answered. |
 | POST | `/v1/systemone/extract` | API Key | Cloudflare Clairic's System One: Extract wire format: a `state` (text, JSON, up to 4 images or PDF pages) and typed `fields` in; one typed value per field out with `confidence`, `p_null` and character spans. Also served at `/v1/extract`. Off unless `extract.enabled`. DLP: the state, field text and PDF text are scanned under the site policy; for images the extracted values are. See [extract-api.md](extract-api.md) |
 | GET | `/v1/extract/models` | API Key | The extraction models a caller may name and what each accepts (also `/v1/systemone/extract/models`) |
-| GET | `/v1/me/limits` | API Key | The calling key's own rate limit (requests per minute) and token budget, as enforced — so a long-running client can pace itself instead of learning the limits from a 429 |
+| GET | `/v1/me/limits` | API Key | The caller's aggregate RPM limit (`rpm_limit`, requests per minute to all models together) and token budget, as enforced — so a long-running client can pace itself instead of learning the limits from a 429. `model_rpm_limits` lists the models that have a limit of their own (`{name: limit}`), which applies on top of `rpm_limit`; an alias is listed too and shares its model's count. `rpm_limit` `0` = no limit. See [Rate Limiting](#rate-limiting) |
 | POST | `/v1/images/generations` | API Key | Image generation (FLUX; requires per-account enablement). `background: "transparent"` returns a PNG with the background removed (`has_alpha` in the response says whether it was) |
 | POST | `/v1/images/edits` | API Key | Reference-image edit / img2img (multipart upload). Takes `background` too |
 | POST | `/v1/videos` | API Key | Submit an async video generation job (202 Accepted) |
@@ -327,7 +346,19 @@ These endpoints accept and return data in the OpenAI API format. Any OpenAI-comp
 | GET | `/v1/meshes/{mesh_id}` | API Key | Get a 3D job's status (stage, progress, queue position) |
 | GET | `/v1/meshes/{mesh_id}/content` | API Key | Download the GLB, or `?variant=preview` for the PNG preview |
 | DELETE | `/v1/meshes/{mesh_id}` | API Key | Cancel a running 3D job (refunded), or delete a finished one and its files |
-| GET | `/v1/models` | API Key | List available models (including aliases) |
+| GET | `/v1/models` | API Key | List available models (including aliases). Text models by default; [`?type=all`](#list-models) for every kind |
+
+#### OCR supported formats
+
+Images and PDFs work on every installation. Office documents also need LibreOffice on the server, which is optional at install time (Docker build argument `INSTALL_LIBREOFFICE`, default `true`):
+
+| Format | With LibreOffice (default) | Without LibreOffice |
+|--------|----------------------------|---------------------|
+| Images: PNG, JPEG, WebP, GIF, TIFF, BMP (multi-frame GIF and TIFF too) | Yes | Yes |
+| PDF | Yes, rendered to page images at the configured DPI | Yes |
+| Office: DOCX, PPTX, XLSX, and the older DOC, PPT, XLS | Yes, laid out into PDF pages by LibreOffice, then read like a PDF | No: `415 Unsupported Media Type` |
+
+MindRouter uses LibreOffice for one job: preparing Office documents for OCR. It lays the document out into pages, the way it would print, and the OCR model reads those pages as images. So the model keeps the reading order of columns, text boxes, tables and slides, and reads text that exists only inside pictures (a scanned page pasted into a report, a screenshot on a slide). LibreOffice also opens the older binary formats. It is the largest optional part of the image, so an installation can leave it out; then the OCR endpoints read images and PDFs as usual and answer an Office document with 415 and a message asking for a PDF, before the upload is read or any quota is used. The admin OCR page (`/admin/ocr-config`) and the public documentation page show whether the running installation has LibreOffice. Chat attachments never use it: the chat reads DOCX, XLSX and PPTX text with Python libraries. To build without it, see [Building without LibreOffice](../README.md#building-without-libreoffice).
 
 #### Chat Completions
 
@@ -399,7 +430,7 @@ Reasoning is one setting with two parts: a **switch** (`think: true/false`) and 
 
 A family's own level name is also accepted where it is not already a gateway word (GLM 5.3's and Kimi K3's `max` means `xhigh`, and Qwen4's `off` means `none`), because `/v1/models` publishes native names and the chat page sends them back. A level outside the vocabulary is rejected with a 400 that names the accepted values. A level a family cannot express is accepted and dropped, never rejected. **When thinking is on and no level is given**, the admin setting `reasoning.default_effort` (Admin -> Settings, default `medium`) is sent on models that have levels; set it blank to fall back to each model's own default (Qwen3.8's is `xhigh` and GLM 5.3's is `max`, their most expensive; Qwen4's is `high`). Each model's switch, native levels and default are published on `/v1/models` under `reasoning` (see below).
 
-**Sampling guard rails.** Some RL-trained models (GLM 5.3 Flash, MiMo 2.6 Flash) degenerate under greedy decoding: at `temperature: 0` they loop inside a think block or a tool call until `max_tokens`, and their vendors publish `temperature 1.0 / top_p 0.95`. The admin setting `sampling.policies` (Admin -> Settings -> Sampling Guard Rails) maps a catalog model name, or `"*"`, to `{"min_temperature": <0..2>, "max_tokens": <int>}`. After routing, a request's `temperature` below the floor is raised to it (an unset temperature is left to the backend), and a `max_tokens` above the cap, or unset, is lowered to it. The change is logged (`sampling_policy_applied`) and never rejected; it applies to every dialect because it runs on the canonical request.
+**Sampling defaults and guard rails.** A request that leaves out `temperature` or `top_p` runs at the model server's own default, which MindRouter cannot see, unless the admin sets a default for that model. Some RL-trained models (GLM 5.3 Flash, MiMo 2.6 Flash) degenerate under greedy decoding: at `temperature: 0` they loop inside a think block or a tool call until `max_tokens`, and their vendors publish `temperature 1.0 / top_p 0.95`. The admin setting `sampling.policies` (Admin -> Settings -> Sampling Defaults & Guard Rails) maps a catalog model name, or `"*"`, to `{"temperature": <0..2>, "top_p": <above 0, at most 1>, "min_temperature": <0..2>, "max_tokens": <int>}`; every field is optional, and an exact name replaces `"*"` (the two are not merged). After routing, `temperature` and `top_p` are filled in when the request leaves them out (a value the client sent, including 0, is kept), then a `temperature` below the floor is raised to it (one still unset is left to the backend), and a `max_tokens` above the cap, or unset, is lowered to it. A clamp is logged (`sampling_policy_applied`) and never rejected; the policy applies to every dialect because it runs on the canonical request. `/v1/models` publishes each model's values under `sampling`, and the Responses API reports the `temperature` and `top_p` that run, or `null` when the model server's own default applies.
 
 ```json
 // A level alone opts in, in any model's terms
@@ -578,6 +609,8 @@ curl http://localhost:8000/v1/models \
       "object": "model",
       "created": 1700000000,
       "owned_by": "mindrouter",
+      "type": "chat",
+      "endpoint": "/v1/chat/completions",
       "capabilities": {"multimodal": false, "embeddings": false, "structured_output": true, "thinking": false, "tools": true},
       "backends": ["ollama-gpu1", "ollama-gpu2"],
       "context_length": 32768,
@@ -602,6 +635,22 @@ Configured aliases are appended to the same `data` list. An alias entry inherits
   "capabilities": {"multimodal": false, "embeddings": false, "structured_output": true, "thinking": true, "tools": true}
 }
 ```
+
+**Other kinds of models.** The default list has the text models: chat, embedding and reranking. Every entry says its `type` and the `endpoint` that uses it. Ask for the others with `type`:
+
+```bash
+curl "http://localhost:8000/v1/models?type=all" -H "Authorization: Bearer mr2_your-api-key"
+```
+
+| `type` | Used through |
+|--------|--------------|
+| `chat` | `/v1/chat/completions` and the other chat APIs |
+| `embedding`, `reranking` | `/v1/embeddings`, `/v1/rerank` |
+| `tts`, `stt` | `/v1/audio/speech`, `/v1/audio/transcriptions` |
+| `image`, `video`, `mesh` | `/v1/images/generations`, `/v1/videos`, `/v1/meshes` |
+| `decision`, `extract` | `/v1/systemone`, `/v1/systemone/extract` |
+
+`?type=all` lists every kind, `?type=tts` one of them, and `?type=text` is the default. A service an administrator has switched off, and a model without a working server, are not listed. The others are not in the default list because many chat programs offer everything in it as a chat model. A chat request that names one of them gets a `404` that says what the model is and where to use it.
 
 ### Ollama-Compatible Endpoints
 
@@ -685,7 +734,7 @@ This endpoint accepts and returns data in the Anthropic Messages API format. Ant
 |--------|------|------|-------------|
 | POST | `/anthropic/v1/messages` | API Key | Anthropic Messages API (streaming and non-streaming) |
 | POST | `/v1/messages` | API Key | Same handler, also mounted at the OpenAI base path for clients that append `/v1/messages` to a bare host |
-| GET | `/anthropic/v1/models` | API Key | Model list served at the Anthropic base path (delegates to `/v1/models`; identical response body) |
+| GET | `/anthropic/v1/models` | API Key | Model list served at the Anthropic base path (the text models of `/v1/models`; `type` is always `"model"`, as in Anthropic's list, and `?type=` has no effect) |
 
 #### Messages
 
@@ -765,7 +814,7 @@ message = client.messages.create(
 
 ### Voice API Endpoints
 
-OpenAI-compatible text-to-speech and speech-to-text endpoints. These proxy to configured upstream TTS/STT services (e.g., Kokoro TTS, faster-whisper) and require API key authentication with quota tracking.
+OpenAI-compatible text-to-speech and speech-to-text endpoints. These forward to the TTS/STT servers (e.g., Kokoro TTS, faster-whisper) and require API key authentication with quota tracking.
 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
@@ -832,7 +881,7 @@ The transcription endpoint is designed for short-to-medium audio clips (up to ~1
 | Constraint | Value | Impact |
 |------------|-------|--------|
 | Upload size limit | 50 MB (nginx `client_max_body_size`) | A 1-hour MP3 at 128 kbps is ~57 MB -- over the limit. WAV files are much larger. |
-| Proxy timeout | 600 seconds (10 min, hardcoded in `voice_api.py`) | Generous, so the upload size cap usually binds first -- but a very long file can still exceed it. The bundled nginx allows `proxy_read_timeout 720s`, so this application timeout fires first. |
+| Proxy timeout | 600 seconds (10 min, set in `voice_api.py`) | Generous, so the upload size cap usually binds first -- but a very long file can still exceed it. The bundled nginx allows `proxy_read_timeout 780s`, so this application timeout fires first. |
 | Memory buffering | Entire file read into RAM | Large uploads spike container memory since the file is fully buffered before forwarding. |
 | No chunking | Single request per file | There is no server-side segmentation -- one file = one request to the upstream STT service. |
 | Flat quota cost | Same cost regardless of duration | A 1-hour file costs the same 200 tokens as a 5-second clip. |
@@ -898,6 +947,35 @@ Each Voice API request deducts a fixed token cost from the user's quota. The cos
 
 These costs are stored in the database (`voice_api.tts_quota_tokens`, `voice_api.stt_quota_tokens`) and can be changed without redeploying.
 
+### MCP Endpoint
+
+MindRouter serves a [Model Context Protocol](https://modelcontextprotocol.io/) server that gives MCP clients (Claude Code, Cursor, Codex, the Claude Desktop extension and others) the `web_search` tool. Each search is audited and deducts the same token cost as `/v1/search`.
+
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| POST | `/mcp` | API Key (`Authorization: Bearer` or `X-API-Key`) | MCP over the **Streamable HTTP** transport (MCP specification 2025-03-26 and later). Each JSON-RPC reply comes back in the POST response, SSE-framed by default (`MCP_STREAMABLE_JSON_RESPONSE=true` returns plain JSON). Stateless: every request is authenticated on its own and any app worker can answer it |
+| GET, POST | `/mcp/sse`, `/mcp/messages/` | none | **Removed in 2.9.122.** The legacy HTTP+SSE transport (spec 2024-11-05) and the separate single-worker `mcp` service it needed are gone. These paths return `410 Gone` with a JSON body (`error.code` = `mcp_sse_transport_removed`) that tells the client to use `POST /mcp` |
+
+Client configuration (the client type is `"http"`; `"type": "sse"` no longer works since the SSE endpoint was removed):
+
+```json
+{
+  "mcpServers": {
+    "mindrouter": {
+      "type": "http",
+      "url": "https://mindrouter.uidaho.edu/mcp",
+      "headers": { "Authorization": "Bearer mr2_your_key_here" }
+    }
+  }
+}
+```
+
+Codex reads `~/.codex/config.toml`: `codex mcp add mindrouter --url https://mindrouter.uidaho.edu/mcp --bearer-token-env-var MINDROUTER_API_KEY` adds the entry, with the key read from `MINDROUTER_API_KEY`.
+
+Client authors: send `Accept: application/json, text/event-stream` (other values get `406`). The server issues no `Mcp-Session-Id` and sends no server-initiated messages.
+
+Clients that cannot speak Streamable HTTP can run the local stdio server in `agentic_ai/mcp/search/`. Setup for every client, including the Claude Desktop extension (version 2.0.0 and later uses `/mcp`), is in [`agentic_ai/mcp/README.md`](../agentic_ai/mcp/README.md).
+
 ### Health & Metrics Endpoints
 
 These endpoints are unauthenticated and intended for monitoring infrastructure.
@@ -905,7 +983,7 @@ These endpoints are unauthenticated and intended for monitoring infrastructure.
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | GET | `/healthz` | None | Liveness probe (always 200 if app is running) |
-| GET | `/readyz` | None | Readiness probe (checks DB + healthy backends) |
+| GET | `/readyz` | None | Readiness probe (checks the database, that its schema is at this release's revision, and healthy backends) |
 | GET | `/metrics` | None | Prometheus metrics (text format) |
 | GET | `/status` | None | Cluster status summary (JSON) |
 | GET | `/api/cluster/throughput` | None | Token throughput (last 10 seconds) |
@@ -923,7 +1001,7 @@ These endpoints are unauthenticated and intended for monitoring infrastructure.
 ```json
 {
   "status": "ready",
-  "checks": {"database": true, "backends": true},
+  "checks": {"database": true, "schema": true, "backends": true},
   "timestamp": "2026-03-01T12:00:00+00:00"
 }
 ```
@@ -1024,8 +1102,8 @@ These endpoints are mounted under `/api/admin/`. Authorization is not uniform:
 |--------|------|-------------|
 | GET | `/api/admin/users` | List all users (filterable by group) |
 | POST | `/api/admin/users` | Create a new user with group-based quota defaults |
-| GET | `/api/admin/users/{id}` | Get user detail including quotas, API keys, and group |
-| PATCH | `/api/admin/users/{id}` | Update user properties (group, quotas, etc.) |
+| GET | `/api/admin/users/{id}` | Get user detail including quotas, API keys, and group. `quota.rpm_limit` is the person's aggregate RPM limit in effect; `quota.rpm_limit_source` says where it comes from (`user`, `group` or `default`) |
+| PATCH | `/api/admin/users/{id}` | Update a user's profile, group or active status. Quota overrides are set on the user's admin page |
 | DELETE | `/api/admin/users/{id}` | Hard-delete a user: removes their keys, requests/responses, chats, images, videos, and stored responses (including files on disk); blog posts, the email log, and admin-audit entries are kept with the user reference detached. Returns 409 (never deletes partially) if a dependent record cannot be removed. Self-deletion is blocked |
 | POST | `/api/admin/users/{id}/reset-password` | Set a new password on a **local** account (`{"new_password": "..."}`, min 8 chars; SSO accounts are rejected — they have no local password) |
 | POST | `/api/admin/users/{id}/api-keys` | Create an API key for a user |
@@ -1037,9 +1115,9 @@ These endpoints are mounted under `/api/admin/`. Authorization is not uniform:
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/admin/groups` | List all groups with user counts |
-| POST | `/api/admin/groups` | Create a new group |
-| PATCH | `/api/admin/groups/{id}` | Update group defaults (token budget, RPM, etc.) |
+| GET | `/api/admin/groups` | List all groups with user counts. A group whose `rpm_limit` is null uses the response's top-level `default_rpm_limit` |
+| POST | `/api/admin/groups` | Create a new group. `rpm_limit` is the aggregate RPM limit and may be left out or null: the group then uses the MindRouter-wide default |
+| PATCH | `/api/admin/groups/{id}` | Update group defaults (token budget, aggregate RPM limit, etc.). Changes apply to current members at once. `"rpm_limit": null` puts the group back on the MindRouter-wide default; `0` means no limit |
 | DELETE | `/api/admin/groups/{id}` | Delete a group. Returns 409 `Cannot delete group with active users. Reassign users first.` while any user is still assigned — reassign every member to another group (Admin → Users, filter by the group, edit each user), then delete |
 
 #### API Key Management
@@ -1121,7 +1199,7 @@ The user dashboard includes the following features:
 - **TTS Speed Preference** -- A playback speed slider (0.5--2.0) lets users set their preferred TTS speed. Changes auto-save with a brief confirmation. A "Reset to default" button clears the override to use the admin-configured speed.
 - **Live Token Usage** -- Token usage statistics on the dashboard update in real-time via polling (every 1 second), providing live feedback without page refresh.
 - **Lifetime vs Rolling Usage** -- The dashboard displays two token metrics: **Lifetime Token Usage** (all-time total tokens consumed) and **Current Period Usage** (tokens used in the current rolling budget period). These are distinct -- the lifetime counter never resets, while the period counter resets when the budget period rolls over.
-- **Quota Details** -- The Quota Details card shows the group token budget, tokens used in the current period, and the RPM limit. There is no per-user concurrency limit to display; that field was dropped from the quota table (see [Rate Limiting](#rate-limiting)).
+- **Quota Details** -- The Quota Details card shows the group token budget, tokens used in the current period, the aggregate RPM limit in effect, and any models that have an RPM limit of their own. There is no per-user concurrency limit to display; that field was dropped from the quota table (see [Rate Limiting](#rate-limiting)).
 - **API Key Expiration Warnings** -- API keys nearing expiration (7 days or fewer remaining) display a yellow warning countdown. Expired keys show an "Expired" badge. The "Last Used" column shows when each key was last used for authentication.
 
 ### Admin Dashboard
@@ -1132,13 +1210,13 @@ The admin dashboard has a persistent sidebar with links to all admin pages:
 |------|-----|-------------|
 | Overview | `/admin` | System metrics overview with pending request badges and health alerts |
 | Backends | `/admin/backends` | Backend health, models, enable/disable/drain controls |
-| Models | `/admin/models` | Model catalog with capability overrides, metadata editing, context length configuration (see below) |
+| Models | `/admin/models` | Model catalog with capability overrides, metadata editing, context length configuration, and per-model RPM limits (see below and [Rate Limiting](#rate-limiting)). Decision and extraction models, and the default speech models of a server set only by URL, are listed too, with their servers and RPM limit |
 | Nodes | `/admin/nodes` | GPU node management, sidecar status, take offline/bring online, force drain, active requests |
 | Queue | `/admin/queue` | Live queue monitor -- per-model capacity and per-user completion stats, polled from `GET /api/admin/queue/monitor` |
 | GPU Metrics | `/admin/metrics` | Real-time GPU utilization, memory, temperature, power charts with time range controls |
 | Energy | `/admin/energy` | Server and GPU power history per node and cluster-wide, with CSV/JSON export |
 | Users | `/admin/users` | User accounts, group assignment, quota management, masquerade, account-type filter, Create Local User |
-| Groups | `/admin/groups` | Group management with token budget, RPM, scheduler weight, admin/auditor flags, API key expiry and count limits |
+| Groups | `/admin/groups` | Group management with token budget, aggregate RPM limit (and its MindRouter-wide default), scheduler weight, admin/auditor flags, API key expiry and count limits |
 | API Keys | `/admin/api-keys` | All API keys across users, status filtering, search |
 | Requests | `/admin/requests` | Pending API key, service key, and quota increase requests, approve/deny |
 | Audit Log | `/admin/audit` | Inference request history with filtering and search |
@@ -1154,7 +1232,7 @@ The admin dashboard has a persistent sidebar with links to all admin pages:
 | Blog Posts | `/admin/blog` | Blog/CMS management -- create, edit, publish, delete posts |
 | Email | `/admin/email` | Compose and send announcement email to selected users or groups, with recipient count preview and test send Every send requires an explicit **audience**: *Everyone*, or *Direct MindRouter users only* (people who have signed in to MindRouter itself; accounts that exist only through a registered app such as VandalChat are left out). The same choice applies to a blog post's *Send as Email*. |
 | Data Retention | `/admin/retention` | Retention policies for request, conversation, telemetry (raw readings in the app DB, 5-minute averages in the archive DB), request-image, stored-response, and Conversations-API data; archive statistics; an archive browser; and a **Purge** tab for immediate per-category deletion older than a chosen cutoff (typed `PURGE` confirmation) |
-| Backup & Restore | `/admin/backup` | Export or restore MindRouter configuration (nodes, backends, users, groups, API keys, quotas, models, settings, blog posts). The export is role-scoped since 2.9.9: full admins get a restorable dump including credential material, while read-only auditors get the same configuration with password hashes, API key hashes, and secret settings (SMTP password, provider API keys) nulled. A redacted file is marked in its metadata and is refused by Restore |
+| Backup & Restore | `/admin/backup` | Export or restore MindRouter configuration (nodes, backends, users, groups, API keys, quotas, models, settings, blog posts). A restore adds what is missing and leaves existing entries as they are, so after restoring into a new database check the built-in groups' token budgets and RPM limits: those groups already exist there with their initial values. The export is role-scoped since 2.9.9: full admins get a restorable dump including credential material, while read-only auditors get the same configuration with password hashes, API key hashes, and secret settings (SMTP password, provider API keys) nulled. A redacted file is marked in its metadata and is refused by Restore |
 | Branding | `/admin/branding` | Institution / organization name, logos (navbar / footer / login), favicon, and accessible light/dark accent colors (see [branding.md](branding.md)) |
 | Settings | `/admin/settings` | Site-wide settings: timezone, enforce `num_ctx` override |
 
@@ -1177,6 +1255,8 @@ These are dashboard routes (not API endpoints) that require an admin session coo
 | POST | `/admin/masquerade/{target_user_id}` | Start masquerading as a user (sets signed cookie, redirects to their dashboard) |
 | POST | `/admin/masquerade/stop` | Stop masquerading and return to admin view |
 | GET | `/admin/audit/export` | Export audit logs as CSV or JSON (filterable by user, model, status, date range) |
+| POST | `/admin/models/set-rpm-limit` | Set a model's RPM limit (form fields `model_name` and `rpm_limit`; blank or `0` removes it) |
+| POST | `/admin/groups/default-rpm` | Set the MindRouter-wide default aggregate RPM limit (form field `default_rpm`; `0` = no limit) |
 | POST | `/admin/users/create` | Create a local account (username/password) from the admin Users page |
 | POST | `/admin/users/{id}/reset-password` | Set a new password on a local account (min 8 chars, confirmation required; SSO accounts rejected) |
 | POST | `/admin/users/{id}/set-active` | Activate or deactivate an account. Deactivation immediately disables the user's API keys **and** their existing dashboard sessions |
@@ -1232,7 +1312,7 @@ The same three values drive the `account_type` query filter on `/admin/users` (`
 
 > **The filter is narrower than the badge.** The `account_type=sso` / `account_type=local` SQL filter tests `azure_oid` only, while the badge also accepts a generic `sso_subject`. A non-admin user provisioned through a non-Azure provider (SAML, generic OIDC, Google) therefore renders an **SSO** badge but is returned by `account_type=local`.
 
-Admins can create a local account directly from the user list with the **Create Local User** button, which posts to `POST /admin/users/create` (admin session required; `is_admin`, not auditor). The form takes username, email, password, and group, plus optional full name, college, department, and intended use. The handler rejects a password shorter than 8 characters and a username or email that already exists, provisions the user's quota from the selected group's `rpm_limit`, writes a `user.create` entry to the admin audit log, and redirects to the new user's detail page. Local accounts coexist with SSO accounts -- see [Change Password](#change-password) for how they differ afterward.
+Admins can create a local account directly from the user list with the **Create Local User** button, which posts to `POST /admin/users/create` (admin session required; `is_admin`, not auditor). The form takes username, email, password, and group, plus optional full name, college, department, and intended use. The handler rejects a password shorter than 8 characters and a username or email that already exists, creates the user's quota record (limits are inherited from the selected group), writes a `user.create` entry to the admin audit log, and redirects to the new user's detail page. Local accounts coexist with SSO accounts -- see [Change Password](#change-password) for how they differ afterward.
 
 ### Chat Interface
 
@@ -1267,7 +1347,7 @@ Each group has the following fields:
 | `display_name` | -- | Human-readable name shown in the UI |
 | `description` | `null` | Optional description |
 | `token_budget` | `100000` | Token budget applied to every member of the group. `0` means unlimited |
-| `rpm_limit` | `30` | Requests-per-minute limit, copied into each new member's quota record |
+| `rpm_limit` | `null` | Aggregate RPM limit: requests per minute for each member, to all models together. `null` uses the MindRouter-wide default, `0` means no limit. Read on each request, not copied (see [Rate Limiting](#rate-limiting)) |
 | `scheduler_weight` | `1` | Scheduling priority weight for fair-share scheduling |
 | `is_admin` | `false` | Full admin access -- required for every mutating admin action |
 | `is_auditor` | `false` | Read-only admin access. `is_admin OR is_auditor` is exposed as `Group.has_admin_read` and gates all admin `GET` routes |
@@ -1282,7 +1362,7 @@ Groups are managed via the admin dashboard (`/admin/groups`) or the admin API (`
 
 Migration `009` creates **seven** groups when the schema is first built, and migration `041` adds an eighth (`auditor`) alongside the `is_auditor` column. `scripts/seed_dev_data.py` re-creates the same seven for a development database, skipping any that already exist:
 
-| Group | Display name | Token budget | RPM | Scheduler weight | `is_admin` | `is_auditor` |
+| Group | Display name | Token budget | Aggregate RPM | Scheduler weight | `is_admin` | `is_auditor` |
 |-------|--------------|--------------|-----|------------------|------------|--------------|
 | `students` | Students | 100,000 | 30 | 1 | No | No |
 | `staff` | Staff | 500,000 | 60 | 2 | No | No |
@@ -1297,7 +1377,7 @@ These names are only a starting point -- they are ordinary rows, and a deploymen
 
 Seeded groups get `api_key_expiry_days = 45` and `max_api_keys = 8` (the column defaults added by migration `020`); groups created afterwards through the admin UI or API get `max_api_keys = 16` from the model default.
 
-Group settings are editable through the admin UI or API. The per-role environment variables (e.g., `DEFAULT_TOKEN_BUDGET_STUDENT`, `SCHEDULER_WEIGHT_STAFF`) are **deprecated** and serve only as fallbacks for environments that have not migrated to database-driven groups.
+Each of these groups has its own aggregate RPM limit. To make a group follow the MindRouter-wide default instead, blank it (see [Rate Limiting](#rate-limiting)). Group settings are editable through the admin UI or API and apply to current members at once, except where a member has an override of their own. The per-role environment variables are **deprecated**: nothing reads `DEFAULT_TOKEN_BUDGET_*` or `DEFAULT_RPM_*` any more, and `SCHEDULER_WEIGHT_*` applies only to a user whose group has a scheduler weight of 0.
 
 > **Per-user weight override:** Admins can override an individual user's scheduler weight via the user detail page (`/admin/users/{id}`). When set, the user's `weight_override` takes precedence over their group's `scheduler_weight`. An empty or null `weight_override` means the user inherits the group default. This allows fine-grained fair-share tuning for specific users without changing group-wide settings.
 
@@ -1325,10 +1405,11 @@ Each user has a quota record holding:
 - **`tokens_used`** -- Tokens consumed in the current rolling period. Incremented on each completed request (prompt + completion tokens).
 - **`lifetime_tokens_used`** -- All-time total, never reset.
 - **`budget_period_start` / `budget_period_days`** -- The rolling window (see below).
-- **`rpm_limit`** -- Maximum requests per minute for this user.
+- **`rpm_limit_override`** -- Optional aggregate requests-per-minute limit for this user (null = inherit the group's, or the MindRouter-wide default; `0` = no limit). The older `rpm_limit` column is no longer read.
+- **`token_budget_override`** -- Optional token budget for this user (null = inherit the group's; `0` = unlimited). Set on the user's admin page, or by approving a quota request.
 - **`weight_override`** -- Optional per-user scheduler weight (null = inherit the group's).
 
-The **token budget itself lives on the group**, not on the quota row: enforcement compares `quota.tokens_used` against `user.group.token_budget`, and a budget of `0` (or no group) means unlimited. There is no per-user concurrency field -- migration `056` dropped `max_concurrent` from `quotas`.
+The token budget is the user's `token_budget_override` when set, otherwise the group's `token_budget`. `0` (or no group) means unlimited. There is no per-user concurrency field -- migration `056` dropped `max_concurrent` from `quotas`.
 
 When a quota is exceeded, the request is rejected with HTTP 429.
 
@@ -1336,13 +1417,95 @@ When a quota is exceeded, the request is rejected with HTTP 429.
 
 ### Rate Limiting
 
-**RPM limiting is enforced.** It runs inside the same pre-flight check as the token budget (`InferenceService._check_quota`, and the equivalent helper in the voice API), not as middleware -- so it applies to requests that reach an inference or voice endpoint, and endpoints that never call the check are not rate limited.
+Two requests-per-minute (RPM) limits apply. Both are counted per person, and **every request has to fit both**.
 
-The limit that applies is the API key's `rpm_limit` when the key sets one, otherwise the user's quota `rpm_limit`. A limit of `0` disables the check. Counting is done in Redis (`check_rpm`) with an `INCR` plus a 60-second `EXPIRE` on a per-user key, so the window is shared across all application workers. Over-limit requests are rejected with **HTTP 429** and the message `Rate limit exceeded: N requests per minute (current: M)`; exceeding the token budget returns **HTTP 429** with `Token quota exceeded`.
+**The aggregate RPM limit** covers everything a person sends, to all models together. Someone who uses three models at once is using up one aggregate limit. It normally comes from the person's group. The first of these that is set applies:
 
-> **Redis fail-open.** If Redis is unavailable, or the Redis call raises, `check_rpm` returns "allowed" -- RPM limiting silently stops being enforced rather than blocking traffic. Token budget enforcement is unaffected, since it reads from the database.
+1. **API key** -- the key's own `rpm_limit`. No page or API sets it, only the `rpm_limit` column of `api_keys` in the database.
+2. **Person** -- *Aggregate RPM Limit Override* on the user's admin page.
+3. **Group** -- the group's *Aggregate RPM Limit* at `/admin/groups`; blank = use the default.
+4. **MindRouter-wide default** -- at the top of `/admin/groups`; 60 until an admin changes it.
 
-> **Concurrency limiting per user or group does not exist.** Migration `056` dropped `max_concurrent` from `groups`, `quotas`, and `api_keys`, and `backend/app/security/rate_limits.py` is now only a docstring pointing at the Redis implementation. The surviving concurrency controls are per-backend (`backends.max_concurrent`, used by the scheduler) and, for video, a per-user concurrent **job** cap configured at `/admin/video-config`.
+`0` on a person, a group or the default means no aggregate limit. All of a person's API keys share one count.
+
+**A model's RPM limit** covers what each person sends to that one model. It is set at `/admin/models` (open the model's row, *RPM Limit*), usually for large models that cannot take many requests, and applies to everyone, admins included. Blank or `0` means the model has no limit of its own. It comes on top of the aggregate limit, so it can only restrict: a number above someone's aggregate limit changes nothing for them. To let people send more to small models, raise the aggregate limit and give the large models a limit.
+
+Example: a group has an aggregate limit of 120, and `Org/Big-Model` has a limit of 20. A member can send 20 requests a minute to `Org/Big-Model` and 100 to other models in the same minute, or 120 to other models.
+
+A request refused by either limit is not counted against either, so running into a model's limit does not use up what is left for other models. A video, 3D or OCR request refused because too many jobs are in progress does count. The limits are checked once, before a request starts: an answer that is already streaming always completes.
+
+Limits are read on each request, never copied, so a change reaches everyone it covers: person and group changes on their next request, model and default changes within 30 seconds. The admin API can set only a group's limit; the model, person and default limits are set on the admin pages.
+
+**Which requests count.** Chat (including Responses), completions, embeddings, rerank, score, images, video and 3D jobs (one per submit), speech and transcription, OCR (one per document), decisions, extraction, moderation and token counting. Web search, model lists and job status requests do not. The check runs in the same place as the token budget's (`InferenceService._check_quota`, and the equivalent helper in the voice API), not as middleware.
+
+**Which model a request counts for.** Aliases count as the model they point to. So do stand-in names such as `whisper-1` and `jev-latest`, and requests that leave the model out: they count as the model MindRouter uses for them. A model's limit is stored by name (`app_config` key `rate_limits.model_rpm`), so it survives the model being unloaded or its server being down, but must be set again if the model is renamed.
+
+Special cases:
+
+- **Read-aloud and dictation on the chat page** are recorded but not counted, and neither is the policy check the Images page runs before it generates. The voice API, `/v1/moderations` and the image itself are.
+- **An image prompt sent to the API that the content policy refuses** is counted: judging it is a model call too.
+- **The models MindRouter itself uses to moderate image prompts** are exempt from their own limit, because the caller does not choose them. A call to `/v1/moderations` counts toward the aggregate limit.
+- **Decision and extraction models** are on the Models page and can have a limit like any other model. Their servers report no models, so MindRouter takes the names from `decisions.upstreams` and `extract.upstreams`.
+- **Speech models** are there too. For a speech server set only by URL (Admin → Voice Config), the page lists the usual text-to-speech names (`kokoro`, `tts-1`, `tts-1-hd`) and the speech-to-text model from Voice Config. To limit a model with another name, register its server as a backend with engine `tts` or `stt` (see [Backend Management](#backend-management)); the page then lists what it reports.
+- **A speech server that lists one engine under several names** (`kokoro`, `tts-1`, `tts-1-hd`) has a separate limit and count for each name. Set it on each, or make the others aliases of one.
+- **When a fallback answers for a decision or extraction model**, the fallback's own limit applies: on top of the first model's limit if that model was tried and failed, instead of it if the model was already known to be down. If the fallback's limit is full, it is not used and the caller gets the first model's error. Give the fallback a limit too if it needs one.
+
+#### The 429 response
+
+A request that does not fit gets **HTTP 429**. The body says in words (`detail`) and in a form for programs (`rate_limit`) which limit was reached and what the caller's limits are:
+
+```json
+{
+  "detail": "Rate limit exceeded: 20 requests per minute (current: 20). This limit applies to the model 'Org/Big-Model'. Try again in 37 seconds.",
+  "rate_limit": {
+    "exceeded": "model",
+    "model": "Org/Big-Model",
+    "retry_after_seconds": 37,
+    "limits": {
+      "aggregate": {"requests_per_minute": 120, "current": 45, "resets_in_seconds": 21, "source": "group", "group": "staff"},
+      "model": {"model": "Org/Big-Model", "requests_per_minute": 20, "current": 20, "resets_in_seconds": 37}
+    }
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `exceeded` | `model`: this model's limit is reached, so slow down for this model only. `aggregate`: the limit over all models together is reached, so slow down for all of them. When both are reached it is `aggregate`. `token_budget`: see below |
+| `model` | The model whose limit was reached, by its real name if the request used an alias. `null` when it is not a model's limit |
+| `retry_after_seconds` | When this same request will fit again: the longer wait, if both limits are reached. RPM limits also send it as the `Retry-After` header |
+| `limits.aggregate` | The caller's aggregate limit, the requests counted in the current minute, and when that minute ends (`resets_in_seconds`). `source` says where it comes from: `group` (then `group` names it), `user`, `api_key` or `default`. `null` = no aggregate limit |
+| `limits.model` | The same for the requested model. `null` = the model has no limit of its own |
+
+`rate_limit` is at the top level of the body in every API style. `/v1/responses` has its usual `error` object in place of `detail`; `/v1/ocrmd` answers in plain text, so it sends only the sentence and the header.
+
+A used-up token budget is also a 429, with the detail `Token quota exceeded`. There `exceeded` is `token_budget` and `limits.token_budget` has `tokens`, `used` and `resets_at`. It has no `Retry-After` header, because the wait can be days. Video and 3D jobs are charged up front, so they get this 429 when too little is left for the job: `detail` says how much it needs, and so does `limits.token_budget.needed`. If that is more than the whole budget, waiting does not help and `retry_after_seconds` is `null`.
+
+The OpenAI Python library retries a 429 twice by itself and waits as long as `Retry-After` says, so a request over a limit usually just takes up to a minute longer. To react yourself, for example by using another model meanwhile, turn that off:
+
+```python
+client = openai.OpenAI(base_url="https://your-mindrouter/v1", api_key=key, max_retries=0)
+try:
+    reply = client.chat.completions.create(model=model, messages=messages)
+except openai.RateLimitError as e:
+    limit = e.response.json().get("rate_limit", {})
+    if limit.get("exceeded") == "model":
+        pause_model(model, limit["retry_after_seconds"])  # limit["model"] is its real name, if this is an alias
+    elif limit.get("exceeded") == "aggregate":
+        pause_all_models(limit["limits"]["aggregate"]["resets_in_seconds"])
+    else:
+        raise
+```
+
+To pace requests before reaching a limit, read `GET /v1/me/limits`.
+
+#### Counting
+
+Counting is done in Redis (`check_rpm`), in one step for both limits, on `rpm:user:{id}` and `rpm:user:{id}:model:{name}`. Each counter expires 60 seconds after its first request, and all application workers share it.
+
+> **Without Redis.** If Redis is unavailable, or the Redis call raises, each application worker counts by itself (`RATE_LIMIT_LOCAL_FALLBACK`, on by default), so a person can reach up to the limits times the number of workers. With that setting off, RPM limits are not enforced until Redis returns. Token budget enforcement is unaffected, since it reads from the database.
+
+> **Concurrency limiting per user or group does not exist.** Migration `056` dropped `max_concurrent` from `groups`, `quotas`, and `api_keys`, and `backend/app/security/rate_limits.py` now holds only the per-worker RPM counter used without Redis. The surviving concurrency controls are per-backend (`backends.max_concurrent`, used by the scheduler) and per-user caps on work in progress: video jobs (`/admin/video-config`), 3D jobs (`mesh.max_concurrent_jobs_per_user`) and OCR documents.
 
 ### Quota Increase Requests
 
@@ -1390,17 +1553,16 @@ Node: gpu-server-1 (4x A100-80GB, sidecar at :8007)
 
 The `BackendEngine` enum has exactly these eleven values. The registry builds an `OllamaAdapter` for `ollama` backends, a `DlpAdapter` for `dlp`, a `DecisionAdapter` for `extract` (migration 092: the Clairic extraction server in `clairic_service/`, skipped by `/v1/systemone/extract` when unhealthy; see [extract-api.md](extract-api.md)), for `decision` (migration 087: a System One decision server such as Clef, monitored like any backend and skipped by `/v1/systemone` when unhealthy; see [decisions-api.md](decisions-api.md)) and for `matting` (migration 089: the background-removal server in `matting_service/`, skipped by the images API when unhealthy, in which case callers get the opaque picture; see [images-api.md](images-api.md#transparent-backgrounds)), and a `VLLMAdapter` for every other engine, so diffusion, video, mesh and voice servers must expose the same OpenAI-compatible `/health` and `/v1/models` surface as vLLM. Discovery then assigns modality by engine before looking at the model name: every model found on a `diffusion` backend becomes `IMAGE_GENERATION`, every model on a `video` backend becomes `VIDEO_GENERATION`, every model on a `mesh` backend (the image-to-3D `mesh-worker/`, reached through `/v1/meshes`; see [mesh-api.md](mesh-api.md)) becomes `MESH_GENERATION`, every model on a `tts` backend becomes `TTS`, and every model on an `stt` backend becomes `STT`.
 
-> **The model catalog lists text models only.** `GET /v1/models`, `GET /api/tags` and
-> `GET /anthropic/v1/models` publish chat, completion, multimodal, embedding and
-> reranking models. Image, video and speech models are excluded as of 2.9.10 —
-> listing them there advertises them as LLMs, and a client that selects one for
-> `/v1/chat/completions` gets a confusing failure. Each has its own discovery
-> endpoint: `GET /v1/images/models`, `GET /videos/models`, and
-> `GET /v1/audio/voices` for TTS voices. Aliases follow their target, so an alias
-> pointing at a non-text model is likewise absent.
+> **The model catalog lists text models unless asked for more.** `GET /v1/models`,
+> `GET /api/tags` and `GET /anthropic/v1/models` publish chat, completion,
+> multimodal, embedding and reranking models. The others are left out because chat
+> programs would offer them as chat models. `GET /v1/models?type=all` lists every
+> kind (see [List Models](#list-models)); image, video and 3D models also have lists
+> of their own with their limits (`GET /v1/images/models`, `GET /v1/videos/models`,
+> `GET /v1/meshes/models`). Aliases follow their target.
 
 
-> **Registering a voice backend (2.9.10+).** `tts` and `stt` were added by migration 072 so speech services join the registry like any other backend, gaining health checks, circuit breakers and load balancing. Both reference implementations already speak the required surface — Kokoro advertises `kokoro`/`tts-1`/`tts-1-hd` and speaches advertises its whisper model — so no adapter work is needed. Register through the admin API (`POST /api/admin/backends/register` with `"engine": "tts"` or `"stt"`); the Admin → Backends form does not yet offer these engines. Until a voice backend is registered, requests continue to use the single `voice.tts_url` / `voice.stt_url` values on Admin → Voice Config, which remain the fallback. The upstream credential still comes from `voice.tts_api_key` / `voice.stt_api_key` — `backends` has no per-backend credential column.
+> **Registering a voice backend (2.9.10+).** `tts` and `stt` were added by migration 072 so speech services join the registry like any other backend, gaining health checks, circuit breakers and load balancing. Both reference implementations already speak the required surface — Kokoro advertises `kokoro`/`tts-1`/`tts-1-hd` and speaches advertises its whisper model — so no adapter work is needed. Register it on Admin → Backends (engine TTS or STT) or through the admin API (`POST /api/admin/backends/register` with `"engine": "tts"` or `"stt"`). Requests then go through the scheduler like chat requests: see [Voice API](#voice-api). The single `voice.tts_url` / `voice.stt_url` values on Admin → Voice Config are used when no registered server can take the request. The upstream credential still comes from `voice.tts_api_key` / `voice.stt_api_key` — `backends` has no per-backend credential column.
 
 ### Registration
 
@@ -1486,13 +1648,22 @@ When multiple backends can serve a request, the scheduler scores them on:
 
 Hard constraints (vision capability, embedding support, model availability) are checked before soft scoring.
 
-> **Conversation affinity (off by default):** with Admin -> Settings -> Conversation Affinity on, a long conversation's next turn (8000 estimated tokens or more by default) goes back to the backend that served its previous turn, whose prefix cache still holds the prompt, unless that backend is down, full, or has more than 4 (configurable) extra requests in flight compared with the least busy one. Without it, an agent's turns alternate between a model's backends and each switch reprocesses the whole conversation. Conversations are recognized by keyed hashes kept in Redis for 20 to 30 minutes. See [scheduler.md](scheduler.md#conversation-affinity).
-
 > **Priority gating:** When multiple requests are waiting for backend capacity on the same model, the highest-priority waiter (based on fair-share deficit) proceeds first. Lower-priority waiters yield briefly (100ms) and retry, ensuring fair ordering even under contention.
 
 > **Scheduling audit trail:** Each routing decision is recorded in a `SchedulerDecision` log entry containing the selected backend, all candidate backends with their scores, hard constraints passed/failed, and the user's deficit and weight at decision time. This data is available in the admin audit view for debugging fairness and routing issues.
 
 For the complete algorithm specification, see **[scheduler.md](scheduler.md)**.
+
+### Cache-Aware Routing (Conversation Affinity)
+
+Each vLLM backend keeps the prompts it has just processed in its prefix cache. When a conversation's next turn reaches the same backend, only the new messages are prefilled; on any other backend the whole conversation is prefilled again, which takes minutes for a long agent session and holds up every other request on that backend meanwhile. Scoring on load alone spreads a conversation's turns across a model's backends, so MindRouter can also choose the backend by where the conversation is cached:
+
+- **Same backend for the next turn.** A chat request at or above the configured size (8,000 estimated tokens by default) goes to the backend that served the same conversation's previous turn, ahead of the load scores.
+- **Load still wins when it should.** If that backend is down, full, or has more than the allowed number of extra requests in flight compared with the least busy backend (4 by default), ordinary scoring picks the backend, and the conversation follows the new backend from then on.
+- **How a conversation is recognized.** Keyed hashes of the messages, per API key and model, remembered in Redis for 20 to 30 minutes. The next turn starts with the same messages, so its hashes match. Two API keys never share routing, and no message content is stored.
+- **Every chat API.** OpenAI chat completions, Anthropic messages, the Responses API and Ollama chat all qualify.
+
+Fair-share ordering between users does not change: affinity only chooses among the backends that can take the request. Turn it on under Admin -> Settings -> Conversation Affinity (off by default; `app_config` key `scheduler.affinity`). Each routing decision logs `affinity` on `job_routed` (`hit`, `busy`, `unavailable`, `miss`). Measured on gemma-4-31b with two backends and agent sessions of 130k to 230k tokens, turns that changed backend took a median 131 s, against 19.5 s for turns that stayed. Algorithm details: [scheduler.md](scheduler.md#cache-aware-routing-conversation-affinity).
 
 ### Retry & Failover
 
@@ -1673,7 +1844,7 @@ When a `REDIS_URL` is configured, MindRouter uses Redis for several purposes bey
 
 - **Inflight streaming token counting** -- During streaming responses, token counts are atomically incremented/decremented in Redis (`streaming:inflight_tokens` key) so the `/api/cluster/throughput` endpoint can include tokens from in-progress requests.
 - **Per-user quota caching** -- Token usage counters are cached in Redis (`quota:tokens:{user_id}` keys) for fast atomic increment/read without hitting the database on every request.
-- **Graceful degradation** -- All Redis operations are wrapped in try/except blocks. If Redis is unavailable (not configured, connection lost, or connection fails), MindRouter falls back silently: inflight token counts return 0, quota checks fall through to the database, and a `redis_disabled` or `redis_connect_failed` log entry is emitted. No requests are rejected due to Redis unavailability.
+- **Graceful degradation** -- All Redis operations are wrapped in try/except blocks. If Redis is unavailable (not configured, connection lost, or connection fails), MindRouter falls back silently: inflight token counts return 0, quota checks fall through to the database, each worker counts RPM limits by itself (see [Rate Limiting](#rate-limiting)), and a `redis_disabled` or `redis_connect_failed` log entry is emitted. No requests are rejected due to Redis unavailability.
 
 ### Prometheus Metrics
 
@@ -1805,7 +1976,7 @@ VandalChat's **Deep Research** is a client of this gateway, not a feature of it:
 | `POST /v1/chat/completions` | planner, auditors, writers, editor, reviewer, topic guard (streaming, JSON-mode prompts) |
 | `POST /v1/embeddings`, `POST /v1/rerank` | choosing which pages to read and which quotes support which section |
 | `POST /v1/search` | every planned query (typically 30–60 per run, up to 20 results each); with `"extra_snippets": true` when the VandalChat admin allows snippet-only sources and asks for extra excerpts |
-| `GET /v1/me/limits` | the caller's `rpm_limit` (and token budget), read once at launch to pace the run |
+| `GET /v1/me/limits` | the caller's `rpm_limit` (and token budget), read once at launch to pace the run. A model the run uses may also have a lower limit of its own: see `model_rpm_limits` in the same answer |
 
 Page fetching is VandalChat's own (pinned-IP fetcher, robots.txt, public reader APIs such as NCBI E-utilities and Crossref); MindRouter never fetches web pages for it.
 
@@ -1829,6 +2000,17 @@ The Voice API acts as a proxy between API consumers and upstream voice services:
 - **STT**: Proxies to a self-hosted service (faster-whisper / Speaches) exposing `/v1/audio/transcriptions`
 
 Both endpoints require API key authentication and deduct a configurable fixed token cost from the user's quota per request.
+
+**Which server answers.** Speech servers registered as `tts` or `stt` backends are scheduled like chat servers (`services/speech.py`, `core/scheduler/upstream_dispatch.py`):
+
+- The request goes to the least busy healthy server that has the model. *Max Concurrent* of the backend applies across all workers, where a worker sees another's requests after a quarter of a second at most. Requests that arrive at the same instant can therefore exceed it several times over, because each worker can fill the limit on its own: with 8 workers, a server limited to 2 got up to 7 at once in a test. A text-to-speech request keeps its place until the last audio is sent.
+- The configured speech-to-text model (`voice.stt_model`) is asked for even if no server listed it: servers are asked for their models at registration, on Refresh and at a restart, so a newly installed one may be missing from the list.
+- When all are busy the request waits its turn by fair share, up to 30 seconds for text to speech and 120 for speech to text, then gets a `503` with `Retry-After`.
+- When a server fails before it has sent any audio, another one is tried. A timeout is not tried again.
+- A caller who leaves while waiting leaves the queue, and is not charged.
+- `voice.tts_url` / `voice.stt_url` is one more server, used when no registered one is available. If it names a registered server, that server's state counts: **when every registered speech server is disabled or down and the setting names one of them or none, speech is off**. A server that is not registered keeps answering.
+
+**What is recorded.** Each request is in the audit log from the moment it waits, with its model, server, time and outcome, also from the chat page (`/chat/api/tts`, `/chat/api/stt`), which does not count toward limits or quota. The text and the audio are not stored, only their size (`input_chars`, `audio_bytes`).
 
 ### Admin Configuration
 
@@ -1861,25 +2043,25 @@ The backend connection settings (URLs, API keys) are shared between the chat UI 
 
 ### Limitations
 
-The Voice API is a thin proxy layer. It does not perform any audio processing itself -- it forwards requests to the upstream TTS/STT service and relays the response.
+The Voice API does not perform any audio processing itself -- it forwards requests to the upstream TTS/STT service and relays the response.
 
 **STT upload constraints:**
 - **50 MB** maximum upload size (the reverse proxy's `client_max_body_size`, set to `50m` in the bundled `nginx/nginx.conf`)
-- **600-second** (10-minute) proxy timeout to the upstream Whisper service, hardcoded in `voice_api.py`. The bundled nginx sets `proxy_read_timeout 720s`, so the application timeout is the one that fires first.
+- **600-second** (10-minute) proxy timeout to the upstream Whisper service, set in `voice_api.py`. The bundled nginx sets `proxy_read_timeout 780s`, so the application timeout is the one that fires first.
 - The entire audio file is buffered in memory before forwarding
 - No server-side audio segmentation or chunking
 
 The 50 MB upload cap, not the timeout, is what usually binds: 50 MB is roughly 52 minutes of 128 kbps MP3 (a one-hour file at that bitrate is about 57 MB), and higher bitrates or uncompressed WAV reach it far sooner. Within that size, a request survives up to 10 minutes of upstream transcription. Clients should still split long audio into chunks -- it keeps each upload well under both ceilings, avoids buffering a large file in RAM, and gives per-segment error recovery. See [STT Limitations & Long Audio](#stt-limitations--long-audio) in the API Reference for code examples.
 
-**Quota model:** Both TTS and STT use a flat per-request token cost regardless of input size. Admins can adjust the cost via the Voice API Config page.
+**Quota model:** Both TTS and STT use a flat per-request token cost regardless of input size. Admins can adjust the cost via the Voice API Config page. A failed request is free, and so is one whose caller left while it waited. Text to speech is charged when the audio ends, or when the caller stops listening.
 
 ### DB Config Keys
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `voice.tts_url` | string | (none) | TTS service base URL |
+| `voice.tts_url` | string | (none) | TTS service base URL, used when no registered server is available |
 | `voice.tts_api_key` | string | (none) | TTS service API key |
-| `voice.stt_url` | string | (none) | STT service base URL |
+| `voice.stt_url` | string | (none) | STT service base URL, used when no registered server is available |
 | `voice.stt_api_key` | string | (none) | STT service API key |
 | `voice.stt_model` | string | `"whisper-large-v3-turbo"` | Default STT model |
 | `voice.tts_enabled` | boolean | `false` | Enable TTS -- gates both the chat UI and `POST /v1/audio/speech` (404 when false) |
@@ -1924,7 +2106,7 @@ The blog editor includes:
 
 ## Configuration Reference
 
-All settings are loaded from environment variables or `.env` / `.env.prod` files. Variable names are case-insensitive. Inside Docker, whether a variable actually reaches the process depends on which Compose file you run -- see [Docker Compose env var passthrough](#docker-compose-env-var-passthrough).
+All settings are loaded from environment variables (and from `.env` / `.env.prod` files in the working directory when run outside Docker). Variable names are case-insensitive. Under Docker Compose they come from the host `.env` next to the compose file, and whether a variable actually reaches the process depends on which Compose file you run -- see [Docker Compose env var passthrough](#docker-compose-env-var-passthrough).
 
 Per-model and per-feature runtime tunables (chat defaults, voice, video presets and quotas, branding, retention windows) are **not** environment variables -- they live as rows in the `app_config` table and are edited from the Admin Dashboard. See [Runtime AppConfig](#runtime-appconfig-database-driven).
 
@@ -1934,9 +2116,10 @@ Per-model and per-feature runtime tunables (chat defaults, voice, video presets 
 |----------|------|---------|-------------|
 | `APP_NAME` | str | `MindRouter` | Application name |
 | `APP_VERSION` | str | (from `pyproject.toml`) | Application version |
-| `APP_BASE_URL` | str | `https://your-domain.example.com` (placeholder -- **no usable default**) | Public HTTPS origin of *this* deployment, scheme + host, no trailing path. **Must be set per deployment.** SSO redirect URIs (Azure/Google/OIDC) and SAML `Destination`/`Recipient` validation are derived from it rather than from request headers, so a wrong value sends users to another host and fails as `redirect_uri_mismatch`. `docker-compose.yml` passes it through with an *empty* default (`${APP_BASE_URL:-}`), so leaving it out of `.env` reaches the app as an empty string and the code falls back to the request's own scheme and `Host` header |
-| `MCP_SERVER_URL` | str | `http://127.0.0.1:8001` | Upstream address of the standalone single-worker MCP server that the mounted `/mcp/*` proxy forwards to |
-| `RUN_MIGRATIONS` | bool | `false` | When true, the app runs `alembic upgrade head` at startup before serving, so a fresh or unmigrated database does not crash-loop. Opt-in; run single-worker on first boot |
+| `APP_BASE_URL` | str | `https://your-domain.example.com` (placeholder -- **no usable default**) | Public HTTPS origin of *this* deployment, scheme + host, no trailing path. **Must be set per deployment.** SSO redirect URIs (Azure/Google/OIDC) and SAML `Destination`/`Recipient` validation are derived from it rather than from request headers, so a wrong value sends users to another host and fails as `redirect_uri_mismatch`. `docker-compose.yml` passes it through with an *empty* default (`${APP_BASE_URL:-}`), so leaving it out of `.env` reaches the app as an empty string, and every SSO login is then refused with an error banner (`sso_app_base_url_missing` in the log); nothing is derived from request headers. Under `docker-compose.prod.yml` a key missing from `.env` means the placeholder above |
+| `MCP_STREAMABLE_ENABLED` | bool | `true` | Serve MCP (the Streamable HTTP transport) at `POST /mcp` from the main app. `false` turns MCP off entirely. The legacy HTTP+SSE transport (`/mcp/sse`) and its separate single-worker service were removed in 2.9.122; those paths answer `410 Gone` with directions to `POST /mcp`, and `MCP_SERVER_URL` is no longer read |
+| `MCP_STREAMABLE_JSON_RESPONSE` | bool | `false` | `false` returns each MCP reply SSE-framed inside the POST response (the spec default); `true` returns a single `application/json` body. Set `true` if a fronting proxy buffers the streamed reply |
+| `RUN_MIGRATIONS` | bool | `false` | When true, the app runs `alembic upgrade head` at startup before serving, so a fresh or unmigrated database does not crash-loop. Opt-in; concurrent workers wait on a database lock, so one applies it. Under `docker-compose.prod.yml` it is read from `.env` or the shell (blank means `false`), never from `.env.prod` |
 | `DEBUG` | bool | `false` | Enable debug mode |
 | `RELOAD` | bool | `false` | Auto-reload on code changes (development) |
 | `MALLOC_ARENA_MAX` | int | `2` | glibc malloc arenas per process, read at process start (set in the image; compose passes it through to the app so `.env` can change it). glibc's default is 8 per CPU, and memory freed in a thread's arena is seldom returned to the OS; 2 limits how many copies of a busy moment's memory a worker can keep. `0` restores glibc's default. See docs/malloc-arena-deploy-notes.md |
@@ -1956,15 +2139,16 @@ Per-model and per-feature runtime tunables (chat defaults, voice, video presets 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `REDIS_URL` | str | `None` | Redis connection string (optional) |
+| `RATE_LIMIT_LOCAL_FALLBACK` | bool | `true` | While Redis is unreachable, each worker counts requests per minute by itself. `false` stops enforcing RPM limits until Redis is back |
 
 ### Security
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `SECRET_KEY` | str | `dev-secret-key-...` | JWT/session signing key (**change in production**) |
-| `JWT_ALGORITHM` | str | `HS256` | JWT signing algorithm |
-| `JWT_EXPIRATION_HOURS` | int | `24` | JWT token lifetime |
-| `SESSION_COOKIE_NAME` | str | `mindrouter_session` | Session cookie name |
+| `JWT_ALGORITHM` | str | `HS256` | Not used: nothing reads it |
+| `JWT_EXPIRATION_HOURS` | int | `24` | Not used: nothing reads it |
+| `SESSION_COOKIE_NAME` | str | `mindrouter_session` | Not used: nothing reads it |
 | `SESSION_COOKIE_SECURE` | bool | `false` | HTTPS-only cookies |
 | `SESSION_COOKIE_HTTPONLY` | bool | `true` | JavaScript-inaccessible cookies |
 | `SESSION_COOKIE_SAMESITE` | str | `lax` | SameSite cookie policy |
@@ -1978,8 +2162,8 @@ MindRouter supports four SSO providers: **Azure AD / Entra ID**, **Google**, **g
 - **Any subset can be enabled simultaneously.** The login page renders **one button per enabled provider**, in this fixed order: Azure AD, SAML, generic OIDC, Google.
 - **Local username/password accounts are always available.** SSO never disables the local login form (it is collapsed behind a "Sign in with a local account" toggle when SSO buttons are present). With no provider configured, `/login` is just the local login form.
 - **Restart after any change.** Settings are process-level and `lru_cache`d per worker; OIDC discovery documents and SAML IdP metadata are cached in-process for 1 hour. Recreate the container (`docker compose up -d`) after editing any SSO variable.
-- **`APP_BASE_URL` must be your public HTTPS origin.** OIDC redirect URIs and the SAML `Destination`/`Recipient` checks are derived from it rather than from request headers; if it is left blank the code falls back to the request's own scheme and `Host` header -- and the two paths differ, since the OIDC driver honors `X-Forwarded-Proto` while the SAML adapter does not, so behind a TLS-terminating proxy a blank value yields `http://` SAML URLs. Keep it set.
-- **SSO variables must actually reach the container**, and how that works differs between the two shipped stacks: `docker-compose.yml` forwards only the variables named in its `environment:` block (all SSO variables are already listed there), while `docker-compose.prod.yml` uses `env_file: .env.prod` and forwards every key in that file. See [Docker Compose env var passthrough](#docker-compose-env-var-passthrough). Secrets belong in the host `.env` / `.env.prod`, never in the repository.
+- **`APP_BASE_URL` must be your public HTTPS origin.** OIDC redirect URIs and the SAML `Destination`/`Recipient` checks are built from it, never from request headers (which a client controls). If it is blank, every SSO login is refused with an error banner and `sso_app_base_url_missing` in the log. Keep it set.
+- **SSO variables must actually reach the container**, and how that works differs between the two shipped stacks: `docker-compose.yml` forwards only the variables named in its `environment:` block (all SSO variables are already listed there), while `docker-compose.prod.yml` hands every key in `.env` to the container (and in `.env.prod`, on installs from before 2.9.124). See [Docker Compose env var passthrough](#docker-compose-env-var-passthrough). Secrets belong in the host `.env`, never in the repository.
 - **Database:** migration `068` adds `users.sso_provider` and `users.sso_subject`. Run `alembic upgrade head` after upgrading.
 
 For step-by-step IdP-side setup (Azure portal, Google Cloud console, Okta/Keycloak, Shibboleth, CILogon registration), see **[sso-configuration.md](sso-configuration.md)**.
@@ -2080,7 +2264,7 @@ All providers share the same semantics. On login, MindRouter looks up `(provider
 - **A rotating IdP subject locks a user out after their first login.** Because the guard fires on any set `sso_provider`, an IdP that issues transient or rotating subjects (a SAML transient NameID, for example) admits a user once and refuses every attempt afterwards: the new subject misses, the email match hits, and the account is already claimed. **Configure the IdP to release a persistent (or otherwise stable) NameID / subject.**
 - **Clearing a stale identity requires direct database access.** There is no admin UI or API for resetting `azure_oid` / `sso_provider` / `sso_subject`, so moving a user between providers -- or recovering an account stranded by a rotated subject -- means editing the `users` table by hand.
 - **Unclaimed accounts -- notably local password accounts -- are linked**, and the local password is retained, so both login methods keep working. Display name is refreshed from the IdP on every login; **department and college are refreshed for Azure AD only** -- the OIDC/Google and SAML profile mappers never populate those fields, so they stay empty for those providers.
-- **New users** are created with no password hash -- the account is SSO-only, cannot use the local login form, and there is currently no admin UI or API for adding a local password to it (that would mean a separate local account or direct database access) -- and land in the provider's `*_DEFAULT_GROUP`. **That group must already exist** -- create it on the admin Groups page first. Quota is seeded from the group's defaults. The username is the local part of the username hint (ePPN / `preferred_username`) or email, with `_<first 8 chars of subject>` appended on collision.
+- **New users** are created with no password hash -- the account is SSO-only, cannot use the local login form, and there is currently no admin UI or API for adding a local password to it (that would mean a separate local account or direct database access) -- and land in the provider's `*_DEFAULT_GROUP`. **That group must already exist** -- create it on the admin Groups page first. The account's limits come from that group. The username is the local part of the username hint (ePPN / `preferred_username`) or email, with `_<first 8 chars of subject>` appended on collision.
 - **Deactivated accounts** (`is_active = false`) are refused at login regardless of provider.
 
 #### SSO Security Posture
@@ -2143,7 +2327,7 @@ Colors, organization name, and logo selections are `branding.*` rows in `app_con
 
 ### Quotas (Deprecated)
 
-> **Note:** These per-role environment variables are **deprecated**. Use database-driven Groups instead (see [Groups](#groups)). These variables serve as fallbacks only.
+> **Note:** These per-role environment variables are **deprecated and not used**: nothing in the app reads them. Quotas and rate limits come from database-driven Groups (see [Groups](#groups)).
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
@@ -2202,7 +2386,7 @@ Colors, organization name, and logo selections are `branding.*` rows in `app_con
 | `MAX_REQUEST_SIZE` | int | `52428800` | Defined in `settings.py`, but **nothing in the application reads it** -- the app enforces no global body limit. The real ceiling is the reverse proxy: `client_max_body_size 50m` in the bundled `nginx/nginx.conf`, which is what returns `413` |
 | `BACKEND_REQUEST_TIMEOUT` | int | `300` | Total request timeout (seconds) |
 | `BACKEND_REQUEST_TIMEOUT_PER_ATTEMPT` | int | `180` | Per-attempt timeout (seconds). For a streamed response this bounds the wait for the **first byte** only |
-| `BACKEND_STREAM_IDLE_TIMEOUT` | int | `600` | How long a stream may stay silent **after it has started** (seconds). Longer than the first-byte limit because a model whose server sends a tool call only once it is complete (Kimi K3 on vLLM) is silent for as long as the call takes to write. Keep it below the front proxy's `proxy_read_timeout` (720 s); a node's own proxy in front of a backend may cut the connection sooner |
+| `BACKEND_STREAM_IDLE_TIMEOUT` | int | `600` | How long a stream may stay silent **after it has started** (seconds). Longer than the first-byte limit because a model whose server sends a tool call only once it is complete (Kimi K3 on vLLM) is silent for as long as the call takes to write. Keep it below the front proxy's `proxy_read_timeout` (780 s); a node's own proxy in front of a backend may cut the connection sooner |
 | `BACKEND_RETRY_MAX_ATTEMPTS` | int | `3` | Max total retry attempts |
 | `MODEL_LOOKUP_RETRY_ATTEMPTS` | int | `2` | When a configured model has no healthy backend, how many more times routing looks before answering 503 + `Retry-After` (0 = answer at once). Unknown model names are a 404 without waiting |
 | `MODEL_LOOKUP_RETRY_PAUSE_SECONDS` | float | `2.0` | Pause between those looks |
@@ -2257,8 +2441,8 @@ Colors, organization name, and logo selections are `branding.*` rows in `app_con
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `METRICS_ENABLED` | bool | `true` | Enable Prometheus metrics |
-| `METRICS_PREFIX` | str | `mindrouter` | Metrics name prefix |
+| `METRICS_ENABLED` | bool | `true` | Not used: `/metrics` is always served, without authentication |
+| `METRICS_PREFIX` | str | `mindrouter` | Not used: nothing reads it |
 | `OTEL_ENABLED` | bool | `false` | Enable OpenTelemetry |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | str | `None` | OpenTelemetry exporter endpoint |
 | `OTEL_SERVICE_NAME` | str | `mindrouter` | Value reported as `service.name` on exported traces |
@@ -2335,8 +2519,8 @@ In addition to the environment variables above, MindRouter stores runtime config
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `chat.core_models` | JSON array | `[]` | Models pinned to chat dropdown |
-| `sampling.policies` | JSON object | `{}` | Per-model `min_temperature` floor and `max_tokens` cap applied at the gateway (`"*"` = every model); see "Sampling guard rails" |
-| `scheduler.affinity` | JSON object | `{"enabled": false, "min_prompt_tokens": 8000, "max_skew": 4}` | Conversation affinity: keep a long conversation on the backend holding its prompt cache unless it has more than `max_skew` extra requests in flight; see "Conversation affinity" |
+| `sampling.policies` | JSON object | `{}` | Per-model `temperature` / `top_p` defaults, `min_temperature` floor and `max_tokens` cap applied at the gateway (`"*"` = every model without its own entry); see "Sampling defaults and guard rails" |
+| `scheduler.affinity` | JSON object | `{"enabled": false, "min_prompt_tokens": 8000, "max_skew": 4}` | Cache-aware routing: keep a long conversation on the backend holding its prompt in its prefix cache unless it has more than `max_skew` extra requests in flight; see "Cache-Aware Routing" |
 | `decisions.enabled` | boolean | `false` | **Experimental** System One API (`/v1/systemone`) master switch |
 | `decisions.default_model` | string | `qwen/qwen3.8-27b` | What `jev-latest` / a missing `model` resolves to: a vLLM model or an upstream name |
 | `decisions.allowed_models` | JSON array | `["qwen/qwen3.8-27b"]` | vLLM chat models that may be letter-scored (catalog names) |
@@ -2353,14 +2537,16 @@ In addition to the environment variables above, MindRouter stores runtime config
 | `chat.temperature` | float | (none) | Default temperature override |
 | `chat.think` | bool/string | (none) | Default thinking mode for the built-in chat UI (`true`/`false`/`"low"`/`"medium"`/`"high"`) |
 | `reasoning.default_effort` | string | `"medium"` | Gateway level sent when thinking is on and no level was given, on models that have levels; blank = each model's own default (Admin -> Settings) |
+| `rate_limits.default_rpm` | integer | `60` | MindRouter-wide aggregate requests-per-minute limit for groups without their own (Admin > Groups); `0` = no limit. Applies within 30 seconds. See [Rate Limiting](#rate-limiting) |
+| `rate_limits.model_rpm` | JSON object | `{}` | Each model's own requests-per-minute limit (Admin > Models): `name -> limit`, on top of the aggregate limit. Applies within 30 seconds |
 | `voice.tts_enabled` | boolean | `false` | Enable TTS "Read Aloud" in chat UI |
 | `voice.tts_provider` | string | `"kokoro"` | Chat TTS provider (`kokoro` or `openedai`) |
 | `voice.tts_voice` | string | `"af_heart"` | Default voice for chat TTS |
 | `voice.tts_speed` | float | `1.0` | Default playback speed (0.5--2.0) |
 | `voice.stt_enabled` | boolean | `false` | Enable microphone input in chat UI |
-| `voice.tts_url` | string | (none) | TTS service base URL |
+| `voice.tts_url` | string | (none) | TTS service base URL, used when no registered server is available |
 | `voice.tts_api_key` | string | (none) | TTS service API key |
-| `voice.stt_url` | string | (none) | STT service base URL |
+| `voice.stt_url` | string | (none) | STT service base URL, used when no registered server is available |
 | `voice.stt_api_key` | string | (none) | STT service API key |
 | `voice.stt_model` | string | `"whisper-large-v3-turbo"` | Default STT model |
 | `voice_api.tts_voices` | string | (see below) | Available TTS voices (newline-separated, restricts user choices) |
@@ -2433,9 +2619,9 @@ Blog posts use soft deletion -- a `deleted_at` timestamp is set rather than remo
 
 ## Deployment
 
-MindRouter is designed for deployment on Linux servers with NVIDIA GPUs. The full deployment guide covers:
+MindRouter is designed for deployment on Linux servers with NVIDIA GPUs: one gateway host runs the production stack, and GPU nodes run the inference engines and a sidecar agent. Install the gateway with the installer ([installer guide](installer.md)) or by hand ([deploy/DEPLOYMENT.md](../deploy/DEPLOYMENT.md)); [Installing on a server](#installing-on-a-server) compares the two. The installer does the guide's Steps 3, 5, 7, 8 and 10 (settings, certificate, build and start, first admin, verification) and its upgrades. The full deployment guide covers:
 
-- Rocky Linux 8 prerequisites and dependency installation
+- Docker and Git prerequisites (commands for Rocky Linux 8)
 - SSL/TLS configuration (self-signed and Let's Encrypt)
 - Reverse proxy: the production stack ships its own **nginx** container for TLS termination on ports 80/443, so no host web server is required. An external Apache reverse proxy is documented as an alternative
 - Firewall and SELinux configuration
@@ -2449,22 +2635,34 @@ For step-by-step production deployment instructions, see **[../deploy/DEPLOYMENT
 
 ### Docker Compose env var passthrough
 
-The repository ships **two different Compose stacks**, and they get their configuration in two different ways. `pydantic-settings` reads `.env` / `.env.prod` only from *inside* the container, and neither file is mounted into the image -- so how a variable reaches the process depends on which file you run:
+The repository ships **two different Compose stacks**, and they get their configuration in two different ways. `pydantic-settings` reads `.env` / `.env.prod` only from *inside* the container, and neither file is mounted into the image -- so how a variable reaches the process depends on which file you run. Both stacks are configured in the host `.env` next to the compose file:
 
 | | `docker-compose.yml` (development / host-network stack) | `docker-compose.prod.yml` (guide's production stack) |
 |---|---|---|
-| Mechanism | `environment:` block, one `- VAR=${VAR:-default}` line per variable | `env_file: - .env.prod` |
-| Passthrough | **Only variables explicitly listed** reach the container. Anything absent from the block is invisible to the app no matter what the host `.env` says | **Every key in `.env.prod`** reaches the container; no per-variable edit needed |
-| Adding a new setting | Add the setting to `settings.py` **and** add a matching `- NEW_VAR=${NEW_VAR:-}` line here | Add the key to `.env.prod` on the host |
+| Mechanism | `environment:` block, one `- VAR=${VAR:-default}` line per variable | `env_file:` `.env` (plus `.env.prod` when present, from installs before 2.9.124; `.env` wins when both set a key) |
+| Passthrough | **Only variables explicitly listed** reach the container. Anything absent from the block is invisible to the app no matter what the host `.env` says | **Every key in `.env`** reaches the container; no per-variable edit needed. Compose also reads `.env` for the `${...}` values in the compose file itself (`REDIS_PASSWORD`, the `*_HOST_PATH` directories, `UVICORN_WORKERS`, `RUN_MIGRATIONS`, `INSTALL_LIBREOFFICE`); those are never read from `.env.prod` |
+| Adding a new setting | Add the setting to `settings.py` **and** add a matching `- NEW_VAR=${NEW_VAR:-}` line here | Add the key to `.env` on the host |
 
 Consequences worth knowing:
 
 - `docker-compose.yml` currently forwards the database/Redis/secret basics, all SSO variables (including the `SAML_SP_*` key pair), `APP_BASE_URL`, `BRAVE_SEARCH_API_KEY`, OTel, MCP, `RESPONSES_API_ENABLED`, `RUN_MIGRATIONS`, the `AUDIT_LOG_*` capture toggles, and the full `VIDEO_*` and `BRANDING_*` blocks. Settings **not** in that list -- `THINKING_OFF_BY_DEFAULT`, `FIELD_VALIDATION`, the `SCHEDULER_*` and `BACKEND_*` tunables, the `RESPONSES_STORE_*` / `CONVERSATIONS_*` caps -- run at their `settings.py` defaults under that stack until a passthrough line is added.
-- `APP_BASE_URL` is forwarded with an **empty** default (`${APP_BASE_URL:-}`), so an unset value does not fall back to the `settings.py` placeholder; the app sees an empty string and derives URLs from request headers instead.
-- A bare `docker compose up -d` on a host deployed from the guide starts the *other* stack alongside the running one. Pass `-f docker-compose.prod.yml` on every command, or export `COMPOSE_FILE=docker-compose.prod.yml` in the deployment shell.
-- Secrets belong only in the host `.env` / `.env.prod`. Never commit them.
+- `APP_BASE_URL` is forwarded with an **empty** default (`${APP_BASE_URL:-}`), so an unset value does not fall back to the `settings.py` placeholder; the app sees an empty string and refuses SSO logins until it is set.
+- Both files sit in the same directory, so Compose gives them the same project name, and their services have the same names. On a host deployed from the guide, a bare `docker compose up -d` (without `COMPOSE_FILE`) therefore **replaces** the running production containers with `docker-compose.yml`'s definitions; it does not start a second stack. Pass `-f docker-compose.prod.yml` on every command, or keep `COMPOSE_FILE=docker-compose.prod.yml` in `.env` (as `.env.prod.example` does).
+- Secrets belong only in the host `.env` (or a legacy `.env.prod`). Never commit them.
 
-> **Database migrations:** MindRouter uses Alembic for schema migrations. Run `alembic upgrade head` inside the app container after deployment, or set `RUN_MIGRATIONS=1` to have the app apply them at startup before serving (run single-worker on first boot). When writing new migrations, note that MariaDB DDL is non-transactional -- a failed migration leaves partial state requiring manual cleanup. Always drop foreign key constraints before dropping their backing indexes (MariaDB error 1553).
+> **Database migrations:** MindRouter uses Alembic for schema migrations. Run `alembic upgrade head` in a one-off app container before the new app starts (`docker compose run --rm app alembic upgrade head`; see `deploy/DEPLOYMENT.md`), or set `RUN_MIGRATIONS=1` to have the app apply them at startup before serving (concurrent workers wait on a database lock, so one applies them). When writing new migrations, note that MariaDB DDL is non-transactional -- a failed migration leaves partial state requiring manual cleanup. Always drop foreign key constraints before dropping their backing indexes (MariaDB error 1553).
+
+### Install-time commands
+
+`python -m backend.app.bootstrap` (2.9.125) has three commands, run in a one-off app container. Each exits non-zero on a problem, and `--help` lists the exit statuses.
+
+| Command | What it does |
+|---------|--------------|
+| `check` | Checks the configuration without a database (`run --rm --no-deps`): example secrets, a `SECRET_KEY` the app would refuse, the shape of `APP_BASE_URL`, database and Redis URLs that disagree with `MYSQL_*` / `REDIS_PASSWORD`, SSO redirect URIs on another origin, `SameSite=strict` with SSO, invalid values. Prints setting names, never values. `--json` for scripts |
+| `schema` | Says whether the database schema matches this release: `current` (exit 0), `behind` or `missing` (1, run `alembic upgrade head`), `ahead` (5, a newer release migrated it), unreachable (6). `--json` for scripts |
+| `admin` | Creates the first admin account (password read from the terminal or the first line of stdin, at least 12 characters), its quota and an API key, and prints only the key on stdout. Changes nothing and exits 3 if any admin exists. Replaces `scripts/seed_dev_data.py` for production |
+
+The app runs the schema check at startup (`schema_current`, or `schema_behind` / `schema_missing` / `schema_ahead` with the revisions and the fix) and in `/readyz`.
 
 ---
 

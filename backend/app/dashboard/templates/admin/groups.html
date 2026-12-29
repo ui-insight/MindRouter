@@ -20,7 +20,7 @@
 
             {% if success %}
             <div class="alert alert-success alert-dismissible fade show" role="alert">
-                Group {{ success }} successfully.
+                {% if success == 'default_rpm' %}Default aggregate RPM limit saved.{% else %}Group {{ success }} successfully.{% endif %}
                 <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
             </div>
             {% endif %}
@@ -30,6 +30,29 @@
                 <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
             </div>
             {% endif %}
+
+            <div class="card mb-4">
+                <div class="card-body">
+                    <form method="POST" action="/admin/groups/default-rpm" class="row g-2 align-items-center">
+                        <div class="col-auto">
+                            <label for="default_rpm" class="col-form-label"><strong>Default aggregate RPM limit</strong></label>
+                        </div>
+                        <div class="col-auto">
+                            <input type="number" class="form-control form-control-sm" style="width: 8rem" id="default_rpm" name="default_rpm"
+                                   min="0" step="1" required value="{{ default_rpm }}" aria-describedby="default_rpm_help" {% if is_read_only %}disabled{% endif %}>
+                        </div>
+                        {% if not is_read_only %}
+                        <div class="col-auto">
+                            <button type="submit" class="btn btn-sm btn-primary">Save</button>
+                        </div>
+                        {% endif %}
+                        <div class="col-12 form-text" id="default_rpm_help">
+                            Requests per minute, to all models together, for each person whose group has no limit of its own (<code>0</code> = no limit).
+                            A group with its own number keeps it until you blank it. A limit set on a model (<a href="/admin/models">Models</a>) applies on top.
+                        </div>
+                    </form>
+                </div>
+            </div>
 
             <div class="row">
                 {% for group, user_count in groups %}
@@ -55,8 +78,12 @@
                                 <dd class="col-6"><code>{{ group.name }}</code></dd>
                                 <dt class="col-6">Token Budget</dt>
                                 <dd class="col-6">{% if group.token_budget == 0 %}<span class="badge bg-info">Unlimited</span>{% else %}{{ "{:,}".format(group.token_budget) }}{% endif %}</dd>
-                                <dt class="col-6">RPM Limit</dt>
-                                <dd class="col-6">{{ group.rpm_limit }}</dd>
+                                <dt class="col-6">Aggregate RPM Limit</dt>
+                                <dd class="col-6">
+                                    {%- set rpm = group.rpm_limit if group.rpm_limit is not none else default_rpm -%}
+                                    {% if rpm == 0 %}<span class="badge bg-info">Unlimited</span>{% else %}{{ "{:,}".format(rpm) }}{% endif %}
+                                    {% if group.rpm_limit is none %}<span class="badge bg-secondary">default</span>{% endif %}
+                                </dd>
                                 <dt class="col-6">Sched. Weight</dt>
                                 <dd class="col-6">{{ group.scheduler_weight }}</dd>
                                 <dt class="col-6">Key Expiry</dt>
@@ -110,8 +137,10 @@
                                             <input type="number" class="form-control form-control-sm" name="token_budget" id="token_budget_edit_{{ group.id }}" value="{{ group.token_budget }}" {% if group.token_budget == 0 %}disabled{% endif %}>
                                         </div>
                                         <div class="col-6 mb-2">
-                                            <label class="form-label small">RPM Limit</label>
-                                            <input type="number" class="form-control form-control-sm" name="rpm_limit" value="{{ group.rpm_limit }}">
+                                            <label class="form-label small" for="rpm_limit_edit_{{ group.id }}">Aggregate RPM Limit</label>
+                                            <input type="number" class="form-control form-control-sm" name="rpm_limit" id="rpm_limit_edit_{{ group.id }}" min="0" step="1"
+                                                   value="{{ group.rpm_limit if group.rpm_limit is not none else '' }}" placeholder="default ({{ default_rpm }})">
+                                            <div class="form-text">All models together. Blank = default, 0 = no limit</div>
                                         </div>
                                         <div class="col-6 mb-2">
                                             <label class="form-label small">Sched. Weight</label>
@@ -180,8 +209,9 @@
                             <input type="number" class="form-control" id="token_budget" name="token_budget" value="100000">
                         </div>
                         <div class="col-6 mb-3">
-                            <label for="rpm_limit" class="form-label">RPM Limit</label>
-                            <input type="number" class="form-control" id="rpm_limit" name="rpm_limit" value="30">
+                            <label for="rpm_limit" class="form-label">Aggregate RPM Limit</label>
+                            <input type="number" class="form-control" id="rpm_limit" name="rpm_limit" min="0" step="1" placeholder="default ({{ default_rpm }})">
+                            <div class="form-text">All models together. Blank = default, 0 = no limit</div>
                         </div>
                         <div class="col-6 mb-3">
                             <label for="scheduler_weight" class="form-label">Scheduler Weight</label>

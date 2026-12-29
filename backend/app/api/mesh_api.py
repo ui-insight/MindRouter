@@ -31,7 +31,10 @@ from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.auth import authenticate_request
-from backend.app.api.model_availability import AVAILABLE, model_availability, openai_error
+from backend.app.api.model_availability import UNAVAILABLE, UNKNOWN, model_availability, openai_error
+from backend.app.core.image_formats import DOCUMENT_FORMATS
+from backend.app.core.quota_budget import effective_token_budget, token_quota_exceeded
+from backend.app.core.rpm_limits import enforce_rpm
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.db import crud
 from backend.app.db.models import ApiKey, BackendEngine, MeshJob, MeshJobStatus, Modality, User
@@ -249,7 +252,7 @@ def sniff_image(data: bytes) -> str:
     from PIL import Image
 
     try:
-        with Image.open(io.BytesIO(data)) as img:
+        with Image.open(io.BytesIO(data), formats=DOCUMENT_FORMATS) as img:
             fmt = img.format
             width, height = img.size
     except Exception:
@@ -310,8 +313,8 @@ async def submit_mesh_job(
     registry = get_registry()
     requested = params.get("model") or await crud.get_config_json(db, "mesh.default_model", "default-mesh")
     model, _ = registry.resolve_alias(str(requested))
-    availability = await model_availability(registry, model)
-    if availability != AVAILABLE:
+    availability = await model_availability(registry, model, Modality.MESH_GENERATION)
+    if availability in (UNAVAILABLE, UNKNOWN):   # a model of another kind: 400 below
         code, detail, headers = openai_error(model, availability)
         raise HTTPException(status_code=code, detail=detail, headers=headers)
     if model not in await mesh_model_names(registry):
@@ -347,6 +350,8 @@ async def submit_mesh_job(
         raise _bad_request("remove_background", "'remove_background' must be auto, on or off")
 
     # ── Fairness, storage, quota ──────────────────────────────────────────
+    # A submit is one request, like any other.
+    await enforce_rpm(user, await crud.get_user_quota(db, user.id), api_key, model)
     # Serialize this user's submits: the count, the reservation and the insert
     # below happen under a row lock released by the commit (or rollback).
     await crud.lock_user_for_mesh_submit(db, user.id)
@@ -370,8 +375,9 @@ async def submit_mesh_job(
             )
     cost = await crud.compute_mesh_token_cost(db, texture=texture)
     if not await crud.reserve_mesh_tokens(db, user, cost):
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        quota = await crud.get_user_quota(db, user.id)  # the reservation may have started a new period
+        raise token_quota_exceeded(
+            quota, effective_token_budget(user, quota), needed=cost,
             detail=f"Insufficient token quota for this mesh (needs {cost:,} tokens).",
         )
 

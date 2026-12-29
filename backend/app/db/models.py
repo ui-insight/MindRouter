@@ -101,6 +101,23 @@ class BackendEngine(str, PyEnum):
 # only, never routable and never in the model catalog.
 MODELLESS_ENGINES = (BackendEngine.DLP, BackendEngine.DECISION, BackendEngine.MATTING, BackendEngine.EXTRACT)
 
+# What Admin > Backends calls each engine. Its two forms list all of them:
+# saving a backend whose engine is missing from the edit form would turn it into
+# the form's first one and drop its models.
+ENGINE_LABELS = {
+    BackendEngine.OLLAMA: "Ollama",
+    BackendEngine.VLLM: "vLLM",
+    BackendEngine.TTS: "Text to speech",
+    BackendEngine.STT: "Speech to text",
+    BackendEngine.DIFFUSION: "Image generation",
+    BackendEngine.VIDEO: "Video generation",
+    BackendEngine.MESH: "3D model generation",
+    BackendEngine.MATTING: "Matting server (transparent backgrounds)",
+    BackendEngine.DECISION: "Decision server (System One)",
+    BackendEngine.EXTRACT: "Extraction server (System One: Extract)",
+    BackendEngine.DLP: "DLP (GLiNER)",
+}
+
 
 class BackendStatus(str, PyEnum):
     """Backend health status."""
@@ -153,6 +170,18 @@ class Modality(str, PyEnum):
     IMAGE_GENERATION = "image_generation"
     VIDEO_GENERATION = "video_generation"
     MESH_GENERATION = "mesh_generation"
+    # Migration 099. Requests only: decision and extraction servers have no
+    # rows in ``models`` (MODELLESS_ENGINES).
+    DECISION = "decision"
+    EXTRACT = "extract"
+
+
+# Kinds of model that only their own endpoint can use. A text request (chat,
+# completion, embedding, rerank, tokenize, OCR) naming one is refused.
+SERVICE_MODALITIES = (
+    Modality.TTS, Modality.STT, Modality.IMAGE_GENERATION, Modality.VIDEO_GENERATION, Modality.MESH_GENERATION,
+    Modality.DECISION, Modality.EXTRACT,
+)
 
 
 # --- Image-to-mesh enums (see docs/mesh-api.md) ----------------------------
@@ -234,7 +263,9 @@ class Group(Base, TimestampMixin):
     display_name: Mapped[str] = mapped_column(String(100), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     token_budget: Mapped[int] = mapped_column(BigInteger, nullable=False, default=100000)
-    rpm_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
+    # Aggregate requests per minute for each member, all models together. NULL =
+    # the MindRouter-wide default, 0 = no limit. Read only in core/rpm_limits.py.
+    rpm_limit: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     scheduler_weight: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     is_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     is_auditor: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -366,7 +397,8 @@ class ApiKey(Base, TimestampMixin):
     last_used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     usage_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
 
-    # Rate limiting overrides (null = use quota defaults)
+    # Aggregate requests per minute for this key, in place of the person's; NULL
+    # or 0 = not set. Read only in core/rpm_limits.py.
     rpm_limit: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
     # Service key fields
@@ -469,7 +501,11 @@ class Quota(Base, TimestampMixin):
     )
     budget_period_days: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
 
-    # Rate limits
+    # Aggregate requests per minute for this person. NULL inherits the group's
+    # limit (the norm), 0 = no limit. Read only in core/rpm_limits.py.
+    rpm_limit_override: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # Not read since 2.9.138: the copy of the group's limit the previous
+    # release enforced, kept so the code can be rolled back. To be dropped.
     rpm_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
 
     # Scheduler weight override (null = use role default)

@@ -61,11 +61,9 @@ class Settings(BaseSettings):
     debug: bool = False
     reload: bool = False
 
-    # MCP server (standalone single-worker process, legacy SSE transport only)
-    mcp_server_url: str = "http://127.0.0.1:8001"
-
-    # Streamable HTTP transport (POST /mcp), served from the main app.
-    # Kill switch: turning this off leaves only the legacy /mcp/sse path.
+    # MCP server: the Streamable HTTP transport (POST /mcp), served from the
+    # main app. Kill switch: turning this off turns MCP off entirely (the
+    # legacy SSE transport was removed in 2.9.122; /mcp/sse answers 410).
     mcp_streamable_enabled: bool = True
     # False = SSE framing inside the POST response (spec default).
     # True = a single application/json body. Flip to True if the fronting

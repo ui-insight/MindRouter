@@ -48,6 +48,7 @@ from backend.app.api.model_availability import (
     AVAILABLE,
     RETRY_AFTER_SECONDS,
     UNAVAILABLE,
+    UNKNOWN,
     model_availability,
     unavailable_message,
 )
@@ -71,6 +72,7 @@ from backend.app.services.inference import (
     InferenceService,
     apply_reasoning_history_policy,
     count_request_text_chars,
+    get_sampling_policy,
     prefilter_reasoning_history,
 )
 from backend.app.settings import get_settings
@@ -85,19 +87,26 @@ def error_json(
     err_type: str = "invalid_request_error",
     code: Optional[str] = None,
     param: Optional[str] = None,
+    rate_limit: Optional[dict] = None,
 ) -> JSONResponse:
-    """OpenAI-shaped error envelope."""
-    return JSONResponse(
-        status_code=status_code,
-        content={
-            "error": {
-                "message": message,
-                "type": err_type,
-                "param": param,
-                "code": code,
-            }
-        },
-    )
+    """OpenAI-shaped error envelope, with which limit was reached next to it."""
+    content: dict = {
+        "error": {
+            "message": message,
+            "type": err_type,
+            "param": param,
+            "code": code,
+        }
+    }
+    if rate_limit is not None:
+        content["rate_limit"] = rate_limit
+    return JSONResponse(status_code=status_code, content=content)
+
+
+def _not_found_message(model: str, availability: str) -> str:
+    if availability == UNKNOWN:
+        return f"The model '{model}' does not exist or you do not have access to it."
+    return unavailable_message(model, availability)  # a model of another kind
 
 
 def _reshape_http_exception(e: HTTPException) -> JSONResponse:
@@ -117,7 +126,8 @@ def _reshaped_http_exception_body(e: HTTPException) -> JSONResponse:
     message = detail if isinstance(detail, str) else str(detail)
     if e.status_code == 429:
         code = "insufficient_quota" if "quota" in message.lower() else "rate_limit_exceeded"
-        return error_json(429, message, err_type="requests", code=code)
+        rate_limit = getattr(e, "rate_limit", None)  # core/limit_errors.py
+        return error_json(429, message, err_type="requests", code=code, rate_limit=rate_limit)
     if getattr(e, "model_unavailable", False) is True:
         # Routing's answer for a configured model with no healthy backend
         # (inference.ModelUnavailableError).
@@ -288,9 +298,14 @@ async def responses(
             return response
         return error_json(
             404,
-            f"The model '{ctx.model}' does not exist or you do not have access to it.",
+            _not_found_message(ctx.model, _availability),
             code="model_not_found",
         )
+
+    # Echo the sampling values that will run (client's, else the resolved
+    # model's policy default), not OpenAI's 1.0 / 1.0. The request itself
+    # gets the same defaults per attempt in apply_sampling_policy.
+    ctx.resolve_sampling(await get_sampling_policy(canonical.model))
 
     service = InferenceService(db)
 
@@ -299,7 +314,7 @@ async def responses(
     # iteration — too late for a clean 429, and check_rpm increments
     # a Redis counter so it must not run twice).
     try:
-        await service._check_quota(user, api_key)
+        await service._check_quota(user, api_key, model=canonical.model)
     except HTTPException as e:
         return _reshape_http_exception(e)
 
@@ -540,9 +555,11 @@ async def count_input_tokens(
     # tokenizer, so it must respect the same RPM limit as the metered inference
     # endpoints, and reject inputs too large to count cheaply. No token-cost
     # quota is debited here — counting tokens is not billed generation.
+    registry = get_registry()
+    canonical.model, _ = registry.resolve_alias(canonical.model)
     service = InferenceService(db)
     try:
-        await service._check_quota(user, api_key)
+        await service._check_quota(user, api_key, model=canonical.model)
     except HTTPException as e:
         return _reshape_http_exception(e)
 
@@ -557,22 +574,17 @@ async def count_input_tokens(
             413, "Input too large to tokenize", code="input_too_large",
         )
 
-    registry = get_registry()
-    canonical.model, _ = registry.resolve_alias(canonical.model)
     backends = await registry.get_backends_with_model(canonical.model)
     if not backends:
-        if await registry.model_is_configured(canonical.model):
+        _availability = await model_availability(registry, canonical.model)
+        if _availability in (AVAILABLE, UNAVAILABLE):  # AVAILABLE: back since the line above
             return error_json(
                 503,
                 unavailable_message(ctx.model, UNAVAILABLE),
                 err_type="service_unavailable",
                 code="model_unavailable",
             )
-        return error_json(
-            404,
-            f"The model '{ctx.model}' does not exist or you do not have access to it.",
-            code="model_not_found",
-        )
+        return error_json(404, _not_found_message(ctx.model, _availability), code="model_not_found")
 
     # Prefer a vLLM backend for an exact chat-template-aware count.
     backend = next(

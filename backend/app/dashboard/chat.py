@@ -32,6 +32,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.canonical_schemas import CanonicalModelInfo
 from backend.app.core.latex_normalize import normalize_latex
 from backend.app.core.pathsafe import PathEscapeError, resolve_under
+from backend.app.core.image_formats import DOCUMENT_FORMATS
+from backend.app.core.rpm_limits import enforce_rpm, real_model_name
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.core.translators.openai_in import OpenAIInTranslator
 from backend.app.db import crud
@@ -41,6 +43,7 @@ from backend.app.db.models import ApiKey, User
 from backend.app.db.session import get_async_db, get_async_db_context
 from backend.app.dashboard.routes import get_effective_user_id, get_session_user_id, get_masquerade_user_id
 from backend.app.logging_config import get_logger
+from backend.app.services import speech
 from backend.app.services.inference import InferenceService
 from backend.app.core.client_ip import get_client_ip
 from backend.app.services.web_search import brave_web_search, format_search_results
@@ -114,7 +117,7 @@ def _generate_image_thumbnail(file_bytes: bytes) -> Optional[bytes]:
     """
     from PIL import Image
 
-    img = Image.open(io.BytesIO(file_bytes))
+    img = Image.open(io.BytesIO(file_bytes), formats=DOCUMENT_FORMATS)
     if img.mode in ("RGBA", "P"):
         img = img.convert("RGB")
     w, h = img.size
@@ -134,7 +137,7 @@ def _generate_medium_thumbnail(file_bytes: bytes) -> bytes:
     """
     from PIL import Image
 
-    img = Image.open(io.BytesIO(file_bytes))
+    img = Image.open(io.BytesIO(file_bytes), formats=DOCUMENT_FORMATS)
     if img.mode in ("RGBA", "P"):
         img = img.convert("RGB")
     w, h = img.size
@@ -250,7 +253,7 @@ def _process_image(file_bytes: bytes) -> bytes:
     """Resize image to max 1536px on longest side and compress as JPEG q85."""
     from PIL import Image
 
-    img = Image.open(io.BytesIO(file_bytes))
+    img = Image.open(io.BytesIO(file_bytes), formats=DOCUMENT_FORMATS)
     if img.mode in ("RGBA", "P"):
         img = img.convert("RGB")
 
@@ -409,7 +412,7 @@ async def chat_page(
         notice["enabled"] = False
 
     return templates.TemplateResponse(
-        "chat.html",
+        request, "chat.html",
         {
             "request": request,
             "user": user,
@@ -784,6 +787,11 @@ async def chat_upload(
                             )
                             ocr_live_key = first_live_api_key(ocr_api_keys)
                             if ocr_user and ocr_live_key:
+                                # One document is one request, as on /v1/ocr.
+                                await enforce_rpm(
+                                    ocr_user, await crud.get_user_quota(db, user_id), ocr_live_key,
+                                    real_model_name(ocr_config["model"]),
+                                )
                                 # Only reads so far: release the pooled
                                 # connection before OCR, which may wait for a
                                 # slot and then run for minutes.
@@ -1086,6 +1094,14 @@ async def chat_completions(
     # Commit user message + attachment links before streaming
     await db.commit()
 
+    # Before the web search below, which costs money. The message stays saved:
+    # the page has already emptied its input box.
+    service = InferenceService(db)
+    try:
+        await service._check_quota(user, api_key, model=model)
+    except HTTPException as e:
+        return JSONResponse({"error": e.detail}, status_code=e.status_code)
+
     # Load full conversation history from DB
     messages = await chat_crud.get_conversation_messages(db, conversation_id)
 
@@ -1187,8 +1203,6 @@ async def chat_completions(
     except Exception as e:
         return JSONResponse({"error": f"Invalid request: {e}"}, status_code=400)
 
-    service = InferenceService(db)
-
     if canonical.stream:
         # We need to capture the full response to save as assistant message
         async def generate():
@@ -1196,7 +1210,7 @@ async def chat_completions(
             normalized = ""
             try:
                 async for chunk in service.stream_chat_completion(
-                    canonical, user, api_key, request
+                    canonical, user, api_key, request, skip_quota_check=True
                 ):
                     # Parse chunk to capture content
                     if isinstance(chunk, bytes):
@@ -1265,7 +1279,7 @@ async def chat_completions(
     else:
         try:
             result = await service.chat_completion(
-                canonical, user, api_key, request
+                canonical, user, api_key, request, skip_quota_check=True
             )
             # Save assistant message
             assistant_content = ""
@@ -1321,22 +1335,15 @@ async def chat_tts_proxy(
     request: Request,
     db: AsyncSession = Depends(get_async_db),
 ):
-    """Proxy TTS requests to the configured TTS service."""
-    user_id = get_session_user_id(request)
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Not authenticated")
+    """Read text aloud. Scheduled and recorded like /v1/audio/speech, but not
+    counted toward the person's limits or quota: the page sends one request per
+    sentence of an answer that was counted already."""
+    user, api_key = await _get_chat_user(request, db)
+    user_id = user.id
 
     tts_enabled = await crud.get_config_json(db, "voice.tts_enabled", False)
     if not tts_enabled:
         raise HTTPException(status_code=404, detail="TTS is not enabled")
-
-    # Prefer a registered TTS backend; fall back to the legacy config URL.
-    from backend.app.services.voice_router import resolve_voice_backend
-
-    tts_target = await resolve_voice_backend(db, "tts")
-    if tts_target is None:
-        raise HTTPException(status_code=500, detail="TTS service URL not configured")
-    tts_url = tts_target.url
 
     body = await request.json()
     text = body.get("text", "").strip()
@@ -1360,37 +1367,21 @@ async def chat_tts_proxy(
     )
     tts_provider = await crud.get_config_json(db, "voice.tts_provider", "kokoro")
 
-    headers = {"Content-Type": "application/json"}
-    if tts_target.api_key:
-        headers["Authorization"] = f"Bearer {tts_target.api_key}"
-
-    payload = {
-        "model": tts_provider,
-        "input": text,
-        "voice": tts_voice,
-        "speed": tts_speed,
-        "response_format": "mp3",
-    }
-
-    import httpx
-
-    async def stream_audio():
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                async with client.stream(
-                    "POST",
-                    f"{tts_url.rstrip('/')}/v1/audio/speech",
-                    json=payload,
-                    headers=headers,
-                ) as resp:
-                    if resp.status_code != 200:
-                        return
-                    async for chunk in resp.aiter_bytes(4096):
-                        yield chunk
-        except Exception as e:
-            logger.warning("tts_proxy_error", error=str(e))
-
-    return StreamingResponse(stream_audio(), media_type="audio/mpeg")
+    try:
+        return await speech.speak(
+            db, user=user, api_key=api_key, http_request=request, endpoint="/chat/api/tts", billed=False,
+            payload={
+                # OpenedAI Speech lists its models under OpenAI's names.
+                "model": real_model_name("tts-1" if tts_provider == "openedai" else tts_provider),
+                "input": text,
+                "voice": tts_voice,
+                "speed": tts_speed,
+                "response_format": "mp3",
+            },
+        )
+    except speech.UnknownModel as e:
+        logger.warning("chat_tts_unknown_model", model=str(e))
+        raise HTTPException(status_code=502, detail="No TTS server has the configured model") from None
 
 
 @chat_router.post("/chat/api/stt")
@@ -1399,49 +1390,24 @@ async def chat_stt_proxy(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_async_db),
 ):
-    """Proxy STT requests to the configured STT service."""
-    user_id = get_session_user_id(request)
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Not authenticated")
+    """Dictation. Scheduled and recorded like /v1/audio/transcriptions, but not
+    counted toward the person's limits or quota."""
+    user, api_key = await _get_chat_user(request, db)
 
     stt_enabled = await crud.get_config_json(db, "voice.stt_enabled", False)
     if not stt_enabled:
         raise HTTPException(status_code=404, detail="STT is not enabled")
 
-    # Prefer a registered STT backend; fall back to the legacy config URL.
-    from backend.app.services.voice_router import resolve_voice_backend
-
-    stt_target = await resolve_voice_backend(db, "stt")
-    if stt_target is None:
-        raise HTTPException(status_code=500, detail="STT service URL not configured")
-    stt_url = stt_target.url
-
-    stt_model = await crud.get_config_json(db, "voice.stt_model", "whisper-large-v3-turbo")
-
-    headers = {}
-    if stt_target.api_key:
-        headers["Authorization"] = f"Bearer {stt_target.api_key}"
-
+    stt_model = real_model_name(await crud.get_config_json(db, "voice.stt_model", None) or "whisper-large-v3-turbo")
     audio_data = await file.read()
 
-    import httpx
-
     try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            resp = await client.post(
-                f"{stt_url.rstrip('/')}/v1/audio/transcriptions",
-                files={"file": (file.filename or "audio.webm", audio_data, file.content_type or "application/octet-stream")},
-                data={"model": stt_model},
-                headers=headers,
-            )
-            if resp.status_code != 200:
-                logger.warning("stt_proxy_error", status=resp.status_code, body=resp.text[:500])
-                raise HTTPException(status_code=502, detail="STT service error")
-            result = resp.json()
-            return JSONResponse({"text": result.get("text", "")})
-    except httpx.TimeoutException as e:
-        logger.warning("stt_proxy_timeout", error=str(e))
-        raise HTTPException(status_code=502, detail="STT service timed out (model may be loading)")
-    except httpx.HTTPError as e:
-        logger.warning("stt_proxy_error", error=str(e))
-        raise HTTPException(status_code=502, detail=f"STT service unavailable: {e}")
+        resp = await speech.transcribe(
+            db, user=user, api_key=api_key, http_request=request, endpoint="/chat/api/stt", billed=False,
+            file=(file.filename or "audio.webm", audio_data, file.content_type or "application/octet-stream"),
+            data={"model": stt_model}, default=stt_model, timeout=120.0,
+        )
+    except speech.UnknownModel as e:
+        logger.warning("chat_stt_unknown_model", model=str(e))
+        raise HTTPException(status_code=502, detail="No STT server has the configured model") from None
+    return JSONResponse({"text": resp.json().get("text", "")})

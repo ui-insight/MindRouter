@@ -231,14 +231,11 @@ class TestConfigFallback:
         assert await vr.resolve_voice_backend(MagicMock(), "tts") is None
 
 
-class TestAllRequestPathsUseTheResolver:
-    """Every path that DIALS a voice service must go through the resolver.
-
-    Reading ``voice.tts_url`` / ``voice.stt_url`` directly bypasses health
-    checks, circuit breakers and failover — it is exactly the bypass this
-    change exists to remove. The admin Voice Config page is the one legitimate
-    reader: it loads those keys to render the form and writes them on save.
-    """
+class TestWhoReadsTheUrls:
+    """Speech requests choose their server in services/speech.py, which knows
+    each server's health, circuit and limit. Reading ``voice.tts_url`` /
+    ``voice.stt_url`` elsewhere would go around that. The admin Voice Config
+    page edits them, and the list of voices asks this resolver."""
 
     _APP = Path(__file__).resolve().parents[2]
 
@@ -255,12 +252,12 @@ class TestAllRequestPathsUseTheResolver:
                 if key in src:
                     offenders.append(f"{name} reads {key}")
         assert not offenders, (
-            "voice request paths must resolve through voice_router: " + "; ".join(offenders)
+            "voice request paths must go through services/speech.py: " + "; ".join(offenders)
         )
 
-    def test_request_paths_call_the_resolver(self):
+    def test_request_paths_use_the_speech_service(self):
         for name, src in self._request_path_sources().items():
-            assert "resolve_voice_backend" in src, f"{name} does not use the resolver"
+            assert "speech.speak(" in src and "speech.transcribe(" in src, name
 
     def test_admin_voice_config_page_still_manages_the_legacy_keys(self):
         """The fallback must stay editable until it is retired."""
@@ -291,40 +288,3 @@ class TestContract:
         assert set(vr._LEGACY_KEYS) == {"tts", "stt"}
         assert vr._LEGACY_KEYS["tts"] == ("voice.tts_url", "voice.tts_api_key")
         assert vr._LEGACY_KEYS["stt"] == ("voice.stt_url", "voice.stt_api_key")
-
-
-class TestBackendAttributionIsRecorded:
-    """Registry routing is only half the win if the request row cannot say
-    which backend served it.
-
-    Before this, every voice row had `backend_id` NULL — the exact gap
-    registry routing was introduced to close — so per-backend latency, failure
-    attribution and "which GPU did the work" were blind for TTS and STT while
-    every other modality had them.
-    """
-
-    def _src(self):
-        from pathlib import Path
-        return (Path(__file__).resolve().parents[2] / "api" / "voice_api.py").read_text()
-
-    def test_recorder_accepts_and_persists_backend_id(self):
-        src = self._src()
-        i = src.index("async def _record_and_complete")
-        block = src[i:i + 2000]
-        assert "backend_id: Optional[int] = None" in block
-        assert "db_request.backend_id = backend_id" in block
-
-    def test_every_call_site_passes_it(self):
-        """A missed call site silently reverts that path to a NULL backend."""
-        src = self._src()
-        calls = src.count("await _record_and_complete(")
-        passes = src.count("backend_id=target.backend_id")
-        assert calls == passes, (
-            f"{calls} _record_and_complete call sites but only {passes} pass "
-            "backend_id — the others record a NULL backend"
-        )
-
-    def test_legacy_fallback_records_null_not_a_crash(self):
-        """A config-fallback target has backend_id None by construction, which
-        must stay a NULL column rather than an error."""
-        assert "target.backend_id if target else None" in self._src()

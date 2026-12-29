@@ -1204,6 +1204,7 @@ class TestEndpoints:
         monkeypatch.setattr("backend.app.services.image_policy.evaluate_prompt", judge)
         monkeypatch.setattr(api, "get_registry", lambda: registry)
         monkeypatch.setattr(api, "model_availability", AsyncMock(return_value=api.AVAILABLE))
+        monkeypatch.setattr(api.InferenceService, "_check_quota", AsyncMock())
         canonical = await api._prepare_image_canonical(
             db=object(), request=MagicMock(), user=MagicMock(id=1), api_key=MagicMock(id=2),
             request_id="img-1", endpoint="/v1/images/generations", params=params)
@@ -1505,8 +1506,9 @@ class TestEngine:
         assert sorted(p.name for p in versions.glob("*_089_*.py")) == [path.name]
 
     def test_admin_can_register_and_edit_one(self):
-        html = (_APP / "dashboard" / "templates" / "admin" / "backends.html").read_text()
-        assert html.count('<option value="matting"') == 2
+        from backend.app.db.models import ENGINE_LABELS, BackendEngine
+
+        assert ENGINE_LABELS[BackendEngine.MATTING]     # both forms list these (test_model_kinds.py)
 
 
 class TestDocs:

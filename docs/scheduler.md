@@ -112,9 +112,9 @@ The backend with the highest total score is selected:
 selected_backend = argmax(backends, key=lambda b: b.total_score)
 ```
 
-### Conversation Affinity
+### Cache-Aware Routing (Conversation Affinity)
 
-Off by default; the admin turns it on under Admin -> Settings -> Conversation Affinity (`app_config` key `scheduler.affinity`: `{"enabled": bool, "min_prompt_tokens": int, "max_skew": int}`, default 8000 tokens and 4 requests).
+Backend selection can take the prefix cache into account: a long conversation's next turn goes to the backend that already holds its prompt, so only the new tokens are prefilled. Off by default; the admin turns it on under Admin -> Settings -> Conversation Affinity (`app_config` key `scheduler.affinity`: `{"enabled": bool, "min_prompt_tokens": int, "max_skew": int}`, default 8000 tokens and 4 requests).
 
 Each backend keeps the prompts it just processed in its prefix cache, so a conversation's next turn only needs its new messages processed on the backend that served the previous turn. Load-only scoring alternates an agent's turns between a model's backends, and every switch reprocesses the whole conversation: on gemma-4-31b (two backends, 130k-230k-token agent sessions) switched turns took a median 131 s against 19.5 s for turns that stayed, and each switch held up every other request on that backend.
 

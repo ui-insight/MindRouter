@@ -50,7 +50,7 @@ def test_models_declare_mesh_members():
     engines = _enum_values(src, "BackendEngine")
     # mesh was appended by 091; later migrations (092, extract) append after it.
     assert engines[engines.index("mesh") - 1] == "matting" and engines.index("mesh") == 9
-    assert _enum_values(src, "Modality")[-1] == "mesh_generation"
+    assert _enum_values(src, "Modality").index("mesh_generation") == 9     # 099 appends after it
     assert _enum_values(src, "MeshJobStatus") == ["queued", "rendering", "completed", "failed", "cancelled"]
     assert re.search(r"mesh_generation_enabled: Mapped\[bool\] = mapped_column\(Boolean, default=False, nullable=False, server_default=\"0\"\)", src)
     assert '__tablename__ = "mesh_jobs"' in src
@@ -66,8 +66,9 @@ def test_migration_enum_lists_match_the_models():
         n for n in ast.parse(mig).body
         if isinstance(n, ast.Assign) and n.targets[0].id in ("OLD_MODALITY", "NEW_MODALITY", "OLD_ENGINE", "NEW_ENGINE")
     ], type_ignores=[]), "m", "exec"), ns)
-    assert _sql_values(ns["NEW_MODALITY"]) == _enum_values(models, "Modality")
-    # Later migrations (092, extract) only append to the engine list.
+    # Later migrations only append: 099 (decision, extract) to this list, 092 (extract) to the engines.
+    orm_modalities = _enum_values(models, "Modality")
+    assert orm_modalities[:len(_sql_values(ns["NEW_MODALITY"]))] == _sql_values(ns["NEW_MODALITY"])
     orm_engines = _enum_values(models, "BackendEngine")
     assert orm_engines[:len(_sql_values(ns["NEW_ENGINE"]))] == _sql_values(ns["NEW_ENGINE"])
     # Only one value appended to each.

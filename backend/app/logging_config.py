@@ -98,11 +98,19 @@ def setup_logging() -> None:
 
     # File handler (if configured)
     handlers: list[logging.Handler] = [console_handler]
+    file_error: OSError | None = None
     if settings.log_file:
-        file_handler = logging.FileHandler(settings.log_file)
-        file_handler.setFormatter(formatter)
-        file_handler.setLevel(log_level)
-        handlers.append(file_handler)
+        try:
+            file_handler = logging.FileHandler(settings.log_file)
+        except OSError as exc:
+            # A log file that cannot be opened (a missing or root-owned
+            # directory, a full disk) must not stop the app from starting:
+            # it still logs to stdout, and says so once logging is set up.
+            file_error = exc
+        else:
+            file_handler.setFormatter(formatter)
+            file_handler.setLevel(log_level)
+            handlers.append(file_handler)
 
     # Root logger configuration
     root_logger = logging.getLogger()
@@ -112,6 +120,14 @@ def setup_logging() -> None:
     # Quiet noisy loggers
     for logger_name in ["uvicorn.access", "httpx", "httpcore"]:
         logging.getLogger(logger_name).setLevel(logging.WARNING)
+
+    if file_error is not None:
+        structlog.get_logger(__name__).error(
+            "log_file_unavailable",
+            log_file=settings.log_file,
+            error=str(file_error),
+            note="logging to stdout only; check that the directory exists and uid 1000 can write to it",
+        )
 
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:

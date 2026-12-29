@@ -1,5 +1,7 @@
 # 2.9.95 (ocr-load-guard) Deploy Notes — `.env` CHANGE REQUIRED
 
+> **Since 2.9.122 there is no `mcp` service** (MCP is served by the app at `POST /mcp`). Skip any `docker compose restart mcp` step below.
+
 > **This release must ship together with a change to production's `.env`.** The
 > database connection pools in `/opt/mindrouter/.env` are larger than MariaDB
 > allows, which is how the 2026-11-05 OCR flood became "Too many connections"

@@ -54,7 +54,8 @@ from backend.app.core.translators import DiffusionOutTranslator, OllamaOutTransl
 from backend.app.core.translators.vllm_out import (
     reasoning_promotion_applies as _reasoning_promotion_applies,
 )
-from backend.app.core.quota_budget import effective_token_budget
+from backend.app.core.quota_budget import effective_token_budget, token_quota_exceeded
+from backend.app.core.rpm_limits import enforce_rpm
 from backend.app.db import crud
 from backend.app.db.models import ApiKey, Backend, BackendEngine, BackendStatus, Modality, User
 from backend.app.logging_config import get_logger
@@ -437,18 +438,32 @@ async def _get_sampling_policies() -> dict:
     return policies
 
 
+async def get_sampling_policy(model_name: Optional[str]):
+    """The admin sampling policy that applies to a (resolved) model, or None."""
+    from backend.app.core.sampling_policy import policy_for
+    policies = await _get_sampling_policies()
+    return policy_for(policies, model_name) if policies else None
+
+
 async def apply_sampling_policy(request, model_name: str) -> None:
-    """Clamp temperature / max_tokens to the model's admin policy, if any.
+    """Apply the model's admin sampling policy, if any: fill the temperature /
+    top_p defaults the client left out, then clamp temperature / max_tokens.
 
     Runs right after apply_reasoning_policy on every attempt, so it covers
-    chat, completions, Responses and Anthropic requests alike. Logged, never
-    rejected: the client gets its answer at the clamped values.
+    chat, completions, Responses and Anthropic requests alike. A retry goes to
+    another replica of the same model, so values filled on the first attempt
+    stay right. Logged, never rejected: the client gets its answer at the
+    clamped values.
     """
-    from backend.app.core.sampling_policy import apply_policy, policy_for
-    policies = await _get_sampling_policies()
-    if not policies:
+    from backend.app.core.sampling_policy import apply_policy, fill_defaults
+    policy = await get_sampling_policy(model_name)
+    if policy is None:
         return
-    changes = apply_policy(request, policy_for(policies, model_name))
+    filled = fill_defaults(request, policy)
+    if filled:
+        # Routine (every request that omits them): debug, not info.
+        logger.debug("sampling_defaults_applied", model=model_name, **filled)
+    changes = apply_policy(request, policy)
     if changes:
         logger.info(
             "sampling_policy_applied", model=model_name,
@@ -1106,7 +1121,7 @@ class InferenceService:
         """
         # Check quota
         if not skip_quota_check:
-            await self._check_quota(user, api_key, check_rpm=not skip_rpm_check)
+            await self._check_quota(user, api_key, check_rpm=not skip_rpm_check, model=request.model)
 
         # Create audit record
         db_request = await self._create_request_record(
@@ -1170,7 +1185,7 @@ class InferenceService:
         runs on first iteration, after the status line is already sent.
         """
         if not skip_quota_check:
-            await self._check_quota(user, api_key)
+            await self._check_quota(user, api_key, model=request.model)
 
         db_request = await self._create_request_record(
             request, user, api_key, http_request, endpoint,
@@ -1347,7 +1362,7 @@ class InferenceService:
         http_request: Request,
     ) -> Dict[str, Any]:
         """Handle embedding request."""
-        await self._check_quota(user, api_key)
+        await self._check_quota(user, api_key, model=request.model)
 
         db_request = await self._create_request_record(
             request, user, api_key, http_request, "/v1/embeddings",
@@ -1393,7 +1408,7 @@ class InferenceService:
         http_request: Request,
     ) -> Dict[str, Any]:
         """Handle rerank request."""
-        await self._check_quota(user, api_key)
+        await self._check_quota(user, api_key, model=request.model)
 
         db_request = await self._create_request_record(
             request, user, api_key, http_request, "/v1/rerank",
@@ -1439,7 +1454,7 @@ class InferenceService:
         http_request: Request,
     ) -> Dict[str, Any]:
         """Handle score request."""
-        await self._check_quota(user, api_key)
+        await self._check_quota(user, api_key, model=request.model)
 
         db_request = await self._create_request_record(
             request, user, api_key, http_request, "/v1/score",
@@ -1483,10 +1498,13 @@ class InferenceService:
         user: User,
         api_key: ApiKey,
         http_request: Request,
+        skip_quota_check: bool = False,
     ) -> Dict[str, Any]:
-        """Handle image generation request."""
+        """Handle image generation request. ``skip_quota_check`` as in
+        stream_chat_completion: the image routes check before the policy judge."""
         started = time.monotonic()
-        await self._check_quota(user, api_key)
+        if not skip_quota_check:
+            await self._check_quota(user, api_key, model=request.model)
 
         db_request = await self._create_request_record(
             request, user, api_key, http_request, "/v1/images/generations",
@@ -1537,7 +1555,7 @@ class InferenceService:
         http_request: Request,
     ) -> Dict[str, Any]:
         """Handle Ollama chat request (non-streaming)."""
-        await self._check_quota(user, api_key)
+        await self._check_quota(user, api_key, model=request.model)
 
         db_request = await self._create_request_record(
             request, user, api_key, http_request, "/api/chat"
@@ -1577,9 +1595,12 @@ class InferenceService:
         user: User,
         api_key: ApiKey,
         http_request: Request,
+        skip_quota_check: bool = False,
     ) -> AsyncIterator[bytes]:
-        """Handle streaming Ollama chat request."""
-        await self._check_quota(user, api_key)
+        """Handle streaming Ollama chat request. ``skip_quota_check`` as in
+        stream_chat_completion."""
+        if not skip_quota_check:
+            await self._check_quota(user, api_key, model=request.model)
 
         db_request = await self._create_request_record(
             request, user, api_key, http_request, "/api/chat"
@@ -1711,10 +1732,13 @@ class InferenceService:
         user: User,
         api_key: ApiKey,
         http_request: Request,
+        skip_quota_check: bool = False,
     ) -> AsyncIterator[bytes]:
         """Handle streaming Ollama generate request."""
         # Reuse chat streaming with different endpoint recorded
-        async for chunk in self.stream_ollama_chat(request, user, api_key, http_request):
+        async for chunk in self.stream_ollama_chat(
+            request, user, api_key, http_request, skip_quota_check=skip_quota_check
+        ):
             yield chunk
 
     async def ollama_generate(
@@ -1770,37 +1794,22 @@ class InferenceService:
             return self.DEFAULT_IMAGE_TOKEN_COST
         return max(0, cost)
 
-    async def _check_quota(self, user: User, api_key: ApiKey, check_rpm: bool = True) -> None:
+    async def _check_quota(
+        self, user: User, api_key: ApiKey, check_rpm: bool = True, model: Optional[str] = None
+    ) -> None:
         """Check if user has sufficient quota (and, unless check_rpm is
-        False, is under their requests-per-minute limit)."""
+        False, is under their aggregate requests-per-minute limit and
+        ``model``'s own)."""
         # Reset quota if period expired
         await crud.reset_quota_if_needed(self.db, user.id)
 
         quota = await crud.get_user_quota(self.db, user.id)
         budget = effective_token_budget(user, quota)
         if quota and budget > 0 and quota.tokens_used >= budget:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Token quota exceeded",
-            )
+            raise token_quota_exceeded(quota, budget)
 
-        if not check_rpm:
-            return
-
-        # RPM rate limit (Redis-backed, shared across all workers)
-        rpm_limit = 0
-        if api_key and api_key.rpm_limit:
-            rpm_limit = api_key.rpm_limit
-        elif quota:
-            rpm_limit = quota.rpm_limit
-        if rpm_limit > 0:
-            from backend.app.core.redis_client import check_rpm
-            allowed, current = await check_rpm(f"user:{user.id}", rpm_limit)
-            if not allowed:
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail=f"Rate limit exceeded: {rpm_limit} requests per minute (current: {current})",
-                )
+        if check_rpm:
+            await enforce_rpm(user, quota, api_key, model)
 
     async def _create_request_record(
         self,
@@ -2252,13 +2261,11 @@ class InferenceService:
                 job.model, modality
             )
             if not backends:
-                backends = await self._registry.get_healthy_backends()
-            if not backends:
                 self._scheduler.unregister_waiter(job)
                 await self._scheduler.cancel_job(job.request_id)
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="No healthy backends available",
+                    detail=f"No healthy backend is serving '{job.model}' any more",
                 )
 
             # Filter out circuit-broken backends

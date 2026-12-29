@@ -25,6 +25,7 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import select, func, desc
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.core.image_formats import DOCUMENT_FORMATS
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.db import crud
 from backend.app.security.api_keys import first_live_api_key
@@ -133,7 +134,7 @@ async def images_page(
         masquerade_user = await crud.get_user_by_id(db, masq_id)
 
     return templates.TemplateResponse(
-        "user/images.html",
+        request, "user/images.html",
         {
             "request": request,
             "user": user,
@@ -291,6 +292,46 @@ async def images_api_generate(
     except (ValueError, AttributeError):
         pass
 
+    prompt = body.get("prompt", "")
+    if not prompt:
+        return JSONResponse(
+            status_code=400,
+            content={"error": {"message": "prompt is required", "type": "invalid_request_error"}},
+        )
+
+    # Optional img2img: `image` may be a single base64 string or a list of them.
+    # When present the request routes to the diffusion backend's edits route.
+    raw_image = body.get("image")
+    if isinstance(raw_image, str):
+        images_b64 = [raw_image] if raw_image else None
+    elif isinstance(raw_image, list):
+        images_b64 = [s for s in raw_image if isinstance(s, str) and s] or None
+    else:
+        images_b64 = None
+    if images_b64 and len(images_b64) > 4:
+        return JSONResponse(
+            status_code=400,
+            content={"error": {"message": "at most 4 reference images allowed", "type": "invalid_request_error"}},
+        )
+    if images_b64:
+        # Bound each reference by img.max_image_upload_mb (base64 is ~1.37x raw).
+        max_bytes = int(await crud.get_config_json(db, "img.max_image_upload_mb", 10)) * 1024 * 1024
+        if any(len(s) > int(max_bytes * 1.4) for s in images_b64):
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"message": f"reference image exceeds {max_bytes // 1024 // 1024}MB", "type": "invalid_request_error"}},
+            )
+
+    # The request counts from here, before the judge: that is a model call too.
+    svc = InferenceService(db)
+    try:
+        await svc._check_quota(user, api_key, model=body["model"])
+    except HTTPException as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": {"message": exc.detail, "type": "api_error"}},
+        )
+
     # Policy check
     policy = await crud.get_config_json(db, "img.policy", "")
     if policy:
@@ -353,36 +394,6 @@ async def images_api_generate(
             body["_policy_verdict"] = {"passed": True, "reason": verdict.reason, "model": verdict.judge_model}
 
     # Translate to canonical request
-    prompt = body.get("prompt", "")
-    if not prompt:
-        return JSONResponse(
-            status_code=400,
-            content={"error": {"message": "prompt is required", "type": "invalid_request_error"}},
-        )
-
-    # Optional img2img: `image` may be a single base64 string or a list of them.
-    # When present the request routes to the diffusion backend's edits route.
-    raw_image = body.get("image")
-    if isinstance(raw_image, str):
-        images_b64 = [raw_image] if raw_image else None
-    elif isinstance(raw_image, list):
-        images_b64 = [s for s in raw_image if isinstance(s, str) and s] or None
-    else:
-        images_b64 = None
-    if images_b64 and len(images_b64) > 4:
-        return JSONResponse(
-            status_code=400,
-            content={"error": {"message": "at most 4 reference images allowed", "type": "invalid_request_error"}},
-        )
-    if images_b64:
-        # Bound each reference by img.max_image_upload_mb (base64 is ~1.37x raw).
-        max_bytes = int(await crud.get_config_json(db, "img.max_image_upload_mb", 10)) * 1024 * 1024
-        if any(len(s) > int(max_bytes * 1.4) for s in images_b64):
-            return JSONResponse(
-                status_code=400,
-                content={"error": {"message": f"reference image exceeds {max_bytes // 1024 // 1024}MB", "type": "invalid_request_error"}},
-            )
-
     canonical = CanonicalImageRequest(
         model=body["model"],
         prompt=prompt,
@@ -401,9 +412,8 @@ async def images_api_generate(
         canonical.policy_verdict = body["_policy_verdict"]
 
     # Call inference service
-    svc = InferenceService(db)
     try:
-        result = await svc.image_generation(canonical, user, api_key, request)
+        result = await svc.image_generation(canonical, user, api_key, request, skip_quota_check=True)
     except HTTPException as exc:
         return JSONResponse(
             status_code=exc.status_code,
@@ -465,7 +475,7 @@ async def images_save(
     # rejects arbitrary non-image payloads with a 400.
     try:
         from PIL import Image
-        with Image.open(io.BytesIO(image_data)) as _probe:
+        with Image.open(io.BytesIO(image_data), formats=DOCUMENT_FORMATS) as _probe:
             _probe.verify()
     except Exception:
         return JSONResponse(status_code=400, content={"error": "Not a valid image"})

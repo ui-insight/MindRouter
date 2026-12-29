@@ -25,26 +25,63 @@ MindRouter hosts a built-in MCP server — no local Python, no dependencies, no 
 This is the **Streamable HTTP** transport (MCP spec 2025-03-26, refined
 2025-06-18) — a single endpoint that current MCP clients speak natively.
 
-#### Legacy SSE endpoint (deprecated)
+Each request carries your API key and needs nothing from an earlier request,
+so any MindRouter worker can answer it.
 
-The older HTTP+SSE transport (spec 2024-11-05) remains available at
-`https://mindrouter.uidaho.edu/mcp/sse` with `"type": "sse"` for clients that
-cannot yet speak Streamable HTTP. It will be removed in a future release —
-please migrate to `/mcp`.
+Or add it with the Claude Code CLI:
+
+```bash
+claude mcp add --transport http \
+  -H "Authorization: Bearer mr2_your_key_here" \
+  mindrouter https://mindrouter.uidaho.edu/mcp
+```
+
+Or in Codex (CLI or desktop app), which reads the key from an environment
+variable (export `MINDROUTER_API_KEY=mr2_your_key_here` before starting Codex):
+
+```bash
+codex mcp add mindrouter --url https://mindrouter.uidaho.edu/mcp \
+  --bearer-token-env-var MINDROUTER_API_KEY
+```
+
+That writes this to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.mindrouter]
+url = "https://mindrouter.uidaho.edu/mcp"
+bearer_token_env_var = "MINDROUTER_API_KEY"
+```
+
+Client authors: POST each JSON-RPC message to `/mcp` with
+`Accept: application/json, text/event-stream` (other values get `406`) and the
+API key on every request. The server is stateless: it issues no
+`Mcp-Session-Id` and sends no server-initiated messages.
+
+#### The legacy SSE endpoint was removed (2.9.122)
+
+MindRouter no longer serves the older HTTP+SSE transport (spec 2024-11-05).
+Requests to `https://mindrouter.uidaho.edu/mcp/sse` and `/mcp/messages/` return
+`410 Gone` with a message that says what to change.
+
+If your client still has the removed configuration:
 
 ```json
-{
-  "mcpServers": {
-    "mindrouter": {
-      "type": "sse",
-      "url": "https://mindrouter.uidaho.edu/mcp/sse",
-      "headers": {
-        "Authorization": "Bearer mr2_your_key_here"
-      }
-    }
-  }
-}
+"type": "sse", "url": "https://mindrouter.uidaho.edu/mcp/sse"
 ```
+
+change it to `"type": "http"` and `"url": "https://mindrouter.uidaho.edu/mcp"`,
+keeping the same `Authorization` header. In Claude Code, run
+`claude mcp remove mindrouter` and add it again with the command above (with
+the same `--scope` as the old entry, if you gave it one). A
+client that cannot speak Streamable HTTP can use the local stdio server below.
+
+### Claude Desktop Extension
+
+For the Claude Desktop app, install [`mindrouter.mcpb`](mindrouter.mcpb): a
+one-click extension that bridges Claude Desktop to the hosted endpoint. See
+[`desktop-extension/README.md`](desktop-extension/README.md). Versions before
+2.0.0 used the removed SSE endpoint and no longer connect; install the current
+file over the old one.
 
 ### Local stdio Server
 
@@ -108,6 +145,7 @@ Inside Claude Code, run `/mcp` to confirm the server is connected and the `web_s
 
 ```
 Agent (Claude Code, CoWork, Cursor, etc.)
-  ├── SSE transport  ──► MindRouter SSE MCP Server (hosted) ──► Search backend
-  └── stdio transport ──► MCP Server (local) ──► HTTPS ──► MindRouter /v1/search
+  ├── Streamable HTTP   ──► POST /mcp on MindRouter (hosted) ──► Search backend
+  ├── Desktop extension ──► stdio bridge (.mcpb) ──► POST /mcp on MindRouter
+  └── stdio transport   ──► MCP Server (local) ──► HTTPS ──► MindRouter /v1/search
 ```

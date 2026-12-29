@@ -159,6 +159,25 @@ def _default_handler(scores_by_n=None):
     return handler
 
 
+def _plan_for(state):
+    """registry.upstream_plan answering from per-server states: ``(backend id,
+    problem)`` for every copy. A registered server with no problem is dialed
+    directly here (as one registered but not yet health-checked is);
+    test_upstream_dispatch.py and TestScheduledClef cover the scheduled path."""
+    from backend.app.core.scheduler.upstream_dispatch import DirectServer, ServerPlan
+
+    def plan(engine, servers, db):
+        direct, reasons = None, []
+        for url, api_key in servers:
+            backend_id, problem = state
+            if problem:
+                reasons.append(problem)
+            elif direct is None:
+                direct = DirectServer(url, api_key, backend_id)
+        return ServerPlan(direct=direct) if direct else ServerPlan(reason=reasons[0] if reasons else "unavailable")
+    return plan
+
+
 def _fake_registry(backends, aliases=None, open_circuits=()):
     """Registry stub. ``get_backends_with_model`` drops unhealthy backends
     like the SQL does; ``pick_available_backend`` is the REAL method run
@@ -172,7 +191,7 @@ def _fake_registry(backends, aliases=None, open_circuits=()):
         side_effect=lambda model_name: [b for b in backends if getattr(b.status, "value", b.status) == "healthy"])
     reg.is_backend_available = AsyncMock(side_effect=lambda bid: bid not in open_circuits)
     # No decision server is registered as a backend unless a test says so.
-    reg.decision_server_state = AsyncMock(return_value=(None, None))
+    reg.upstream_plan = AsyncMock(side_effect=_plan_for((None, None)))
     reg.report_live_failure, reg.report_live_success = AsyncMock(), AsyncMock()
     reg.resolve_alias = MagicMock(side_effect=lambda m: ((aliases or {}).get(m, m), None))
 
@@ -1160,7 +1179,7 @@ def _crud():
 
 
 async def _call(body, cfg=None, availability="available", outcome=None, registry=None, path="/v1/systemone",
-                crud=None, db=None, decide=None, upstream_backend=None):
+                crud=None, db=None, decide=None, upstream_backend=None, quota=None):
     backend = MagicMock(name="vllm_logprobs")
     backend.name = "vllm_logprobs"
     if decide is not None:
@@ -1171,7 +1190,7 @@ async def _call(body, cfg=None, availability="available", outcome=None, registry
         backend.decide = AsyncMock(return_value=outcome or _outcome())
     crud = crud or _crud()
     db = db or MagicMock(commit=AsyncMock(), rollback=AsyncMock())
-    quota = AsyncMock()
+    quota = quota or AsyncMock()
     response = MagicMock(headers={})
     with (
         patch.object(api, "get_decisions_config", AsyncMock(return_value={**_CFG, **(cfg or {})})),
@@ -1199,6 +1218,7 @@ class TestRoute:
         assert result["usage"] == {"input_tokens": 56, "output_tokens": 1}
         assert result["id"].startswith("dec-") and response.headers["x-typesafe-request-id"] == result["id"]
         quota.assert_awaited_once()
+        assert quota.await_args.kwargs == {"model": "qwen3.8-27b"}  # the real name, for its own RPM limit
         backend.decide.assert_awaited_once()
         assert backend.decide.call_args.kwargs == {"fanout": 4, "backend_concurrency": 4}
         kw = crud.update_request_completed.call_args.kwargs
@@ -1207,6 +1227,13 @@ class TestRoute:
         crud.update_quota_usage.assert_awaited_once_with(db, 1, 57)
         crud.incr_quota_redis.assert_awaited_once_with(1, 57)
         db.commit.assert_awaited()
+
+    async def test_it_is_recorded_as_a_decision_and_counted_in_the_live_total(self, monkeypatch):
+        total = AsyncMock()
+        monkeypatch.setattr(api.redis_client, "incr_cluster_tokens", total)
+        crud = (await _call(_BODY))[2]
+        assert crud.create_request.call_args.kwargs["modality"].value == "decision"
+        total.assert_awaited_once_with(120, 1, 121)      # what was processed, as the row says
 
     async def test_the_audit_row_keeps_the_request_and_its_shape(self):
         result, _, crud, _, db, _ = await _call(_BODY)
@@ -2333,7 +2360,7 @@ def _clef_backend(error=None):
 
 def _monitored(state):
     reg = _fake_registry([])
-    reg.decision_server_state = AsyncMock(return_value=state)
+    reg.upstream_plan = AsyncMock(side_effect=_plan_for(state))
     return reg
 
 
@@ -2374,6 +2401,33 @@ class TestFallback:
         second = crud.create_request.call_args_list[1].kwargs["parameters"]
         assert second["fallback_from"] == "clef" and "fallback_from" not in crud.create_request.call_args_list[0].kwargs["parameters"]
         quota.assert_awaited_once()                                    # one request, one quota check
+
+    async def test_the_alternatives_own_rpm_limit_still_applies(self, monkeypatch):
+        """Else a busy model's fallback is a way around the limit of the model
+        that answers. The caller gets the first model's error, as when the
+        alternative cannot take the request for any other reason."""
+        enforce = AsyncMock(side_effect=HTTPException(429, "Rate limit exceeded"))
+        monkeypatch.setattr(api, "enforce_model_rpm", enforce)
+        ub = _clef_backend(DecisionBackendError("decision upstream unreachable", 503))
+        with pytest.raises(HTTPException) as exc:
+            await _call(_BODY, cfg=_FB_CFG, upstream_backend=ub)
+        assert exc.value.status_code == 503
+        exc.value.mocks[0].decide.assert_not_awaited()
+        assert enforce.await_args.args[1:] == ("qwen3.8-27b",)
+
+    @pytest.mark.parametrize("exceeded,status_code", [("model", 503), ("aggregate", 429), ("token_budget", 429)])
+    async def test_a_full_alternative_to_a_model_known_to_be_down(self, exceeded, status_code):
+        """A 429 naming a model the caller never asked for would tell it to slow
+        down the wrong one. Its own limits are its own business."""
+        from backend.app.core.limit_errors import LimitExceeded
+
+        refused = AsyncMock(side_effect=LimitExceeded("Rate limit exceeded", {"exceeded": exceeded}, 9))
+        ub = _clef_backend()
+        with pytest.raises(HTTPException) as exc:
+            await _call(_BODY, cfg=_FB_CFG, upstream_backend=ub, registry=_monitored((42, "unhealthy")), quota=refused)
+        assert exc.value.status_code == status_code
+        assert refused.await_args.kwargs == {"model": "qwen3.8-27b"}
+        exc.value.mocks[0].decide.assert_not_awaited()
 
     async def test_the_callers_own_mistake_is_not_retried_elsewhere(self):
         refused = so.SystemOneValidationError([{"loc": ["body", "questions"], "msg": "no", "type": "value_error"}], "refused")
@@ -2523,17 +2577,19 @@ class TestMonitoredDecisionServer:
 
     async def test_a_failed_lookup_dials_the_server_instead_of_failing_the_request(self):
         reg = _fake_registry([])
-        reg.decision_server_state = AsyncMock(side_effect=TimeoutError("pool exhausted"))
+        reg.upstream_plan = AsyncMock(side_effect=TimeoutError("pool exhausted"))
         ub = _clef_backend()
         result, _, crud, *_ = await _call(_BODY, cfg=_FB_CFG, upstream_backend=ub, registry=reg)
         assert result["model"] == "clef" and "fallback" not in result["metadata"]
         ub.answer.assert_awaited_once()
+        assert ub.answer.call_args.args[0].url == _CLEF.url
+        assert isinstance(ub.answer.call_args.kwargs["concurrency"], int)   # the per-process limit, as before
 
     async def test_the_lookup_uses_the_requests_own_session(self):
         reg = _monitored((42, None))
         db = MagicMock(commit=AsyncMock(), rollback=AsyncMock())
         await _call(_BODY, cfg=_FB_CFG, upstream_backend=_clef_backend(), registry=reg, db=db)
-        assert reg.decision_server_state.call_args.args == (_CLEF.url, db)
+        assert reg.upstream_plan.call_args.args == ("decision", _CLEF.servers, db)
 
     async def test_bookkeeping_failure_never_fails_the_request(self):
         reg = _monitored((42, None))
@@ -2592,3 +2648,95 @@ class TestDecisionServerState:
 
         with patch.object(registry_mod, "get_async_db_context", lambda: _Ctx()):
             assert await self._state([(9, "https://h:8001", "healthy")], "https://h:8001", db=None) == (9, None)
+
+
+class TestScheduledClef:
+    """Clef's registered copies through the real scheduler (core/scheduler/upstream_dispatch.py)."""
+
+    _URLS = {78: _CLEF.url, 90: "https://aspen5.example.edu:8001"}
+
+    def _rows(self, ids=(78, 90)):
+        from backend.app.db.models import Backend, BackendEngine, BackendStatus
+
+        return {i: Backend(id=i, name=f"clef-{i}", url=self._URLS[i], engine=BackendEngine.DECISION,
+                           status=BackendStatus.HEALTHY, max_concurrent=1, current_concurrent=0, priority=0,
+                           throughput_score=1.0, gpu_memory_gb=None) for i in ids}
+
+    def _registry(self, ids=(78, 90)):
+        from backend.app.core.scheduler.upstream_dispatch import Replica, ServerPlan
+
+        reg = _fake_registry([_vllm_backend(model="qwen3.8-27b")])
+        copies = tuple(Replica(i, self._URLS[i], f"key-{i}") for i in ids)
+        reg.upstream_plan = AsyncMock(return_value=ServerPlan(scheduled=copies))
+        reg.get_gpu_utilizations = AsyncMock(return_value={})
+        reg.latency_tracker.get_all_latencies = AsyncMock(return_value={})
+        reg.latency_tracker.record_latency = AsyncMock()
+        return reg
+
+    async def _run(self, rows, **kw):
+        from backend.app.core.scheduler import policy, routing
+        from backend.app.core.scheduler import upstream_dispatch as ud
+
+        sched = policy.SchedulerPolicy()
+        crud = _crud()
+        crud.create_request = AsyncMock(return_value=MagicMock(id=55, request_uuid="clef-row"))
+
+        async def load(ids):
+            return [rows[i] for i in ids if i in rows]
+
+        with patch.object(policy, "get_scheduler", lambda: sched), patch.object(ud, "_load_backends", load), \
+                patch.object(ud, "_user_weight", AsyncMock(return_value=("", 1.0))), \
+                patch.object(routing.redis_client, "_redis", None), \
+                patch.object(routing.redis_client, "_available", False), \
+                patch.object(routing.redis_client, "_adm_snapshot", None):
+            try:
+                out = await _call(_BODY, crud=crud, **kw)
+            finally:
+                idle = not await sched.router.queue.get_all_jobs() and not any(
+                    sched.router._backend_queue_depths.get(i, 0) for i in rows)
+        return out, crud, sched, idle
+
+    async def test_a_registered_clef_is_scheduled_and_recorded_against_its_copy(self):
+        reg, ub = self._registry(), _clef_backend()
+        (result, _, _, _, _, _), crud, sched, idle = await self._run(
+            self._rows(), cfg=_FB_CFG, upstream_backend=ub, registry=reg)
+        assert idle and result["model"] == "clef" and "fallback" not in result["metadata"]
+        assert ub.answer.call_args.kwargs["concurrency"] is None               # the scheduler holds the limit
+        backend_id = crud.update_request_started.call_args.kwargs["backend_id"]
+        assert ub.answer.call_args.args[0].url == self._URLS[backend_id]
+        assert ub.answer.call_args.args[0].api_key == f"key-{backend_id}"
+        assert crud.update_request_completed.call_args.kwargs["backend_id"] == backend_id
+        reg.report_live_success.assert_awaited_once_with(backend_id)
+        assert sched.router.fair_share._user_states[1].recent_tokens == crud.update_quota_usage.call_args.args[2]
+
+    async def test_a_failing_copy_fails_over_before_any_model_fallback(self):
+        reg = self._registry()
+        ub = _clef_backend()
+        answer = ub.answer.return_value
+        ub.answer = AsyncMock(side_effect=[DecisionBackendError("decision upstream unreachable", 502), answer])
+        (result, backend, *_), crud, _, idle = await self._run(self._rows(), cfg=_FB_CFG, upstream_backend=ub,
+                                                               registry=reg)
+        assert idle and result["model"] == "clef" and "fallback" not in result["metadata"]
+        first, second = (c.args[0].url for c in ub.answer.call_args_list)
+        assert first != second
+        reg.report_live_failure.assert_awaited_once()
+        backend.decide.assert_not_awaited()                                  # the qwen fallback was not needed
+        crud.update_request_failed.assert_not_awaited()
+
+    async def test_every_copy_down_hands_the_request_to_the_fallback(self):
+        reg = self._registry()
+        ub = _clef_backend(DecisionBackendError("decision upstream returned HTTP 500", 502))
+        (result, backend, *_), crud, _, idle = await self._run(self._rows(), cfg=_FB_CFG, upstream_backend=ub,
+                                                               registry=reg)
+        assert idle and ub.answer.await_count == 2
+        assert result["model"] == "qwen3.8-27b" and result["metadata"]["fallback"]["requested"] == "clef"
+        backend.decide.assert_awaited_once()
+
+    async def test_a_refused_request_is_not_retried_on_another_copy(self):
+        reg = self._registry()
+        refusal = up.SystemOneValidationError([{"loc": ["body"], "msg": "no", "type": "value_error"}],
+                                              audit_message="rejected by decision upstream 'clef' (HTTP 422)")
+        ub = _clef_backend(refusal)
+        with pytest.raises(HTTPException) as e:
+            await self._run(self._rows(), cfg=_FB_CFG, upstream_backend=ub, registry=reg)
+        assert e.value.status_code == 422 and ub.answer.await_count == 1

@@ -120,8 +120,10 @@ async def chat_completions(
 
     # Handle streaming vs non-streaming
     if canonical.stream:
+        # Check before the 200 goes out: the generator runs too late for a 429.
+        await service._check_quota(user, api_key, model=canonical.model)
         return StreamingResponse(
-            service.stream_chat_completion(canonical, user, api_key, request),
+            service.stream_chat_completion(canonical, user, api_key, request, skip_quota_check=True),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -189,8 +191,10 @@ async def completions(
     )
 
     if canonical.stream:
+        # Check before the 200 goes out: the generator runs too late for a 429.
+        await service._check_quota(user, api_key, model=canonical.model)
         return StreamingResponse(
-            service.stream_chat_completion(canonical, user, api_key, request),
+            service.stream_chat_completion(canonical, user, api_key, request, skip_quota_check=True),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -397,7 +401,7 @@ async def tokenize(
     # endpoints, and reject inputs too large to count cheaply. No token-cost
     # quota is debited here — counting tokens is not billed generation.
     service = InferenceService(db)
-    await service._check_quota(user, api_key)
+    await service._check_quota(user, api_key, model=model)
 
     settings = get_settings()
     max_chars = getattr(settings, "tokenize_max_input_chars", 2_000_000)
@@ -482,10 +486,14 @@ async def ocr(
     OCR endpoint: convert images, PDFs, and Office documents to markdown or JSON.
 
     Accepts multipart file upload. For multi-page documents, pages are processed
-    in overlapping chunks and merged deterministically.
+    in overlapping chunks and merged deterministically. Office documents (DOCX,
+    PPTX, XLSX, DOC, PPT, XLS) need LibreOffice in the image
+    (INSTALL_LIBREOFFICE, default true); without it they get a 415.
     """
     from backend.app.services.ocr import (
-        OcrCancelled, get_ocr_config, perform_ocr, validate_client_params,
+        OFFICE_TYPES, OFFICE_UNAVAILABLE_MESSAGE, OcrCancelled,
+        OfficeConversionUnavailable, get_ocr_config, office_ocr_available,
+        perform_ocr, supported_formats, validate_client_params,
     )
     from backend.app.services.ocr_admission import OcrBusy
 
@@ -540,7 +548,16 @@ async def ocr(
     if content_type not in _OCR_ALLOWED_TYPES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Unsupported file type: {content_type}. Supported: images, PDF, DOCX, PPTX, XLSX",
+            detail=f"Unsupported file type: {content_type}. Supported: {supported_formats()}",
+        )
+
+    # Office documents need LibreOffice, which is optional at install time
+    # (INSTALL_LIBREOFFICE). Without it, refuse them here: before the upload
+    # is read, the quota is charged or a document slot is taken.
+    if content_type in OFFICE_TYPES and not office_ocr_available():
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=OFFICE_UNAVAILABLE_MESSAGE,
         )
 
     # Validate model exists
@@ -563,7 +580,7 @@ async def ocr(
     # One document = one request against the per-minute limit, and the token
     # quota is checked up front, before any page is converted. (Its chunks
     # skip the per-minute check; admission bounds them instead.)
-    await InferenceService(db)._check_quota(user, api_key)
+    await InferenceService(db)._check_quota(user, api_key, model=model)
 
     # A document can take minutes. End this request's transaction now so it
     # does not hold a pooled connection the whole time (each chunk opens its
@@ -599,6 +616,12 @@ async def ocr(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e),
         )
+    except OfficeConversionUnavailable as e:
+        # Backstop for the check above (LibreOffice gone since it ran).
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=str(e),
+        ) from e
     except RuntimeError as e:
         raise HTTPException(
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
@@ -639,7 +662,9 @@ async def ocrmd(
     """
     from fastapi.responses import PlainTextResponse
     from backend.app.services.ocr import (
-        OcrCancelled, get_ocr_config, perform_ocr, validate_client_params,
+        OFFICE_TYPES, OFFICE_UNAVAILABLE_MESSAGE, OcrCancelled,
+        OfficeConversionUnavailable, get_ocr_config, office_ocr_available,
+        perform_ocr, supported_formats, validate_client_params,
     )
     from backend.app.services.ocr_admission import OcrBusy
 
@@ -675,7 +700,14 @@ async def ocrmd(
         content_type = _OCR_EXT_MAP.get(ext, content_type)
 
     if content_type not in _OCR_ALLOWED_TYPES:
-        return PlainTextResponse(f"Unsupported file type: {content_type}", status_code=400)
+        return PlainTextResponse(
+            f"Unsupported file type: {content_type}. Supported: {supported_formats()}",
+            status_code=400,
+        )
+
+    # See /v1/ocr: Office documents need LibreOffice (optional at install).
+    if content_type in OFFICE_TYPES and not office_ocr_available():
+        return PlainTextResponse(OFFICE_UNAVAILABLE_MESSAGE, status_code=415)
 
     registry = get_registry()
     model, _ = registry.resolve_alias(model)
@@ -697,9 +729,9 @@ async def ocrmd(
     # See /v1/ocr: one request against the per-minute limit, quota checked
     # up front, and no pooled connection held for the whole document.
     try:
-        await InferenceService(db)._check_quota(user, api_key)
+        await InferenceService(db)._check_quota(user, api_key, model=model)
     except HTTPException as e:
-        return PlainTextResponse(str(e.detail), status_code=e.status_code)
+        return PlainTextResponse(str(e.detail), status_code=e.status_code, headers=e.headers)
     await db.commit()
 
     try:
@@ -725,6 +757,8 @@ async def ocrmd(
         return PlainTextResponse("Client closed request", status_code=499)
     except ValueError as e:
         return PlainTextResponse(str(e), status_code=400)
+    except OfficeConversionUnavailable as e:
+        return PlainTextResponse(str(e), status_code=415)
     except RuntimeError as e:
         return PlainTextResponse(str(e), status_code=501)
 
@@ -801,6 +835,46 @@ async def _prepare_image_canonical(
     allowed_sizes = [s.strip() for s in allowed_sizes_str.split(",") if s.strip()]
 
     model = params.get("model") or default_model
+
+    # Enforce guardrails. Use `or default` (not .get(k, default)) because the
+    # multipart edits endpoint passes these as explicit None when omitted — a
+    # present-but-None key would otherwise slip past .get()'s default.
+    req_n = min(params.get("n") or 1, max_n)
+    req_size = params.get("size") or default_size
+    if allowed_sizes and req_size not in allowed_sizes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Size '{req_size}' is not allowed. Allowed sizes: {', '.join(allowed_sizes)}",
+        )
+
+    # Enforce max dimensions
+    max_width = await crud.get_config_json(db, "img.max_width", 1024)
+    max_height = await crud.get_config_json(db, "img.max_height", 1024)
+    try:
+        w, h = req_size.split("x")
+        w, h = int(w), int(h)
+        if w > max_width or h > max_height:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Image dimensions {req_size} exceed maximum allowed ({max_width}x{max_height})",
+            )
+    except ValueError:
+        pass  # Non-standard size format — let the backend handle it
+
+    # Early model validation
+    if not isinstance(model, str):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="'model' must be a string")
+    requested_model = model
+    registry = get_registry()
+    model, _ = registry.resolve_alias(model)
+    _availability = await model_availability(registry, model, Modality.IMAGE_GENERATION)
+    if _availability != AVAILABLE:
+        _code, _detail, _headers = openai_error(model, _availability)
+        raise HTTPException(status_code=_code, detail=_detail, headers=_headers)
+
+    # The request counts from here, before the judge: that is a model call too,
+    # and nothing else limits it. The callers skip the check in InferenceService.
+    await InferenceService(db)._check_quota(user, api_key, model=model)
 
     # ── LLM-as-judge policy check ────────────────────────────────
     policy_verdict = None
@@ -906,31 +980,6 @@ async def _prepare_image_canonical(
                 },
             )
 
-    # Enforce guardrails. Use `or default` (not .get(k, default)) because the
-    # multipart edits endpoint passes these as explicit None when omitted — a
-    # present-but-None key would otherwise slip past .get()'s default.
-    req_n = min(params.get("n") or 1, max_n)
-    req_size = params.get("size") or default_size
-    if allowed_sizes and req_size not in allowed_sizes:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Size '{req_size}' is not allowed. Allowed sizes: {', '.join(allowed_sizes)}",
-        )
-
-    # Enforce max dimensions
-    max_width = await crud.get_config_json(db, "img.max_width", 1024)
-    max_height = await crud.get_config_json(db, "img.max_height", 1024)
-    try:
-        w, h = req_size.split("x")
-        w, h = int(w), int(h)
-        if w > max_width or h > max_height:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Image dimensions {req_size} exceed maximum allowed ({max_width}x{max_height})",
-            )
-    except ValueError:
-        pass  # Non-standard size format — let the backend handle it
-
     req_steps = params.get("num_inference_steps") or default_steps
     if req_steps > max_steps:
         req_steps = max_steps
@@ -940,7 +989,7 @@ async def _prepare_image_canonical(
     # Build canonical request
     try:
         canonical = CanonicalImageRequest(
-            model=model,
+            model=requested_model,  # the name check is for what the caller sent
             prompt=prompt,
             n=req_n,
             size=req_size,
@@ -964,14 +1013,7 @@ async def _prepare_image_canonical(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid request format: {str(e)}",
         )
-
-    # Early model validation
-    registry = get_registry()
-    canonical.model, _ = registry.resolve_alias(canonical.model)
-    _availability = await model_availability(registry, canonical.model)
-    if _availability != AVAILABLE:
-        _code, _detail, _headers = openai_error(canonical.model, _availability)
-        raise HTTPException(status_code=_code, detail=_detail, headers=_headers)
+    canonical.model = model
 
     return canonical
 
@@ -1040,7 +1082,7 @@ async def image_generations(
     )
 
     service = InferenceService(db)
-    response = await service.image_generation(canonical, user, api_key, request)
+    response = await service.image_generation(canonical, user, api_key, request, skip_quota_check=True)
     return response
 
 
@@ -1122,7 +1164,7 @@ async def image_edits(
     )
 
     service = InferenceService(db)
-    response = await service.image_generation(canonical, user, api_key, request)
+    response = await service.image_generation(canonical, user, api_key, request, skip_quota_check=True)
     return response
 
 
@@ -1268,6 +1310,8 @@ async def moderations(
     from backend.app.api.voice_api import _check_quota as _shared_quota_check
     from backend.app.api.voice_api import _record_and_complete
 
+    # No model: the judges are the gateway's choice, not the caller's, so a
+    # judge model's own limit does not apply here.
     await _shared_quota_check(db, user, api_key)
 
     from backend.app.services.image_policy import evaluate_prompt

@@ -12,6 +12,21 @@
             <h1><i class="bi bi-file-earmark-text"></i> OCR Configuration</h1>
             <p class="text-muted">Configure the <code>/v1/ocr</code> endpoint for document-to-text conversion using multimodal LLMs.</p>
 
+            {% if libreoffice_path %}
+            <div class="alert alert-light border small py-2" role="status">
+                <i class="bi bi-check-circle text-success" aria-hidden="true"></i>
+                <strong>Office documents: available.</strong>
+                DOCX, PPTX, XLSX, DOC, PPT and XLS uploads are laid out into pages by LibreOffice (<code>{{ libreoffice_path }}</code>) and read like PDFs.
+            </div>
+            {% else %}
+            <div class="alert alert-light border small py-2" role="status">
+                <i class="bi bi-info-circle" aria-hidden="true"></i>
+                <strong>Office documents: not available.</strong>
+                This installation was built without LibreOffice (<code>INSTALL_LIBREOFFICE=false</code>), so <code>/v1/ocr</code> and <code>/v1/ocrmd</code> read images and PDFs only and answer Office uploads (DOCX, PPTX, XLSX, DOC, PPT, XLS) with <code>415</code>.
+                Rebuild the image with <code>INSTALL_LIBREOFFICE=true</code> to read them.
+            </div>
+            {% endif %}
+
             {% if success %}
             <div class="alert alert-success alert-dismissible fade show" role="alert">
                 {% if success == 'config_updated' %}OCR configuration updated.

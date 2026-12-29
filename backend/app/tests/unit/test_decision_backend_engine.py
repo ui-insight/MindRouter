@@ -170,5 +170,6 @@ class TestWiring:
         assert orm == module.NEW_ENGINE or orm.startswith(module.NEW_ENGINE + ",")
 
     def test_admin_can_register_and_edit_one(self):
-        html = (_APP / "dashboard" / "templates" / "admin" / "backends.html").read_text()
-        assert html.count('<option value="decision"') == 2
+        from backend.app.db.models import ENGINE_LABELS, BackendEngine
+
+        assert ENGINE_LABELS[BackendEngine.DECISION]     # both forms list these (test_model_kinds.py)

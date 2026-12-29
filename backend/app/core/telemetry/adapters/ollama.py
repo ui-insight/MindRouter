@@ -34,6 +34,10 @@ from backend.app.settings import get_settings
 
 logger = get_logger(__name__)
 
+# Largest context a model gets unless its Modelfile sets num_ctx or an admin
+# overrides it, so small models don't consume excessive VRAM.
+_MAX_DEFAULT_CTX = 32768
+
 
 class OllamaAdapter:
     """
@@ -230,13 +234,24 @@ class OllamaAdapter:
                             param_count = size.upper()
                             break
 
+                # Newer Ollama also lists each model's *maximum* context here.
+                # It is not the size to load the model at: that comes from
+                # /api/show below. If that call fails, context_length stays
+                # None and the saved value is kept. A model with nothing saved
+                # yet gets the capped maximum until /api/show works: without
+                # num_ctx, and with none in the Modelfile, Ollama picks its own
+                # default (up to 256k on large GPUs).
+                listed_max = self._as_int(details.get("context_length"))
+
                 models.append(
                     ModelInfo(
                         name=name,
                         family=details.get("family"),
                         parameter_count=param_count,
                         quantization=details.get("quantization_level"),
-                        context_length=details.get("context_length"),
+                        fallback_context_length=min(
+                            listed_max or _MAX_DEFAULT_CTX, _MAX_DEFAULT_CTX
+                        ),
                         supports_multimodal=False,  # Will be set from capabilities below
                         supports_structured_output=True,
                     )
@@ -288,9 +303,7 @@ class OllamaAdapter:
                         if arch_fields.get("context_length") is not None:
                             model.model_max_context = arch_fields["context_length"]
                         # Effective context_length: use num_ctx if configured,
-                        # else model's architectural max capped at 32768 to
-                        # prevent small models from consuming excessive VRAM
-                        _MAX_DEFAULT_CTX = 32768
+                        # else model's architectural max, capped
                         if num_ctx is not None:
                             model.context_length = num_ctx
                         elif model.model_max_context is not None:
@@ -350,19 +363,41 @@ class OllamaAdapter:
         return None
 
     @staticmethod
+    def _as_int(value: object) -> Optional[int]:
+        """Reduce a GGUF architecture value to a single int, or None.
+
+        Ollama reports some fields (``attention.head_count``,
+        ``feed_forward_length``) as one value per layer for architectures
+        whose layers differ. The models table stores a single integer, so a
+        list is reduced to its largest entry; layers without the feature
+        report 0 and must not win. Anything non-numeric becomes None.
+        """
+        if isinstance(value, list):
+            numbers = [n for n in map(OllamaAdapter._as_int, value) if n is not None]
+            return max(numbers, default=None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        return None
+
+    @staticmethod
     def _extract_arch_fields(model_info: dict) -> dict:
         """Extract architecture fields from model_info dict.
 
         model_info keys are prefixed with the architecture name,
-        e.g. "qwen3.context_length", "qwen3.embedding_length".
+        e.g. "qwen3.context_length", "qwen3.embedding_length". Every value
+        is an int or None, even when Ollama reports a per-layer list.
         """
         arch = model_info.get("general.architecture", "")
+        fields = {
+            "context_length": "context_length",
+            "embedding_length": "embedding_length",
+            "head_count": "attention.head_count",
+            "layer_count": "block_count",
+            "feed_forward_length": "feed_forward_length",
+        }
         return {
-            "context_length": model_info.get(f"{arch}.context_length"),
-            "embedding_length": model_info.get(f"{arch}.embedding_length"),
-            "head_count": model_info.get(f"{arch}.attention.head_count"),
-            "layer_count": model_info.get(f"{arch}.block_count"),
-            "feed_forward_length": model_info.get(f"{arch}.feed_forward_length"),
+            name: OllamaAdapter._as_int(model_info.get(f"{arch}.{key}"))
+            for name, key in fields.items()
         }
 
     async def _get_loaded_models(self, client: httpx.AsyncClient) -> list[str]:
