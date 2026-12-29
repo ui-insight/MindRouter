@@ -26,6 +26,7 @@ Login, database, quota, DLP gate and the choice of a server are faked.
 """
 
 import json
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock
 
@@ -206,17 +207,46 @@ async def test_an_error_before_the_answer_is_tried_on_another_server(world, path
 async def test_a_fault_of_the_request_is_not_tried_again(world):
     refused = _sse({"error": {"message": "too long", "type": "BadRequestError", "code": 400}}, "[DONE]")
     [event] = await world.ask("/v1/chat/completions", VLLM, refused)
-    assert event["error"]["code"] == 400 and "too long" in event["error"]["message"]
+    assert event["error"] == {"message": "too long", "type": "backend_error", "code": 400}
     assert (world.asked, world.charged, len(world.failed)) == (["server-1"], [], 1)
 
+    assert await world.ask("/api/chat", VLLM, refused) == [{"error": "too long"}]
     *_, event = await world.ask("/v1/messages", VLLM, SAY[VLLM] + refused)
     assert event["error"] == {"type": "invalid_request_error", "message": "The model server reported an error: too long"}
 
 
-async def test_anthropic_clients_also_see_an_error_before_the_answer(world):
-    """Such a request looked like an empty answer that ended normally."""
-    events = await world.ask("/v1/messages", VLLM, *[ERROR[VLLM]] * 3)
+@pytest.mark.parametrize("engine,servers,kind,text", [
+    # The same detailed error twice counts as the request's fault, a short one does not.
+    (VLLM, 2, "invalid_request_error", "This request could not be processed"),
+    (OLLAMA, 3, "api_error", DIED),
+])
+async def test_an_error_before_the_answer_on_every_server(world, engine, servers, kind, text):
+    """As for answers with status 500. On /v1/messages, such a request looked
+    like an empty answer that ended normally."""
+    events = await world.ask("/v1/messages", engine, *[ERROR[engine]] * 3)
     assert [e["type"] for e in events] == ["message_start", "error"]
+    assert events[1]["error"]["type"] == kind and text in events[1]["error"]["message"]
+    assert len(world.asked) == servers and len(world.failed) == 1
+
+
+@pytest.mark.parametrize("code,kind", [
+    (400, "invalid_request_error"), (422, "invalid_request_error"), (429, "rate_limit_error"),
+    (502, "api_error"), (503, "overloaded_error"), (None, "api_error"),
+])
+def test_the_error_types_of_anthropic(code, kind):
+    from backend.app.api.anthropic_api import _stream_error
+
+    assert _stream_error({"message": "bad", "code": code}) == {"type": "error", "error": {"type": kind, "message": "bad"}}
+
+
+def test_the_chat_page_keeps_the_error_out_of_the_answer():
+    """In the answer's text, an open code block or the normalized text would hide it."""
+    page = (Path(__file__).parents[2] / "dashboard" / "templates" / "chat.html").read_text()
+    handler = page[page.index("if (chunk.error) {"):page.index("if (chunk.normalized_content) {")]
+    assert "chunk.error.message" in handler and "streamError = msg;" in handler
+    assert "appendStreamDelta" not in handler and "break;" not in handler
+    assert "if (streamError) showStreamError(streamError);" in page
+    assert "el.textContent = `Error: ${message}`" in page, "never as HTML"
 
 
 async def test_an_empty_error_field_is_not_an_error(world):
@@ -236,6 +266,7 @@ async def test_an_empty_error_field_is_not_an_error(world):
 def test_what_an_error_becomes(error, message, code):
     with pytest.raises(BackendStreamError) as e:
         raise_for_stream_error({"error": error})
+    assert e.value.body == {"error": error}, "the retry logic reads the server's own error"
     assert (str(e.value), e.value.status_code) == (f"The model server reported an error: {message}", code)
 
 

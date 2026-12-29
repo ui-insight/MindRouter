@@ -37,11 +37,16 @@ from typing import Any, Dict, Union
 
 
 class BackendStreamError(Exception):
-    """A model server reported an error inside a stream it had answered with 200."""
+    """A model server reported an error inside a stream it had answered with 200.
 
-    def __init__(self, message: str, status_code: int) -> None:
+    ``body`` is the server's own error, as it would be in an answer with an
+    error status.
+    """
+
+    def __init__(self, message: str, status_code: int, body: Dict[str, Any]) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.body = body
 
 
 def raise_for_stream_error(data: Dict[str, Any]) -> None:
@@ -62,6 +67,7 @@ def raise_for_stream_error(data: Dict[str, Any]) -> None:
     raise BackendStreamError(
         f"The model server reported an error: {str(message)[:2000]}",
         code if isinstance(code, int) and 400 <= code < 500 else 502,
+        {"error": error},
     )
 
 

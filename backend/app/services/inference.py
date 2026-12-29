@@ -564,6 +564,16 @@ class _RequestIds(NamedTuple):
         return cls(db_request.id, db_request.user_id, db_request.api_key_id)
 
 
+def _error_message(detail: Any) -> str:
+    """The text of an HTTPException's detail for the last event of a stream.
+
+    The detail can be a model server's error body: the message in it, then.
+    """
+    error = detail.get("error") if isinstance(detail, dict) else None
+    message = error.get("message") if isinstance(error, dict) else error
+    return message if message and isinstance(message, str) else str(detail)
+
+
 def _record_key_use(api_key_id) -> None:
     """Count one use of the key; services/key_usage.py writes it later.
 
@@ -1360,7 +1370,9 @@ class InferenceService:
             pending = coalescer.flush()
             if pending is not None:
                 yield pending
-            error_body = json.dumps({"error": {"message": str(e.detail), "type": "backend_error", "code": e.status_code}})
+            error_body = json.dumps({"error": {
+                "message": _error_message(e.detail), "type": "backend_error", "code": e.status_code,
+            }})
             yield f"data: {error_body}\n\ndata: [DONE]\n\n".encode()
         except BaseException as e:
             # BaseException catches CancelledError (not a subclass of Exception
@@ -1737,7 +1749,7 @@ class InferenceService:
             pending = coalescer.flush()
             if pending is not None:
                 yield pending
-            error_body = json.dumps({"error": str(e.detail)})
+            error_body = json.dumps({"error": _error_message(e.detail)})
             yield (error_body + "\n").encode()
         except BaseException as e:
             # BaseException catches CancelledError and GeneratorExit from
@@ -2984,9 +2996,7 @@ class InferenceService:
                     raise httpx.HTTPStatusError(
                         str(e),
                         request=httpx.Request("POST", backend.url),
-                        response=httpx.Response(
-                            e.status_code, json={"error": {"message": str(e)}},
-                        ),
+                        response=httpx.Response(e.status_code, json=e.body),
                     ) from e
 
                 # Stream completed successfully — record total latency

@@ -1507,6 +1507,18 @@ document.addEventListener('mr-theme-changed', function(e) {
         scrollToBottom();
     }
 
+    // Below the answer and not in its text, where an open code block would swallow it.
+    function showStreamError(message) {
+        const contents = messagesEl.querySelectorAll('.message-assistant .message-content');
+        if (!contents.length) return;
+        const el = document.createElement('div');
+        el.className = 'stream-error text-danger mt-2';
+        el.setAttribute('role', 'alert');
+        el.textContent = `Error: ${message}`;
+        contents[contents.length - 1].after(el);
+        scrollToBottom();
+    }
+
     function addCopyButtons(container) {
         container.querySelectorAll('pre').forEach(pre => {
             if (pre.querySelector('.copy-code-btn')) return;
@@ -2193,6 +2205,7 @@ document.addEventListener('mr-theme-changed', function(e) {
         sendBtn.style.display = 'none';
         stopBtn.classList.add('active');
         abortController = new AbortController();
+        let streamError = '';
 
         try {
             const bodyData = {
@@ -2250,7 +2263,6 @@ document.addEventListener('mr-theme-changed', function(e) {
             const reader = res.body.getReader();
             const decoder = new TextDecoder();
             let buffer = '';
-            let streamError = '';  // kept when the normalized text replaces the answer
 
             while (true) {
                 const { done, value } = await reader.read();
@@ -2274,13 +2286,12 @@ document.addEventListener('mr-theme-changed', function(e) {
                         if (chunk.error) {
                             const msg = typeof chunk.error === 'string' ? chunk.error
                                 : (chunk.error.message || JSON.stringify(chunk.error));
-                            streamError = `\n\n**Error:** ${msg}`;
-                            appendStreamDelta(streamError);
-                            break;
+                            streamError = msg;
+                            continue;
                         }
                         // Server sends normalized content after stream ends
                         if (chunk.normalized_content) {
-                            _streamFullContent = chunk.normalized_content + streamError;
+                            _streamFullContent = chunk.normalized_content;
                             continue;
                         }
                         const delta = chunk.choices?.[0]?.delta;
@@ -2313,6 +2324,7 @@ document.addEventListener('mr-theme-changed', function(e) {
 
             const finalContent = _streamFullContent;
             finalizeAssistantMessage(finalContent);
+            if (streamError) showStreamError(streamError);
 
             // Server already saved the assistant message during streaming;
             // reload conversation list to pick up updated_at

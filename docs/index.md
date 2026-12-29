@@ -1680,8 +1680,8 @@ MindRouter automatically retries failed inference requests with intelligent back
 - **Streaming constraint:** Streaming requests can only retry **before** the first chunk is sent to the client. Once streaming has begun, a failure is terminal because partial data has already been delivered.
 
 > **Mid-stream errors:** Once streaming has begun (first chunk already sent), a failed request cannot be retried, and it is recorded as failed. What the client sees depends on the failure:
-> - **The model server reports an error in its stream:** the client gets it as the last event, in the format of its API: `{"error": {...}}` and then `[DONE]` (`/v1/chat/completions`, `/v1/completions`), an `error` event (`/v1/messages`), `response.failed` (`/v1/responses`), or a line `{"error": "..."}` (`/api/chat`, `/api/generate`). Before 2.9.142 the answer just ended as if it were complete.
-> - **The connection to the model server breaks or times out:** the stream simply ends, without `[DONE]` or an error event, and the client must handle the incomplete response.
+> - **The model server reports an error in its stream:** the client gets it as the last event, in the format of its API: `{"error": {...}}` and then `[DONE]` (`/v1/chat/completions`, `/v1/completions`), an `error` event (`/v1/messages`), `response.failed` (`/v1/responses`), or a line `{"error": "..."}` (`/api/chat`, `/api/generate`). Before 2.9.142 the answer just ended on most of these addresses, and the request was recorded as completed.
+> - **The connection to the model server breaks or times out:** the stream simply ends, without `[DONE]` or an error event (`/v1/responses` ends with `response.failed`), and the client must handle the incomplete response.
 
 ### Circuit Breaker
 
