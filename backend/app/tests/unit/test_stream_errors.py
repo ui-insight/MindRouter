@@ -20,6 +20,7 @@
 * An Ollama server's "length". It was reported as a normal "stop".
 * A tool call in an Ollama server's stream. That was a "stop" too, and two calls
   ran together into one.
+* The blocks of an answer on /v1/messages: each with its own number, one at a time.
 * A tool call that vLLM streams in pieces, on /api/chat. Each piece became a call
   of its own, without arguments.
 
@@ -257,6 +258,19 @@ def test_the_chat_page_keeps_the_error_out_of_the_answer():
     assert "el.textContent = `Error: ${message}`" in page, "never as HTML"
 
 
+def test_the_chat_page_writes_an_answer_into_its_own_conversation():
+    """It wrote into the last answer on the screen, whichever conversation that was."""
+    page = (Path(__file__).parents[2] / "dashboard" / "templates" / "chat.html").read_text()
+    assert "querySelectorAll('.message-assistant" not in page
+    switch = page[page.index("async function switchConversation(id)"):page.index("function showLiveAnswer()")]
+    assert switch.index("showLiveAnswer();") < switch.index("await fetch(")
+    assert switch.count("if (activeConvId !== id) return;") == 2, "after loading, and when that failed"
+    streaming = page[page.index("function initStreamingEls()"):page.index("function addCopyButtons(")]
+    assert "scrollToBottom" not in streaming, "a background answer must not scroll another conversation"
+    remove = page[page.index("async function deleteConversation(id)"):page.index("async function switchConversation(id)")]
+    assert remove.index("method: 'DELETE'") < remove.index("abortController.abort()"), "saving could block it"
+
+
 STOPPED = "The model server stopped before the answer was complete"
 
 
@@ -439,10 +453,18 @@ def _delta(**delta):
     return _chunk(delta)
 
 
+def _pieces(index, name, *arguments):
+    """A call as vLLM streams it: the name first, then the arguments bit by bit."""
+    first = {"index": index, "id": f"c{index}", "type": "function", "function": {"name": name, "arguments": ""}}
+    return [_chunk({"content": None, "tool_calls": [piece]}) for piece in (
+        first, *({"index": index, "function": {"arguments": a}} for a in arguments))]
+
+
 THINK, TEXT = _delta(reasoning_content="hm"), _delta(content="Look:")
 TOOL, TOOL_2 = (_delta(tool_calls=[{"index": i, "id": f"c{i}", "type": "function",
                                     "function": {"name": name, "arguments": json.dumps({"q": i})}}])
                 for i, name in enumerate(("look", "find")))
+LOOK, FIND = _pieces(0, "look", '{"q": "}', '"}'), _pieces(1, "find", '{"q"', ": 1}")
 
 
 @pytest.mark.parametrize("pieces,want", [
@@ -453,32 +475,39 @@ TOOL, TOOL_2 = (_delta(tool_calls=[{"index": i, "id": f"c{i}", "type": "function
     ([THINK, TEXT, THINK, TEXT], ["thinking hm", "text Look:", "thinking hm", "text Look:"]),
     ([THINK, THINK], ["thinking hmhm"]),
     ([TOOL, TEXT], ['look {"q": 0}', "text Look:"]),
+    ([TOOL, THINK, TOOL_2, TEXT], ['look {"q": 0}', "thinking hm", 'find {"q": 1}', "text Look:"]),
+    ([*LOOK, *FIND], ['look {"q": "}"}', 'find {"q": 1}']),
+    ([*LOOK[:2], *FIND[:2]], ['look {"q": "}', 'find {"q"']),                # both cut off
+    # No server is known to send these. What does not belong to the open call waits.
+    ([p for pair in zip(LOOK, FIND) for p in pair], ['look {"q": "}"}', 'find {"q": 1}']),
+    ([*LOOK[:2], TEXT, THINK, LOOK[2], TEXT], ['look {"q": "}"}', "text Look:", "thinking hm", "text Look:"]),
+    ([*_pieces(0, "now"), *FIND, TEXT], ["now ", 'find {"q": 1}', "text Look:"]),
+    ([FIND[0], TEXT, *LOOK, FIND[1], TEXT, FIND[2]],
+     ['find {"q": 1}', "text Look:", 'look {"q": "}"}', "text Look:"]),
 ])
 @pytest.mark.parametrize("end", [[_chunk({}, "stop")], []])
-async def test_every_block_has_its_own_index_and_is_closed(world, pieces, want, end):
+async def test_every_block_has_its_own_index_and_ends_before_the_next(world, pieces, want, end):
     """A tool call right after thinking had the thinking's index, so the
-    official client gave its arguments to the wrong block."""
+    official client gave its arguments to the wrong block. And tool calls all
+    stayed open until the end of the answer."""
     events = await world.ask("/v1/messages", VLLM, _sse(*pieces, *end, "[DONE]"))
-    blocks = []
-    for e in events:
+    blocks, is_open = [], False
+    for e in events[1:-2]:
         if e["type"] == "content_block_start":
-            assert e["index"] == len(blocks)
+            assert e["index"] == len(blocks) and not is_open
+            is_open = True
             blocks.append([e["content_block"].get("name") or e["content_block"]["type"], ""])
+        else:
+            assert e["index"] == len(blocks) - 1 and is_open
+        if e["type"] == "content_block_stop":
+            is_open = False
         elif e["type"] == "content_block_delta":
-            blocks[e["index"]][1] += next(v for k, v in e["delta"].items() if k != "type")
+            blocks[-1][1] += next(v for k, v in e["delta"].items() if k != "type")
     assert [" ".join(block) for block in blocks] == want
-    assert sorted(e["index"] for e in events if e["type"] == "content_block_stop") == list(range(len(want)))
-    assert events[-1]["type"] == "message_stop"
+    assert not is_open and [e["type"] for e in events[-2:]] == ["message_delta", "message_stop"]
 
 
 # -- vLLM's tool calls for Ollama's clients ------------------------------------
-
-def _pieces(index, name, *arguments):
-    """A call as vLLM streams it: the name first, then the arguments bit by bit."""
-    first = {"index": index, "id": f"c{index}", "type": "function", "function": {"name": name, "arguments": ""}}
-    return [_chunk({"content": None, "tool_calls": [piece]}) for piece in (
-        first, *({"index": index, "function": {"arguments": a}} for a in arguments))]
-
 
 USAGE = {**_chunk({}), "choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}}
 BOTH = [*_pieces(0, "look", '{"q', '": 1}'), *_pieces(1, "find", '{"q": ', "2", "}")]

@@ -1327,7 +1327,7 @@ Admins can create a local account directly from the user list with the **Create 
 The chat interface supports:
 - Collapsible conversation sidebar
 - Model and backend selection
-- Real-time streaming responses
+- Real-time streaming responses, which go on while another conversation is open
 - File upload via button or **drag-and-drop** anywhere in the chat window (images, PDFs, DOCX, XLSX, CSV, JSON, Markdown, etc.)
 - Vision model support with automatic image handling
 - **Web search toggle** -- when enabled, queries are sent to the Brave Search API and results are injected into the system message as context before the LLM generates its response (requires `BRAVE_SEARCH_API_KEY` configuration)

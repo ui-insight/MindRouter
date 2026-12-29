@@ -983,6 +983,10 @@ document.addEventListener('mr-theme-changed', function(e) {
     let pendingFiles = [];   // [{attachment_id, filename, is_image, thumbnail, content_type}]
     let abortController = null;
     let isStreaming = false;
+    // The answer that is coming in: {convId, model, answerEl, messageEls}. It keeps
+    // its elements, so it goes on when another conversation is on the screen.
+    let liveAnswer = null;
+    let loadingConvId = null;    // the conversation that switchConversation is fetching
     let modelCapabilities = {};  // { modelId: { multimodal: bool, ... } }
 
     // Voice (TTS/STT) state
@@ -1197,13 +1201,16 @@ document.addEventListener('mr-theme-changed', function(e) {
         conversations = conversations.filter(c => c.id !== id);
         if (activeConvId === id) {
             activeConvId = null;
+            loadingConvId = null;
             clearMessages();
             showWelcome(true);
         }
         renderConversationList();
 
         try {
-            await fetch(`/chat/api/conversations/${id}`, { method: 'DELETE' });
+            const res = await fetch(`/chat/api/conversations/${id}`, { method: 'DELETE' });
+            // Only now: stopping an answer saves its text, which could get in the way.
+            if (res.ok && liveAnswer?.convId === id && abortController) abortController.abort();
         } catch (e) {
             // Reload from server if delete failed
             await loadConversations();
@@ -1214,10 +1221,18 @@ document.addEventListener('mr-theme-changed', function(e) {
         activeConvId = id;
         renderConversationList();
 
+        if (liveAnswer?.convId === id) {
+            loadingConvId = null;
+            showLiveAnswer();
+            return;
+        }
+
+        loadingConvId = id;
         try {
             const res = await fetch(`/chat/api/conversations/${id}`);
             if (!res.ok) throw new Error('Not found');
             const data = await res.json();
+            if (activeConvId !== id) return;   // the user has moved on
 
             _currentConvModel = data.model || '';
             if (data.model && modelSelect.querySelector(`option[value="${CSS.escape(data.model)}"]`)) {
@@ -1229,9 +1244,25 @@ document.addEventListener('mr-theme-changed', function(e) {
             scrollToBottom();
             closeSidebarOnMobile();
         } catch (e) {
+            if (activeConvId !== id) return;
             clearMessages();
             showWelcome(true);
+        } finally {
+            if (loadingConvId === id) loadingConvId = null;
         }
+    }
+
+    // Back to the conversation of the answer that is coming in, or that failed meanwhile.
+    function showLiveAnswer() {
+        const { model, messageEls } = liveAnswer;
+        _currentConvModel = model;
+        if (modelSelect.querySelector(`option[value="${CSS.escape(model)}"]`)) modelSelect.value = model;
+        clearMessages();
+        messagesEl.append(...messageEls);
+        showWelcome(false);
+        scrollToBottom();
+        closeSidebarOnMobile();
+        if (!isStreaming) liveAnswer = null;
     }
 
     // ---------------------------------------------------------------
@@ -1375,11 +1406,13 @@ document.addEventListener('mr-theme-changed', function(e) {
     let _tailPending = false;
     let _tailBuffer = '';
 
+    // A background answer must not move the conversation that is on the screen.
+    function scrollToAnswer() {
+        if (liveAnswer?.answerEl.isConnected) scrollToBottom();
+    }
+
     function initStreamingEls() {
-        const msgs = messagesEl.querySelectorAll('.message-assistant');
-        if (!msgs.length) return;
-        const last = msgs[msgs.length - 1];
-        const contentEl = last.querySelector('.message-content');
+        const contentEl = liveAnswer.answerEl.querySelector('.message-content');
         contentEl.innerHTML = '';
         _streamRenderedEl = document.createElement('div');
         _streamRenderedEl.className = 'rendered-part';
@@ -1401,13 +1434,10 @@ document.addEventListener('mr-theme-changed', function(e) {
         _tailBuffer += delta;
 
         if (_streamTokens === 1) {
-            const msgs = messagesEl.querySelectorAll('.message-assistant');
-            if (msgs.length) {
-                const label = msgs[msgs.length - 1].querySelector('.role-label');
-                if (label) {
-                    label.classList.remove('thinking');
-                    label.innerHTML = 'MindRouter';
-                }
+            const label = liveAnswer.answerEl.querySelector('.role-label');
+            if (label) {
+                label.classList.remove('thinking');
+                label.innerHTML = 'MindRouter';
             }
         }
 
@@ -1419,7 +1449,7 @@ document.addEventListener('mr-theme-changed', function(e) {
                     _streamTailEl.textContent += _tailBuffer;
                     _tailBuffer = '';
                 }
-                scrollToBottom();
+                scrollToAnswer();
             });
         }
 
@@ -1432,9 +1462,7 @@ document.addEventListener('mr-theme-changed', function(e) {
     function appendStreamReasoning(delta) {
         _streamReasoningContent += delta;
         // Find or create thinking block in the current assistant message
-        const msgs = messagesEl.querySelectorAll('.message-assistant');
-        if (!msgs.length) return;
-        const last = msgs[msgs.length - 1];
+        const last = liveAnswer.answerEl;
         let thinkingBlock = last.querySelector('.thinking-block');
         if (!thinkingBlock) {
             thinkingBlock = document.createElement('div');
@@ -1451,7 +1479,7 @@ document.addEventListener('mr-theme-changed', function(e) {
         }
         const contentDiv = thinkingBlock.querySelector('.thinking-content');
         contentDiv.textContent += delta;
-        scrollToBottom();
+        scrollToAnswer();
     }
 
     function flushStreamRender() {
@@ -1467,13 +1495,11 @@ document.addEventListener('mr-theme-changed', function(e) {
         }
         _streamTokens = 0;
         _streamLastRenderTime = performance.now();
-        scrollToBottom();
+        scrollToAnswer();
     }
 
     function finalizeAssistantMessage(content) {
-        const msgs = messagesEl.querySelectorAll('.message-assistant');
-        if (!msgs.length) return;
-        const last = msgs[msgs.length - 1];
+        const last = liveAnswer.answerEl;
         const label = last.querySelector('.role-label');
         if (label && label.classList.contains('thinking')) {
             label.classList.remove('thinking');
@@ -1504,19 +1530,17 @@ document.addEventListener('mr-theme-changed', function(e) {
         _streamTokens = 0;
         _streamFullContent = '';
         _streamReasoningContent = '';
-        scrollToBottom();
+        scrollToAnswer();
     }
 
     // Below the answer and not in its text, where an open code block would swallow it.
     function showStreamError(message) {
-        const contents = messagesEl.querySelectorAll('.message-assistant .message-content');
-        if (!contents.length) return;
         const el = document.createElement('div');
         el.className = 'stream-error text-danger mt-2';
         el.setAttribute('role', 'alert');
         el.textContent = `Error: ${message}`;
-        contents[contents.length - 1].after(el);
-        scrollToBottom();
+        liveAnswer.answerEl.querySelector('.message-content').after(el);
+        scrollToAnswer();
     }
 
     function addCopyButtons(container) {
@@ -2151,13 +2175,15 @@ document.addEventListener('mr-theme-changed', function(e) {
         const text = inputEl.value.trim();
         if (!text && !pendingFiles.length) return;
         if (!modelSelect.value) { alert('Please select a model.'); return; }
-        if (isStreaming) return;
+        if (isStreaming || loadingConvId) return;
 
         // Get or create conversation on server
         if (!activeConvId) {
             const conv = await createConversation();
             if (!conv) return;
             activeConvId = conv.id;
+            loadingConvId = null;
+            clearMessages();   // of a conversation that was opened meanwhile
         }
 
         // Snapshot pending files for display
@@ -2185,18 +2211,21 @@ document.addEventListener('mr-theme-changed', function(e) {
         // Show assistant placeholder and init streaming
         _currentConvModel = modelSelect.value;
         const webSearchActive = document.getElementById('webSearchToggle').getAttribute('aria-pressed') === 'true';
-        appendMessageEl('assistant', '', null, modelSelect.value);
+        const answerEl = appendMessageEl('assistant', '', null, modelSelect.value);
+        liveAnswer = {
+            convId: activeConvId,
+            model: modelSelect.value,
+            answerEl,
+            messageEls: [...messagesEl.querySelectorAll('.message')],
+        };
         initStreamingEls();
         scrollToBottom();
 
         // Show web search indicator if active
         if (webSearchActive) {
-            const msgs = messagesEl.querySelectorAll('.message-assistant');
-            if (msgs.length) {
-                const label = msgs[msgs.length - 1].querySelector('.role-label');
-                if (label) {
-                    label.innerHTML = '<span class="web-search-indicator"><i class="bi bi-globe2"></i> Searching the web\u2026</span>';
-                }
+            const label = answerEl.querySelector('.role-label');
+            if (label) {
+                label.innerHTML = '<span class="web-search-indicator"><i class="bi bi-globe2"></i> Searching the web\u2026</span>';
             }
         }
 
@@ -2206,6 +2235,7 @@ document.addEventListener('mr-theme-changed', function(e) {
         stopBtn.classList.add('active');
         abortController = new AbortController();
         let streamError = '';
+        let failed = false;
 
         try {
             const bodyData = {
@@ -2250,13 +2280,10 @@ document.addEventListener('mr-theme-changed', function(e) {
 
             // Response arrived — switch from "Searching the web" back to thinking dots
             if (webSearchActive) {
-                const msgs = messagesEl.querySelectorAll('.message-assistant');
-                if (msgs.length) {
-                    const label = msgs[msgs.length - 1].querySelector('.role-label');
-                    if (label) {
-                        label.classList.add('thinking');
-                        label.innerHTML = 'MindRouter <span class="thinking-dots"><span></span><span></span><span></span></span>';
-                    }
+                const label = answerEl.querySelector('.role-label');
+                if (label) {
+                    label.classList.add('thinking');
+                    label.innerHTML = 'MindRouter <span class="thinking-dots"><span></span><span></span><span></span></span>';
                 }
             }
 
@@ -2315,6 +2342,7 @@ document.addEventListener('mr-theme-changed', function(e) {
                 _streamFullContent += '\n\n*[Generation stopped]*';
             } else {
                 _streamFullContent = `**Error:** ${e.message}`;
+                failed = true;
             }
         } finally {
             isStreaming = false;
@@ -2325,6 +2353,9 @@ document.addEventListener('mr-theme-changed', function(e) {
             const finalContent = _streamFullContent;
             finalizeAssistantMessage(finalContent);
             if (streamError) showStreamError(streamError);
+            // The server does not keep the error. If the user has not seen it, keep it
+            // until they come back.
+            if (activeConvId === liveAnswer.convId || !(failed || streamError)) liveAnswer = null;
 
             // Server already saved the assistant message during streaming;
             // reload conversation list to pick up updated_at
@@ -2383,6 +2414,7 @@ document.addEventListener('mr-theme-changed', function(e) {
 
     newChatBtn.addEventListener('click', () => {
         activeConvId = null;
+        loadingConvId = null;
         clearMessages();
         showWelcome(true);
         renderConversationList();

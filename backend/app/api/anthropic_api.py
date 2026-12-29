@@ -16,7 +16,7 @@
 
 import json
 import uuid
-from typing import Any, AsyncIterator, Dict, Tuple
+from typing import Any, AsyncIterator, Dict, List, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -187,6 +187,102 @@ def _stream_error(error: Dict[str, Any]) -> Dict[str, Any]:
     return {"type": "error", "error": {"type": kind, "message": error.get("message") or "backend error"}}
 
 
+class _ContentBlocks:
+    """Anthropic's numbered content blocks, one open at a time, from OpenAI's deltas.
+
+    A block must end before the next one starts, but OpenAI's format lets the
+    pieces of several tool calls alternate. So while the arguments of a call are
+    incomplete, everything that is not part of it waits. Model servers send one
+    call after the other, so normally nothing does.
+
+    A block's ``kind`` is "thinking", "text" or the index of a tool call.
+    """
+
+    def __init__(self) -> None:
+        self._index = -1
+        self._open: Any = None
+        self._arguments = ""          # of the open tool call
+        self._ended: set = set()      # tool calls whose block has ended
+        self._waiting: List[tuple] = []
+
+    def add(self, kind: Any, data: Any) -> List[str]:
+        """The events for a piece of text or thinking, or of a tool call."""
+        self._waiting.append((kind, data))
+        return self._emit_waiting()
+
+    def end(self) -> List[str]:
+        """The events at the end of the answer: nothing waits any longer."""
+        events = self._stop()
+        while self._waiting:
+            events += self._emit_waiting() + self._stop()
+        return events
+
+    def _emit_waiting(self) -> List[str]:
+        events: List[str] = []
+        i = 0
+        while i < len(self._waiting):
+            if self._waiting[i][0] == self._open or not self._incomplete():
+                events += self._emit(*self._waiting.pop(i))
+                i = 0
+            else:
+                i += 1
+        return events
+
+    def _incomplete(self) -> bool:
+        if not isinstance(self._open, int):
+            return False
+        if not self._arguments.rstrip().endswith("}"):
+            return True
+        try:
+            json.loads(self._arguments, strict=False)
+            return False
+        except json.JSONDecodeError:
+            return True
+
+    def _emit(self, kind: Any, data: Any) -> List[str]:
+        events: List[str] = []
+        if kind == "thinking":
+            block = {"type": "thinking", "thinking": ""}
+            delta = {"type": "thinking_delta", "thinking": data}
+        elif kind == "text":
+            block = {"type": "text", "text": ""}
+            delta = {"type": "text_delta", "text": data}
+        else:
+            function = data.get("function") or {}
+            if kind in self._ended and not function.get("name"):
+                return []   # its arguments were complete
+            block = {
+                "type": "tool_use",
+                "id": data.get("id") or f"toolu_{kind}",
+                "name": function.get("name") or "",
+                "input": {},
+            }
+            arguments = function.get("arguments") or ""
+            delta = {"type": "input_json_delta", "partial_json": arguments} if arguments else None
+
+        if kind != self._open:
+            events += self._stop()
+            self._index += 1
+            self._open = kind
+            events.append(self._event("content_block_start", content_block=block))
+        if delta:
+            if isinstance(kind, int):
+                self._arguments += arguments
+            events.append(self._event("content_block_delta", delta=delta))
+        return events
+
+    def _stop(self) -> List[str]:
+        if self._open is None:
+            return []
+        if isinstance(self._open, int):
+            self._ended.add(self._open)
+        self._open, self._arguments = None, ""
+        return [self._event("content_block_stop")]
+
+    def _event(self, name: str, **more: Any) -> str:
+        return AnthropicInTranslator.format_stream_event(name, {"type": name, "index": self._index, **more})
+
+
 async def _stream_anthropic_events(
     openai_stream: AsyncIterator[bytes],
     request_id: str,
@@ -197,9 +293,8 @@ async def _stream_anthropic_events(
     Takes the OpenAI-format SSE byte stream from InferenceService and
     re-emits it as Anthropic Messages API streaming events.
 
-    Handles both text content and tool_use blocks. Text block emission is
-    deferred until actual text content arrives, allowing tool-call-only
-    responses to work correctly.
+    A block starts only when there is something to put in it, so an answer
+    can consist of tool calls alone.
     """
     fmt = AnthropicInTranslator.format_stream_event
 
@@ -219,15 +314,8 @@ async def _stream_anthropic_events(
     })
 
     output_tokens = 0
-    content_block_index = 0
-    # "thinking" or "text" while such a block is open. Every block needs its own
-    # index, so it is closed before a block of another kind starts.
-    open_block = None
+    blocks = _ContentBlocks()
     finished = False
-    # Track active tool blocks: tool_call_index → content_block_index
-    active_tool_blocks: dict = {}
-    # Accumulate tool call argument fragments per tool call index
-    tool_arg_buffers: dict = {}
 
     async for chunk_bytes in openai_stream:
         # After message_stop or an error, keep consuming the inner stream
@@ -274,115 +362,24 @@ async def _stream_anthropic_events(
             tool_calls = delta.get("tool_calls")
             finish_reason = choice.get("finish_reason")
 
-            # Handle reasoning/thinking content
             if reasoning_content:
-                if open_block != "thinking":
-                    if open_block:
-                        yield fmt("content_block_stop", {
-                            "type": "content_block_stop",
-                            "index": content_block_index,
-                        })
-                        content_block_index += 1
+                for event in blocks.add("thinking", reasoning_content):
+                    yield event
 
-                    yield fmt("content_block_start", {
-                        "type": "content_block_start",
-                        "index": content_block_index,
-                        "content_block": {"type": "thinking", "thinking": ""},
-                    })
-                    open_block = "thinking"
-
-                yield fmt("content_block_delta", {
-                    "type": "content_block_delta",
-                    "index": content_block_index,
-                    "delta": {"type": "thinking_delta", "thinking": reasoning_content},
-                })
-
-            # Handle text content
             if content:
-                if open_block != "text":
-                    if open_block:
-                        yield fmt("content_block_stop", {
-                            "type": "content_block_stop",
-                            "index": content_block_index,
-                        })
-                        content_block_index += 1
-
-                    yield fmt("content_block_start", {
-                        "type": "content_block_start",
-                        "index": content_block_index,
-                        "content_block": {"type": "text", "text": ""},
-                    })
-                    open_block = "text"
-
                 output_tokens += 1  # Approximate token count
-                yield fmt("content_block_delta", {
-                    "type": "content_block_delta",
-                    "index": content_block_index,
-                    "delta": {"type": "text_delta", "text": content},
-                })
+                for event in blocks.add("text", content):
+                    yield event
 
-            # Handle tool calls
-            if tool_calls:
-                for tc_delta in tool_calls:
-                    tc_index = tc_delta.get("index", 0)
-                    tc_func = tc_delta.get("function", {})
-
-                    if tc_index not in active_tool_blocks:
-                        # New tool call — close the open block first
-                        if open_block:
-                            yield fmt("content_block_stop", {
-                                "type": "content_block_stop",
-                                "index": content_block_index,
-                            })
-                            content_block_index += 1
-                            open_block = None
-
-                        # Assign a content block index
-                        active_tool_blocks[tc_index] = content_block_index
-                        tool_arg_buffers[tc_index] = ""
-                        content_block_index += 1
-
-                        # Emit content_block_start for this tool_use
-                        yield fmt("content_block_start", {
-                            "type": "content_block_start",
-                            "index": active_tool_blocks[tc_index],
-                            "content_block": {
-                                "type": "tool_use",
-                                "id": tc_delta.get("id", f"toolu_{tc_index}"),
-                                "name": tc_func.get("name", ""),
-                                "input": {},
-                            },
-                        })
-
-                    # Emit argument fragments as input_json_delta
-                    args_fragment = tc_func.get("arguments", "")
-                    if args_fragment:
-                        tool_arg_buffers[tc_index] += args_fragment
-                        yield fmt("content_block_delta", {
-                            "type": "content_block_delta",
-                            "index": active_tool_blocks[tc_index],
-                            "delta": {
-                                "type": "input_json_delta",
-                                "partial_json": args_fragment,
-                            },
-                        })
+            for piece in tool_calls or ():
+                for event in blocks.add(piece.get("index") or 0, piece):
+                    yield event
 
             if finish_reason:
                 stop_reason = AnthropicInTranslator._map_finish_reason(finish_reason)
 
-                # Close the text or thinking block if still open
-                if open_block:
-                    yield fmt("content_block_stop", {
-                        "type": "content_block_stop",
-                        "index": content_block_index,
-                    })
-
-                # Close all open tool blocks
-                for tc_idx in sorted(active_tool_blocks.keys()):
-                    yield fmt("content_block_stop", {
-                        "type": "content_block_stop",
-                        "index": active_tool_blocks[tc_idx],
-                    })
+                for event in blocks.end():
+                    yield event
 
                 # Emit message_delta with stop_reason and usage
                 usage = data.get("usage", {})
@@ -403,16 +400,8 @@ async def _stream_anthropic_events(
 
     # If stream ends without explicit finish_reason, close gracefully
     if not finished:
-        if open_block:
-            yield fmt("content_block_stop", {
-                "type": "content_block_stop",
-                "index": content_block_index,
-            })
-        for tc_idx in sorted(active_tool_blocks.keys()):
-            yield fmt("content_block_stop", {
-                "type": "content_block_stop",
-                "index": active_tool_blocks[tc_idx],
-            })
+        for event in blocks.end():
+            yield event
         yield fmt("message_delta", {
             "type": "message_delta",
             "delta": {"stop_reason": "end_turn", "stop_sequence": None},
