@@ -790,6 +790,7 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 - **Errors that a model server reports in the middle of a streamed answer** reach the client, and the request is recorded as failed. Before, the answer just ended and the request counted as completed. A rise in failed requests after the update can therefore be errors that were there before. As with other failed requests, the partial answer is not stored or charged.
 - **Answers that an Ollama server cut off at the token limit** have `finish_reason` `length` (`max_tokens` on `/v1/messages`, `incomplete` on `/v1/responses`) instead of a normal stop.
 - **Tool calls in a streamed answer from an Ollama server** end with `finish_reason` `tool_calls` (`tool_use` on `/v1/messages`) instead of a normal stop, so programs that wait for that reason now run the tool. Several calls in one answer stay separate. Before, they could run together into one invalid call.
+- **A streamed tool call right after thinking, on `/v1/messages`,** has its own content block, whichever server the model runs on. Before, it had the number of the thinking block, and Anthropic's client lost the tool's arguments or gave them to another call.
 
 ## Upgrading an install from before 2.9.141
 

@@ -311,3 +311,41 @@ async def test_a_call_in_the_last_line_and_none_at_all(world):
     assert r[-1]["choices"][0]["finish_reason"] == "tool_calls"
     r = await world.ask("/v1/chat/completions", OLLAMA, _lines(_line("Hi"), _end()))
     assert r[-1]["choices"][0]["finish_reason"] == "stop", "the count starts anew for each answer"
+
+
+# -- the blocks of an answer on /v1/messages -----------------------------------
+
+def _delta(**delta):
+    return _chunk(delta)
+
+
+THINK, TEXT = _delta(reasoning_content="hm"), _delta(content="Look:")
+TOOL, TOOL_2 = (_delta(tool_calls=[{"index": i, "id": f"c{i}", "type": "function",
+                                    "function": {"name": name, "arguments": json.dumps({"q": i})}}])
+                for i, name in enumerate(("look", "find")))
+
+
+@pytest.mark.parametrize("pieces,want", [
+    ([THINK, TOOL], ["thinking hm", 'look {"q": 0}']),
+    ([THINK, TOOL, TOOL_2], ["thinking hm", 'look {"q": 0}', 'find {"q": 1}']),
+    ([THINK, TEXT, TOOL], ["thinking hm", "text Look:", 'look {"q": 0}']),
+    ([TEXT, THINK, TOOL], ["text Look:", "thinking hm", 'look {"q": 0}']),
+    ([THINK, TEXT, THINK, TEXT], ["thinking hm", "text Look:", "thinking hm", "text Look:"]),
+    ([THINK, THINK], ["thinking hmhm"]),
+    ([TOOL, TEXT], ['look {"q": 0}', "text Look:"]),
+])
+@pytest.mark.parametrize("end", [[_chunk({}, "stop")], []])
+async def test_every_block_has_its_own_index_and_is_closed(world, pieces, want, end):
+    """A tool call right after thinking had the thinking's index, so the
+    official client gave its arguments to the wrong block."""
+    events = await world.ask("/v1/messages", VLLM, _sse(*pieces, *end, "[DONE]"))
+    blocks = []
+    for e in events:
+        if e["type"] == "content_block_start":
+            assert e["index"] == len(blocks)
+            blocks.append([e["content_block"].get("name") or e["content_block"]["type"], ""])
+        elif e["type"] == "content_block_delta":
+            blocks[e["index"]][1] += next(v for k, v in e["delta"].items() if k != "type")
+    assert [" ".join(block) for block in blocks] == want
+    assert sorted(e["index"] for e in events if e["type"] == "content_block_stop") == list(range(len(want)))
+    assert events[-1]["type"] == "message_stop"

@@ -220,8 +220,9 @@ async def _stream_anthropic_events(
 
     output_tokens = 0
     content_block_index = 0
-    thinking_block_started = False
-    text_block_started = False
+    # "thinking" or "text" while such a block is open. Every block needs its own
+    # index, so it is closed before a block of another kind starts.
+    open_block = None
     finished = False
     # Track active tool blocks: tool_call_index → content_block_index
     active_tool_blocks: dict = {}
@@ -275,13 +276,20 @@ async def _stream_anthropic_events(
 
             # Handle reasoning/thinking content
             if reasoning_content:
-                if not thinking_block_started:
+                if open_block != "thinking":
+                    if open_block:
+                        yield fmt("content_block_stop", {
+                            "type": "content_block_stop",
+                            "index": content_block_index,
+                        })
+                        content_block_index += 1
+
                     yield fmt("content_block_start", {
                         "type": "content_block_start",
                         "index": content_block_index,
                         "content_block": {"type": "thinking", "thinking": ""},
                     })
-                    thinking_block_started = True
+                    open_block = "thinking"
 
                 yield fmt("content_block_delta", {
                     "type": "content_block_delta",
@@ -291,22 +299,20 @@ async def _stream_anthropic_events(
 
             # Handle text content
             if content:
-                if not text_block_started:
-                    # Close thinking block if it was open
-                    if thinking_block_started:
+                if open_block != "text":
+                    if open_block:
                         yield fmt("content_block_stop", {
                             "type": "content_block_stop",
                             "index": content_block_index,
                         })
                         content_block_index += 1
-                        thinking_block_started = False
 
                     yield fmt("content_block_start", {
                         "type": "content_block_start",
                         "index": content_block_index,
                         "content_block": {"type": "text", "text": ""},
                     })
-                    text_block_started = True
+                    open_block = "text"
 
                 output_tokens += 1  # Approximate token count
                 yield fmt("content_block_delta", {
@@ -322,14 +328,14 @@ async def _stream_anthropic_events(
                     tc_func = tc_delta.get("function", {})
 
                     if tc_index not in active_tool_blocks:
-                        # New tool call — close text block if open
-                        if text_block_started:
+                        # New tool call — close the open block first
+                        if open_block:
                             yield fmt("content_block_stop", {
                                 "type": "content_block_stop",
                                 "index": content_block_index,
                             })
                             content_block_index += 1
-                            text_block_started = False
+                            open_block = None
 
                         # Assign a content block index
                         active_tool_blocks[tc_index] = content_block_index
@@ -364,8 +370,8 @@ async def _stream_anthropic_events(
             if finish_reason:
                 stop_reason = AnthropicInTranslator._map_finish_reason(finish_reason)
 
-                # Close text block if still open
-                if text_block_started:
+                # Close the text or thinking block if still open
+                if open_block:
                     yield fmt("content_block_stop", {
                         "type": "content_block_stop",
                         "index": content_block_index,
@@ -397,7 +403,7 @@ async def _stream_anthropic_events(
 
     # If stream ends without explicit finish_reason, close gracefully
     if not finished:
-        if text_block_started:
+        if open_block:
             yield fmt("content_block_stop", {
                 "type": "content_block_stop",
                 "index": content_block_index,
