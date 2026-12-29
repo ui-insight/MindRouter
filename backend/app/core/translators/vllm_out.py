@@ -652,6 +652,15 @@ class VLLMOutTranslator:
                                     content_delta = emit_content if emit_content else None
                                     reasoning_delta = emit_reasoning if emit_reasoning else None
 
+                            # No tag comes any more: what looked like the
+                            # start of one is text.
+                            if think_tag_buf and (tc_deltas or choice_data.get("finish_reason")):
+                                if in_think:
+                                    reasoning_delta = (reasoning_delta or "") + think_tag_buf
+                                else:
+                                    content_delta = (content_delta or "") + think_tag_buf
+                                think_tag_buf = ""
+
                             delta: Dict[str, Any] = {}
                             if delta_data.get("role") is not None:
                                 delta["role"] = delta_data["role"]

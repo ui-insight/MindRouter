@@ -54,6 +54,7 @@ from backend.app.core.text_stream import (
     end_last_line,
     incomplete_stream,
     raise_for_stream_error,
+    whole_tool_calls,
 )
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.core.translators import DiffusionOutTranslator, OllamaOutTranslator, VLLMOutTranslator
@@ -3319,10 +3320,10 @@ class InferenceService:
                     yield chunk
             else:
                 thinking_enabled = request.think if request.think is not None else True
-                async for chunk in VLLMOutTranslator.translate_chat_stream(
+                async for chunk in whole_tool_calls(VLLMOutTranslator.translate_chat_stream(
                     body, request.request_id, request.model,
                     thinking_enabled=thinking_enabled,
-                ):
+                )):
                     yield chunk
 
     async def _proxy_embedding_request(

@@ -37,7 +37,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 
-from backend.app.core.text_stream import BackendStreamError, raise_for_stream_error
+from backend.app.core.text_stream import BackendStreamError, raise_for_stream_error, whole_tool_calls
 from backend.app.db.models import BackendEngine
 
 VLLM, OLLAMA = BackendEngine.VLLM, BackendEngine.OLLAMA
@@ -271,6 +271,37 @@ def test_the_chat_page_writes_an_answer_into_its_own_conversation():
     assert "scrollToBottom" not in streaming, "a background answer must not scroll another conversation"
     remove = page[page.index("async function deleteConversation(id)"):page.index("async function switchConversation(id)")]
     assert remove.index("method: 'DELETE'") < remove.index("abortController.abort()"), "saving could block it"
+
+
+def _part(page, start, end):
+    return page[page.index(start):page.index(end, page.index(start))]
+
+
+def test_the_chat_page_keeps_what_the_user_chose_and_typed():
+    page = (Path(__file__).parents[2] / "dashboard" / "templates" / "chat.html").read_text()
+    switch = _part(page, "async function switchConversation(id)", "function selectModel(model)")
+    assert "activeConvId = null;" in switch[switch.index("} catch (e) {"):], "it looks like a new chat then"
+    assert "updateThinkingControls();" in _part(page, "function selectModel(model)", "function showKeptAnswer(")
+    controls = _part(page, "function updateThinkingControls()", "modelSelect.addEventListener('change'")
+    assert "levels.includes(chosenLevel) ? chosenLevel" in controls and "chosenLevel = e.target.value" in controls
+    changed = _part(page, "modelSelect.addEventListener('change'", "attachBtn.addEventListener(")
+    assert "liveAnswer.model = modelSelect.value;" in changed and "newChatModel = modelSelect.value;" in changed
+    send = _part(page, "async function sendMessage()", "// Event listeners")
+    assert send.index("querySelector('.uploading-overlay')") < send.index("inputEl.value = '';") < send.index("await createConversation()")
+    assert "[text, inputEl.value]" in _part(send, "if (!conv) {", "activeConvId = conv.id;"), "the text comes back"
+    assert "selectModel(newChatModel);" in send
+    assert "removed meanwhile" in _part(page, "async function uploadFiles(", "pendingFiles.push(data);")
+
+
+def test_the_chat_page_keeps_what_the_user_can_see():
+    page = (Path(__file__).parents[2] / "dashboard" / "templates" / "chat.html").read_text()
+    load = _part(page, "async function loadConversations()", "async function createConversation()")
+    assert "if (!res.ok) throw" in load and "conversations = [];" not in load
+    assert "if (e.detail < 2) deleteConversation(conv.id);" in page, "a double click would delete two"
+    send = _part(page, "async function sendMessage()", "// Event listeners")
+    assert "streamError = e.message;" in send and "unseenFailures.set(liveAnswer.convId, liveAnswer);" in send
+    final = _part(page, "function finalizeAssistantMessage(content)", "// Finalize thinking block")
+    assert "if (content) addCopyResponseButton(" in final and "if (content && voiceTtsEnabled) addTTSButton(" in final
 
 
 STOPPED = "The model server stopped before the answer was complete"
@@ -511,14 +542,115 @@ async def test_every_block_has_its_own_index_and_ends_before_the_next(world, pie
      ['look {"q": 0}', "text Look:"]),
 ])
 async def test_a_late_piece_reaches_its_own_call(world, pieces, want):
-    """No server is known to mix the pieces of calls. Nothing waits for them,
-    so that an odd call cannot hold back the rest of an answer."""
+    """No server is known to mix the pieces of two calls. Nothing is lost then."""
     events = await world.ask("/v1/messages", VLLM, _sse(*pieces, _chunk({}, "tool_calls"), "[DONE]"))
     starts = [e["content_block"] for e in events if e["type"] == "content_block_start"]
     assert [" ".join([block.get("name") or block["type"], "".join(
         next(v for k, v in e["delta"].items() if k != "type")
         for e in events if e["type"] == "content_block_delta" and e["index"] == i)]) for i, block in enumerate(starts)] == want
     assert [e["index"] for e in events if e["type"] == "content_block_stop"] == list(range(len(want)))
+
+
+# -- text in the middle of a tool call, as vLLM can send it ---------------------
+
+BREAK, REST = _delta(content="\n"), LOOK[2]["choices"][0]["delta"]["tool_calls"]
+
+
+def _order(events):
+    """What came in which order, on /v1/messages or /v1/responses: a call when it ends."""
+    order, blocks = [], {}
+    for e in events:
+        kind = e["type"]
+        if kind == "content_block_start":
+            blocks[e["index"]] = [e["content_block"].get("name") or e["content_block"]["type"], ""]
+        elif kind == "content_block_delta":
+            blocks[e["index"]][1] += next(v for k, v in e["delta"].items() if k != "type")
+        elif kind == "content_block_stop":
+            order.append(" ".join(blocks[e["index"]]))
+        elif kind == "response.output_item.done":
+            item = e["item"]
+            order.append({"function_call": lambda: f"{item['name']} {item['arguments']}",
+                          "message": lambda: "text " + item["content"][0]["text"],
+                          "reasoning": lambda: "thinking " + item["content"][0]["text"]}[item["type"]]())
+    return order
+
+
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/responses"])
+@pytest.mark.parametrize("pieces,want", [
+    # The line break between two calls, in the middle of the second one.
+    ([TOOL, *_pieces(1, "find", '{"q": "a'), BREAK, _delta(tool_calls=[{"index": 1, "function": {"arguments": 'b"}'}}]), TEXT],
+     ['look {"q": 0}', 'find {"q": "ab"}', "text \nLook:"]),
+    ([*LOOK[:2], _delta(reasoning_content="hm", tool_calls=REST), *FIND], ['look {"q": "}"}', "thinking hm", 'find {"q": 1}']),
+    ([*LOOK[:2], TEXT, _delta(tool_calls=[*REST, *FIND[0]["choices"][0]["delta"]["tool_calls"]]), *FIND[1:]],
+     ['look {"q": "}"}', "text Look:", 'find {"q": 1}']),
+    ([*LOOK[:2], THINK, BREAK, LOOK[2]], ['look {"q": "}"}', "thinking hm", "text \n"]),
+])
+@pytest.mark.parametrize("end", [[_chunk({}, "tool_calls")], []])
+async def test_a_call_does_not_end_in_the_middle(world, path, pieces, want, end):
+    """The call ended there, with half of its arguments. On /v1/responses, the
+    other half became a second call, without a name."""
+    events = await world.ask(path, VLLM, _sse(*pieces, *end, "[DONE]"))
+    assert _order(events) == want
+
+
+async def test_the_last_piece_beside_text_and_the_finish_reason(world):
+    last = _chunk({"content": "Look:", "tool_calls": REST}, "tool_calls", usage={"prompt_tokens": 3, "completion_tokens": 9})
+    events = await world.ask("/v1/messages", VLLM, _sse(*LOOK[:2], last, "[DONE]"))
+    assert _order(events) == ['look {"q": "}"}', "text Look:"]
+    assert events[-2]["delta"]["stop_reason"] == "tool_use" and events[-2]["usage"]["output_tokens"] == 9
+
+
+@pytest.mark.parametrize("more,seen", [(1, 0), (3, 0), (4, 4), (9, 9)])
+async def test_at_most_three_pieces_wait_for_a_call(more, seen):
+    """A call that is never completed must not hold back the answer."""
+    async def chunks():
+        for chunk in (*LOOK[:2], *[TEXT] * more):
+            yield json.loads(json.dumps(chunk))
+        sent.append("end")
+
+    sent = []
+    async for chunk in whole_tool_calls(chunks()):
+        sent.append(chunk["choices"][0]["delta"].get("content"))
+    assert sent == [None, None, *["Look:"] * seen, "end", *["Look:"] * (more - seen)]
+
+
+async def test_what_waits_comes_before_an_error(world):
+    events = await world.ask("/v1/messages", VLLM, _sse(*LOOK[:2], TEXT, VLLM_ERROR, "[DONE]"))
+    assert [e["type"] for e in events[-2:]] == ["content_block_delta", "error"] and events[-2]["delta"]["text"] == "Look:"
+
+
+async def test_other_answers_of_the_same_request_do_not_wait():
+    """With n=2, the pieces of both arrive in turn."""
+    async def chunks():
+        for chunk in (*LOOK[:2], {**TEXT, "choices": [{**TEXT["choices"][0], "index": 1}]}, {**TEXT, "choices": []}, LOOK[2]):
+            yield chunk
+
+    assert [c async for c in whole_tool_calls(chunks())] == [c async for c in chunks()]
+
+
+@pytest.mark.parametrize("pieces,want", [
+    ([_delta(content="<p>One</p>"), _delta(content="\n<"), _chunk({}, "length")], ("", "<p>One</p>\n<")),
+    ([_delta(content="a <th"), TOOL, _chunk({}, "tool_calls")], ("", "a <th")),
+    ([_delta(content="<think>b</"), _chunk({}, "length")], ("b</", "")),
+    ([_delta(content="<thi"), _delta(content="nk>b</th"), _delta(content="ink>c"), _chunk({}, "stop")], ("b", "c")),
+])
+async def test_the_start_of_a_tag_at_the_end_is_text(world, pieces, want):
+    """It was held back in case it became <think>, and then forgotten."""
+    events = await world.ask("/v1/chat/completions", VLLM, _sse(*pieces, "[DONE]"))
+    deltas = [e["choices"][0]["delta"] for e in events if e["choices"]]
+    assert ("".join(d.get("reasoning_content") or "" for d in deltas), "".join(d.get("content") or "" for d in deltas)) == want
+
+
+@pytest.mark.parametrize("arguments,status", [('{"q": 1}', "completed"), ("", "completed"), ('{"q": "}', "incomplete")])
+@pytest.mark.parametrize("reason", ["tool_calls", "length"])
+async def test_a_call_that_was_cut_off_is_not_completed_on_v1_responses(world, arguments, status, reason):
+    """vLLM says "tool_calls" for that too, so the reason does not show it."""
+    events = await world.ask("/v1/responses", VLLM, _sse(*_pieces(0, "look", arguments), _chunk({}, reason), "[DONE]"))
+    call = {"id": "c0", "type": "function", "function": {"name": "look", "arguments": arguments}}
+    whole = await world.ask("/v1/responses", VLLM, stream=False, *[{**_chunk({}), "choices": [{
+        "index": 0, "message": {"role": "assistant", "content": None, "tool_calls": [call]}, "finish_reason": reason}]}])
+    done = [e["item"] for e in events if e["type"] == "response.output_item.done"]
+    assert [item["status"] for item in (*done, *events[-1]["response"]["output"], *whole["output"])] == [status] * 3
 
 
 # -- vLLM's tool calls for Ollama's clients ------------------------------------

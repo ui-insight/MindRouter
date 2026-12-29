@@ -191,9 +191,10 @@ class _ContentBlocks:
     """Anthropic's numbered content blocks from OpenAI's deltas: each one ends
     before the next one starts.
 
-    OpenAI's format would let the pieces of several tool calls alternate. No
-    model server is known to send that. A late piece still goes to its own
-    call's block, by number, and Anthropic's client accepts it there.
+    The pieces of a tool call come one after the other: text in the middle of a
+    call waits (``whole_tool_calls``), and no model server is known to mix two
+    calls. A late piece still goes to its own call's block, by number, and
+    Anthropic's client accepts it there.
     """
 
     def __init__(self) -> None:

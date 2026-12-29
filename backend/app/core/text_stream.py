@@ -33,11 +33,13 @@ stream. The status was already sent as 200 by then, so nothing else shows it.
 
 ``end_last_line`` is for servers that send their last line without a line break,
 as Ollama does when it only loads a model. The readers wait for that break.
+
+``whole_tool_calls`` is for vLLM, which can send text in the middle of a tool call.
 """
 
 import codecs
 import json
-from typing import Any, AsyncIterator, Dict, Union
+from typing import Any, AsyncIterator, Dict, List, Union
 
 
 class BackendStreamError(Exception):
@@ -88,6 +90,84 @@ def raise_for_stream_error(data: Dict[str, Any]) -> None:
         code if isinstance(code, int) and 400 <= code < 500 else 502,
         {"error": error},
     )
+
+
+async def whole_tool_calls(chunks: AsyncIterator[Dict[str, Any]]) -> AsyncIterator[Dict[str, Any]]:
+    """The chunks of an answer in OpenAI's format, without text or thinking in the
+    middle of a tool call.
+
+    vLLM can send that while a call's arguments are still coming in, for example
+    the line break between two calls. Formats made of blocks (/v1/messages,
+    /v1/responses) would end the call there. So it waits until the arguments are
+    complete, but never more than three pieces of it: a call that is never
+    completed must not hold back the answer.
+    """
+    call: Any = None               # the index of the tool call that is coming in
+    arguments: List[str] = []
+    waiting: List[Dict[str, Any]] = []
+
+    def complete() -> bool:
+        text = "".join(arguments).rstrip()
+        if not text.endswith("}"):
+            return False
+        try:
+            json.loads(text, strict=False)
+            return True
+        except (ValueError, RecursionError):
+            return False
+
+    def part(chunk: Dict[str, Any], delta: Dict[str, Any]) -> Dict[str, Any]:
+        rest = {key: value for key, value in chunk.items() if key != "usage"}
+        return {**rest, "choices": [{"index": 0, "delta": delta}]}
+
+    try:
+        async for chunk in chunks:
+            choice = next((c for c in chunk["choices"] if c["index"] == 0), None)
+            if choice is None:
+                yield chunk
+                continue
+            delta = choice["delta"]
+            finish_reason = choice.get("finish_reason")
+
+            if call is not None:
+                text = {key: delta[key] for key in ("reasoning_content", "content") if delta.get(key)}
+                if text and not waiting and complete():
+                    call = None
+                elif text:
+                    waiting.append(part(chunk, text))
+                    for key in text:
+                        del delta[key]
+
+            if waiting:
+                pieces = delta.pop("tool_calls", None) or []
+                own = [piece for piece in pieces if piece["index"] == call]
+                others = [piece for piece in pieces if piece["index"] != call]
+                ended = False
+                if own:
+                    yield part(chunk, {"tool_calls": own})
+                    new = [(piece.get("function") or {}).get("arguments") or "" for piece in own]
+                    arguments += new
+                    ended = "}" in "".join(new) and complete()
+                if ended or others or finish_reason or len(waiting) > 3:
+                    for held in waiting:
+                        yield held
+                    waiting, call = [], None
+                if others:
+                    delta["tool_calls"] = others
+                if not (delta or finish_reason or chunk.get("usage") or len(chunk["choices"]) > 1):
+                    continue       # nothing is left in this chunk
+
+            for piece in delta.get("tool_calls") or ():
+                if piece["index"] != call:
+                    call, arguments = piece["index"], []
+                arguments.append((piece.get("function") or {}).get("arguments") or "")
+            yield chunk
+    except BackendStreamError:
+        for held in waiting:
+            yield held
+        raise
+    for held in waiting:
+        yield held
 
 
 class Utf8StreamDecoder:
