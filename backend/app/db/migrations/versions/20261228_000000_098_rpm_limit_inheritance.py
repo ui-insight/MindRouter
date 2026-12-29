@@ -33,7 +33,7 @@ MariaDB / OPS NOTES (DDL here is NON-TRANSACTIONAL):
   3. `quotas.rpm_limit` STAYS, unread. The previous release reads it on every
      request, so this migration can run before the restart. Drop it in a later
      release.
-  4. TO ROLL BACK, stop the app, run `alembic downgrade 092` with THIS release's
+  4. TO ROLL BACK (deploy/DEPLOYMENT.md has the commands), stop the app, run `alembic downgrade 092` with THIS release's
      image, then start the old one. The old code also runs without the
      downgrade, but on limits nobody has updated since: accounts created
      meanwhile get 30 and later changes are ignored. In a group left on the
@@ -43,6 +43,8 @@ MariaDB / OPS NOTES (DDL here is NON-TRANSACTIONAL):
      Every way of creating an account adds one, so expect none:
      SELECT COUNT(*) FROM users u LEFT JOIN quotas q ON q.user_id = u.id
      WHERE q.id IS NULL AND u.deleted_at IS NULL;
+  6. RE-RUNNABLE: if the UPDATE fails (a lock wait under live traffic), run
+     `alembic upgrade head` again.
 """
 
 from alembic import op
@@ -59,7 +61,7 @@ FALLBACK_DEFAULT_RPM = 60
 
 def upgrade() -> None:
     op.execute(
-        "ALTER TABLE quotas ADD COLUMN rpm_limit_override INT NULL, "
+        "ALTER TABLE quotas ADD COLUMN IF NOT EXISTS rpm_limit_override INT NULL, "
         "ALGORITHM=INSTANT, LOCK=NONE"
     )
     op.execute(

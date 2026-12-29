@@ -472,6 +472,7 @@ oversized/too-many reference images, are **rejected with 400**.
 | 401 | Missing / invalid API key. |
 | 403 | Image generation not enabled for your account. |
 | 404 | `model` does not resolve to a known image model (`model_not_found`). |
+| 429 | Token quota used up, or requests-per-minute limit reached. The image model may have its own limit; see [Rate Limiting](index.md#rate-limiting). |
 | 503 | Image subsystem globally disabled (`img.enabled=false`). |
 
 > Note: `/v1/images/generations` returns most 4xx errors in the standard

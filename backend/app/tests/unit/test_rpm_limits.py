@@ -621,6 +621,30 @@ def test_the_admin_api_tells_null_from_left_out():
         UpdateGroupRequest(rpm_limit=-1)
 
 
+async def test_the_admin_api_logs_a_groups_limit_before_and_after(world, monkeypatch):
+    from backend.app.api import admin_api
+
+    monkeypatch.setattr(admin_api, "_get_client_ip", lambda request: "127.0.0.1")
+    new = await admin_api.create_group(
+        None, admin_api.CreateGroupRequest(name="lab", display_name="Lab", rpm_limit=0), admin=world.admin, db=world.db
+    )
+    assert (await _audit(world.db)).after_value["rpm_limit"] == 0
+    await admin_api.update_group(
+        new["id"], None, admin_api.UpdateGroupRequest(rpm_limit=None), admin=world.admin, db=world.db
+    )
+    audit = await _audit(world.db)
+    assert (audit.before_value, audit.after_value) == ({"rpm_limit": 0}, {"rpm_limit": None})
+
+
+def test_the_api_reference_explains_null_and_zero():
+    from backend.app.api.admin_api import CreateGroupRequest, UpdateGroupRequest
+    from backend.app.api.me_api import LimitsResponse
+
+    for model, name in ((CreateGroupRequest, "rpm_limit"), (UpdateGroupRequest, "rpm_limit"), (LimitsResponse, "rpm_limit")):
+        assert "0 = no limit" in model.model_json_schema()["properties"][name]["description"]
+    assert "counted separately" in LimitsResponse.model_json_schema()["properties"]["model_rpm_limits"]["description"]
+
+
 # --------------------------------------------------------------------------
 # Guards
 # --------------------------------------------------------------------------
@@ -671,6 +695,8 @@ def test_migration_keeps_every_effective_limit():
     up, down = mig[mig.index("def upgrade"):mig.index("def downgrade")], mig[mig.index("def downgrade"):]
     # Someone on their group's number inherits it; anyone else keeps theirs.
     assert "SET q.rpm_limit_override = q.rpm_limit" in up and "WHERE q.rpm_limit <> g.rpm_limit" in up
+    # Safe to run again after a failure part-way.
+    assert "ADD COLUMN IF NOT EXISTS rpm_limit_override" in up
     # The previous release reads the old column on every request.
     assert "DROP COLUMN" not in up
     assert "COALESCE(q.rpm_limit_override, g.rpm_limit)" in down

@@ -368,7 +368,8 @@ class ApiKey(Base, TimestampMixin):
     last_used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     usage_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
 
-    # Rate limiting overrides (null = use quota defaults)
+    # Requests per minute for this key, ahead of every other limit; NULL or 0 =
+    # not set. Resolved only in core/rpm_limits.py.
     rpm_limit: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
     # Service key fields

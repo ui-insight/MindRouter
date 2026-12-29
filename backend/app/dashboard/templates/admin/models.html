@@ -489,7 +489,7 @@
                                             </div>
 
                                             <h6>RPM Limit</h6>
-                                            <p class="small text-muted mb-1">Requests per minute each person may send to this model, counted apart from their other models. It has the final say: it replaces the person&rsquo;s group limit and the MindRouter default ({{ 'no limit' if default_rpm == 0 else '{:,}/min'.format(default_rpm) }}, set under <a href="/admin/groups">Groups</a>), higher or lower. Blank uses those, <code>0</code> means no limit.</p>
+                                            <p class="small text-muted mb-1">Requests per minute each person may send to this model, counted apart from their other models. It has the final say: it replaces the person&rsquo;s own limit, their group&rsquo;s and the MindRouter default ({{ 'no limit' if default_rpm == 0 else '{:,}/min'.format(default_rpm) }}, set under <a href="/admin/groups">Groups</a>), higher or lower. Blank uses those, <code>0</code> means no limit.</p>
                                             <div class="d-flex align-items-center gap-2 mb-2">
                                                 <span class="badge {{ 'bg-secondary' if rpm is none else 'bg-info' }}">{% if rpm is none %}Group limit{% elif rpm == 0 %}No limit{% else %}{{ '{:,}'.format(rpm) }}/min{% endif %}</span>
                                                 {% if not is_read_only %}

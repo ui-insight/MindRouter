@@ -146,8 +146,7 @@ Token-based quota system with group-based defaults.
 
 **Features:**
 - Monthly token budgets
-- Requests per minute (RPM) limits
-- Max concurrent requests
+- Requests-per-minute (RPM) limits per person, which can also be set per model (see [index.md](index.md#rate-limiting))
 - Automatic quota reset
 
 ### 7. Audit Logging

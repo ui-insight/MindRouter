@@ -2025,8 +2025,10 @@ class CreateGroupRequest(BaseModel):
     display_name: str = Field(..., min_length=1, max_length=100)
     description: Optional[str] = None
     token_budget: int = Field(default=100000, ge=0)
-    # Requests per minute: null = the MindRouter-wide default, 0 = no limit.
-    rpm_limit: Optional[int] = Field(None, ge=0, le=MAX_RPM)
+    rpm_limit: Optional[int] = Field(
+        None, ge=0, le=MAX_RPM,
+        description="Requests per minute for each member. null = the MindRouter-wide default, 0 = no limit.",
+    )
     scheduler_weight: int = Field(default=1, ge=1)
     is_admin: bool = False
     is_auditor: bool = False
@@ -2037,8 +2039,13 @@ class UpdateGroupRequest(BaseModel):
     display_name: Optional[str] = None
     description: Optional[str] = None
     token_budget: Optional[int] = Field(None, ge=0)
-    # Leave out to keep it; null = the MindRouter-wide default, 0 = no limit.
-    rpm_limit: Optional[int] = Field(None, ge=0, le=MAX_RPM)
+    rpm_limit: Optional[int] = Field(
+        None, ge=0, le=MAX_RPM,
+        description=(
+            "Requests per minute for each member. Leave out to keep it; "
+            "null = the MindRouter-wide default, 0 = no limit."
+        ),
+    )
     scheduler_weight: Optional[int] = Field(None, ge=1)
     is_admin: Optional[bool] = None
     is_auditor: Optional[bool] = None
@@ -2105,7 +2112,7 @@ async def create_group(
         action="group.create",
         entity_type="group",
         entity_id=str(group.id),
-        after_value={"name": group.name, "display_name": group.display_name, "token_budget": request.token_budget, "is_auditor": group.is_auditor},
+        after_value={"name": group.name, "display_name": group.display_name, "token_budget": request.token_budget, "rpm_limit": request.rpm_limit, "is_auditor": group.is_auditor},
         ip_address=_get_client_ip(http_request),
     )
 
@@ -2136,6 +2143,8 @@ async def update_group(
             detail="No fields to update",
         )
 
+    previous = await crud.get_group_by_id(db, group_id)
+    before = {name: getattr(previous, name) for name in updates} if previous else None
     group = await crud.update_group(db, group_id, **updates)
     if not group:
         raise HTTPException(
@@ -2149,6 +2158,7 @@ async def update_group(
         action="group.update",
         entity_type="group",
         entity_id=str(group_id),
+        before_value=before,
         after_value=updates,
         ip_address=_get_client_ip(http_request),
     )

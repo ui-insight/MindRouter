@@ -89,7 +89,7 @@ An upgrade:
 6. If the release changes the MariaDB version, stops the app, gives both databases up to 5 minutes to shut down cleanly, and starts them on the new version, which upgrades its system tables ([DEPLOYMENT.md, Upgrading MariaDB](../deploy/DEPLOYMENT.md#upgrading-mariadb)). Set `MARIADB_IMAGE_TAG` in `.env` to stay on a version for now.
 7. Migrates, starts the new release, and checks it as after an install.
 
-It ends with the commands to go back. **Going back restores the previous image and settings only.** Releases do not yet say whether their migrations work with the previous code, so if the old version fails against the migrated database, restore the dump from step 5 ([DEPLOYMENT.md, Backup and Restore](../deploy/DEPLOYMENT.md#backup-and-restore)).
+It ends with the commands to go back. **Going back restores the previous image and settings only.** Releases do not yet say whether their migrations work with the previous code, so if the old version fails against the migrated database, restore the dump from step 5 ([DEPLOYMENT.md, Backup and Restore](../deploy/DEPLOYMENT.md#backup-and-restore)). Going back to a version before 2.9.138 needs a step before those commands, and no restore: see [DEPLOYMENT.md, Upgrading an install from before 2.9.138](../deploy/DEPLOYMENT.md#upgrading-an-install-from-before-29138).
 
 ## Taking over an install made by hand
 

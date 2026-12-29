@@ -219,7 +219,8 @@ Referenced assets must be owned by the caller (else `400 Invalid image asset id`
 **Errors:** `400` missing prompt / off-menu size / non-whole or out-of-range
 seconds / bad quality / bad asset id; `401` missing/invalid/inactive/expired API
 key; `403` account not enabled; `404` model not found; `429` over per-user
-concurrency cap **or** insufficient token quota; `503` video disabled; `507` over
+concurrency cap, over a requests-per-minute limit set on the model, **or**
+insufficient token quota; `503` video disabled; `507` over
 storage cap.
 
 ### 2c. Poll and fetch
@@ -345,7 +346,9 @@ submits/uploads return `507`. Download finished clips to your own storage and
 **Quota.** Each video reserves token-equivalent quota up front (refunded on
 fail/cancel); insufficient quota returns `429` on submit. Image and TTS calls
 also draw on the same token quota. Over quota → `429 Token quota exceeded`.
-Per-key RPM limits also apply to image/voice calls.
+Requests-per-minute limits, counted per person, also apply to image and voice
+calls. Video submits count only toward a limit set on the video model or the API
+key ([Rate Limiting](index.md#rate-limiting)).
 
 **Poll/backoff.** Poll `GET /v1/videos/{id}` every **2–5 s with backoff** (a 5 s
 720p clip currently renders in ~30–43 s). Do not hammer at sub-second intervals.

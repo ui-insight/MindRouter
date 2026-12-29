@@ -126,7 +126,9 @@ Rules: one hop only (the alternative's own fallback is not followed). A
 request error (422) is never retried elsewhere, and neither is an unexpected
 failure in MindRouter itself. The alternative is not used when the request
 does not fit it (more than 20 choice options on a letter-scoring model, images
-to a model that cannot see): the original error is returned instead. When a
+to a model that cannot see), or when the first model failed while answering and
+the caller has reached the alternative's own requests-per-minute limit: the
+original error is returned instead. When a
 fallback answers after a failed attempt there are two audit rows, the failed
 one and the answer, each under its own model; quota is charged once, for the
 answer. `mindrouter_decisions_fallbacks_total{requested,answered_by}` counts

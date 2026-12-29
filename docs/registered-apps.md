@@ -144,7 +144,7 @@ reads from Microsoft Graph at sign-in. **An `id_token` does not carry
 Rather than let the app assert a group — it should not be trusted to — those
 accounts are marked unclassified, and their group is settled automatically the
 first time they sign in to MindRouter directly, where the full directory
-profile is available. Until then they hold default limits.
+profile is available. Until then they have the default group's limits.
 
 Two rules keep that from ever *removing* privilege. Only accounts an app
 genuinely created are marked unclassified — an account that already existed and

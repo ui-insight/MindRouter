@@ -31,7 +31,7 @@ from datetime import timedelta
 from typing import Dict, Optional, Tuple
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.auth import authenticate_request
@@ -52,13 +52,18 @@ class LimitsResponse(BaseModel):
     user_id: int
     username: str
     group: Optional[str] = None
-    # Requests per minute, as enforced (0 = no limit), counted together over
-    # every model without a limit of its own.
-    rpm_limit: int
-    # Models with their own limit, each counted separately. Aliases of such a
-    # model are listed too and share its count. Empty when the key has its own
-    # limit, which then covers everything.
-    model_rpm_limits: Dict[str, int] = {}
+    rpm_limit: int = Field(
+        description=(
+            "Requests per minute for all models not in model_rpm_limits, counted together. 0 = no limit."
+        ),
+    )
+    model_rpm_limits: Dict[str, int] = Field(
+        default_factory=dict,
+        description=(
+            "Models with their own limit, each counted separately. An alias is listed too and "
+            "shares its model's count. Empty when the API key has its own limit, which covers everything."
+        ),
+    )
     # Tokens per budget period; 0 = unlimited, exactly as on the group.
     token_budget: int
     tokens_used: int
