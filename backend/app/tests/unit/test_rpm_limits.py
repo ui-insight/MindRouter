@@ -426,6 +426,56 @@ def test_the_other_endpoints_apply_the_models_limit_under_its_real_name(client, 
     assert r.json()["rate_limit"]["model"] == "big"
 
 
+@pytest.mark.parametrize("path,model,request_", [
+    ("/v1/systemone", "clef", {"json": {"state": "s", "questions": {"q": {"type": "noul", "instructions": "Yes?"}}}}),
+    ("/v1/systemone/extract", "clairic", {"json": {"state": "s", "fields": {"vendor": {"type": "text"}}}}),
+    ("/v1/audio/speech", "kokoro", {"json": {"input": "hi"}}),
+    ("/v1/audio/transcriptions", "whisper-large-v3-turbo",
+     {"files": {"file": ("a.wav", b"x", "audio/wav")}, "data": {"model": "whisper-1"}}),
+], ids=lambda v: v if isinstance(v, str) else "")
+def test_decision_extraction_and_speech_models_have_limits_too(client, limits, monkeypatch, path, model, request_):
+    """Asked without a model or by a stand-in name, as most callers do."""
+    from backend.app.api import decisions_api, extract_api, voice_api
+    from backend.app.services import decisions, extract
+
+    for api in (decisions_api, extract_api, voice_api):
+        client.app.include_router(api.router)
+    servers = {"url": "https://m:8001", "api_key": "k"}
+    monkeypatch.setattr(decisions, "_load_settings", AsyncMock(return_value={
+        "decisions.enabled": True, "decisions.default_model": "clef", "decisions.upstreams": {"clef": servers}}))
+    monkeypatch.setattr(extract, "_load_settings", AsyncMock(return_value={
+        "extract.enabled": True, "extract.upstreams": {"clairic": servers}}))
+    limits(models={model: 1, "big": 1})
+    asyncio.run(rl.enforce_rpm(_user(), None, None, "big"))  # another model's count is its own
+    asyncio.run(rl.enforce_rpm(_user(), None, None, model))
+    r = client.post(path, **request_)
+    assert r.status_code == 429, r.text
+    assert (r.json()["rate_limit"]["exceeded"], r.json()["rate_limit"]["model"]) == ("model", model)
+    assert r.json()["rate_limit"]["limits"]["aggregate"]["current"] == 2
+
+
+@pytest.mark.parametrize("form", [{}, {"model": "best"}], ids=["default model", "named"])
+@pytest.mark.parametrize("path", ["/v1/ocr", "/v1/ocrmd"])
+def test_a_document_counts_once_for_the_model_that_reads_it(client, monkeypatch, path, form):
+    """The OCR default is usually an alias; its model's limit has to apply."""
+    from backend.app.api import v1_openai
+
+    read = AsyncMock(return_value={"content": "text", "format": "markdown", "pages": 9, "chunks_processed": 9,
+                                   "usage": {}})
+    monkeypatch.setattr("backend.app.services.ocr.perform_ocr", read)
+    monkeypatch.setattr(v1_openai.crud, "get_config_json", AsyncMock(
+        side_effect=lambda db, key, default=None: "best" if key == "ocr.default_model" else default))
+    send = lambda: client.post(path, files={"file": ("a.png", b"x", "image/png")}, data=form)  # noqa: E731
+    assert send().status_code == 200
+    assert read.await_args.kwargs["model"] == "big"
+    refused = send()
+    assert refused.status_code == 429 and refused.headers["Retry-After"]
+    assert "This limit applies to the model 'big'." in refused.text
+    assert read.await_count == 1
+    if path == "/v1/ocr":
+        assert refused.json()["rate_limit"]["limits"]["aggregate"]["current"] == 1  # nine pages, one request
+
+
 @pytest.mark.parametrize("name", [["big"], {"a": 1}, 7], ids=str)
 def test_an_image_model_that_is_not_text_is_the_callers_mistake(client, name):
     assert client.post("/v1/images/generations", json={"model": name, "prompt": "x"}).status_code == 400
@@ -598,6 +648,7 @@ async def test_settings_are_cached_and_survive_a_database_outage(monkeypatch):
 
     async def load(db):
         state.reads += 1
+        await asyncio.sleep(0)  # as a real read does: other requests run meanwhile
         return state.settings
 
     monkeypatch.setattr(session, "get_async_db_context", _Ctx)
@@ -624,9 +675,12 @@ async def test_settings_are_cached_and_survive_a_database_outage(monkeypatch):
         state.settings = RpmSettings()
         rl.reset_rpm_settings_cache()
         assert (await rl.get_rpm_settings()).models == {}  # an admin change applies at once here
-        state.reads, state.now = 0, state.now + 31
-        await asyncio.gather(*[rl.get_rpm_settings() for _ in range(40)])
-        assert state.reads == 1  # one request refreshes, not all 40
+        # A burst on a worker that was idle for hours: one request reads, and
+        # none of the others gets the old limits meanwhile.
+        state.reads, state.now, state.settings = 0, state.now + 9999, RpmSettings(models={"big": 4})
+        burst = await asyncio.gather(*[rl.get_rpm_settings() for _ in range(40)])
+        assert state.reads == 1
+        assert [s.models for s in burst] == [{"big": 4}] * 40
         state.now += 31
 
         async def cancelled(db):
@@ -657,7 +711,8 @@ async def db():
 
     # SQLite numbers only INTEGER keys by itself; see test_bootstrap_cli.py.
     copy = MetaData()
-    for name in ("groups", "users", "quotas", "app_config", "admin_audit_log", "nodes", "backends", "models"):
+    for name in ("groups", "users", "quotas", "app_config", "admin_audit_log", "nodes", "backends", "models",
+                 "model_aliases"):
         for column in Base.metadata.tables[name].to_metadata(copy).primary_key.columns:
             if isinstance(column.type, BigInteger):
                 column.type = Integer()
@@ -739,6 +794,80 @@ async def test_setting_changing_and_removing_a_model_limit(world):
 
     assert "error=RPM+limit+must+be" in await save("fast")
     assert "Model+not+found" in await save("5", name="nope")
+
+
+async def _models_page(w, monkeypatch):
+    """The page as an admin sees it, by model name: its row and its details."""
+    from starlette.requests import Request
+
+    monkeypatch.setattr(w.routes, "_admin_masquerade_context", AsyncMock(return_value={"is_read_only": False}))
+    request = Request({"type": "http", "method": "GET", "path": "/admin/models", "query_string": b"", "headers": [],
+                       "server": ("test", 80), "scheme": "http", "session": {}})
+    page = (await w.routes.admin_models(request, success=None, error=None, db=w.db)).body.decode()
+    rows = page.split('<tr class="model-row"')[1:]
+    return page, {re.search(r'<code class="fw-semibold">(.*?)</code>', row).group(1): row for row in rows}
+
+
+async def test_configured_models_are_on_the_models_page_like_the_others(world, monkeypatch):
+    """Decision and extraction servers report no models, and a speech server
+    set by URL is never asked. Their models are named in the settings."""
+    from backend.app.db import crud
+    from backend.app.db.models import Backend, BackendEngine, BackendStatus
+
+    w = world
+    page, rows = await _models_page(w, monkeypatch)
+    assert list(rows) == ["Org/Big-Model"] and "Edit Metadata" in page  # none are configured yet
+
+    w.db.add(Backend(name="clef-1", url="https://D:8001", engine=BackendEngine.DECISION, status=BackendStatus.HEALTHY))
+    for key, value in {
+        "decisions.upstreams": {"clef": {"url": "https://d:8001/", "api_key": "secret-1",
+                                         "replicas": [{"url": "https://d2:8001", "api_key": "secret-2"}]}},
+        "extract.upstreams": {"clairic": {"url": "https://e:8001", "api_key": "secret-3"}},
+        "voice.tts_url": "http://t:8880", "voice.tts_api_key": "secret-4",
+        "voice.stt_url": "http://s:8000", "voice.stt_model": "whisper-x",
+    }.items():
+        await crud.set_config(w.db, key, value)
+    await w.db.commit()
+
+    page, rows = await _models_page(w, monkeypatch)
+    assert list(rows) == ["clairic", "clef", "kokoro", "Org/Big-Model", "tts-1", "tts-1-hd", "whisper-x"]
+    assert "secret-" not in page
+    assert "7 unique models" in page
+    assert "clef-1" in rows["clef"] and "Healthy" in rows["clef"]
+    assert "https://d2:8001" in rows["clef"] and rows["clef"].count("Not monitored") == 1
+    for name, row in rows.items():
+        assert f'aria-label="RPM limit for {name}"' in row
+        # The switches for chat models would do nothing here.
+        for form in ("toggle-multimodal", "toggle-thinking", "toggle-tools", "update-metadata"):
+            assert (form in row) is (name == "Org/Big-Model"), (name, form)
+    assert page.count('<option value="clef"') == 0  # not an alias target: its endpoint resolves no aliases
+
+    for name, limit in (("clef", 5), ("clairic", 6), ("kokoro", 7), ("whisper-x", 8)):
+        r = await w.routes.set_model_rpm_limit(NS(), model_name=name, rpm_limit=str(limit), db=w.db)
+        assert r.headers["location"] == "/admin/models?success=rpm_limit_set"
+        assert await _limit_for(w, w.member, name) == limit
+    page, rows = await _models_page(w, monkeypatch)
+    assert 'value="5"' in rows["clef"] and "no server reports right now" not in page
+    r = await w.routes.set_model_rpm_limit(NS(), model_name="nope", rpm_limit="5", db=w.db)
+    assert "Model+not+found" in r.headers["location"]
+
+
+async def test_what_a_server_reports_is_not_listed_twice(world):
+    from backend.app.db import crud
+    from backend.app.db.models import Backend, BackendEngine
+    from backend.app.services.configured_models import get_configured_models
+
+    speech = [Backend(name="t1", url="http://t1:8880", engine=BackendEngine.TTS),
+              Backend(name="s1", url="http://s1:8000", engine=BackendEngine.STT)]
+    # The URLs stay set when servers are registered; they are the fallback then.
+    await crud.set_config(world.db, "voice.tts_url", "http://t1:8880")
+    await crud.set_config(world.db, "voice.stt_url", "http://s1:8000")
+    await crud.set_config(world.db, "voice.stt_model", "whisper-x")
+    assert await get_configured_models(world.db, speech, ["kokoro", "Whisper-X"]) == {}
+    # "whisper-1" counts as the name in the setting, also when the server
+    # reports another one: without an entry its limit could not be set.
+    models = await get_configured_models(world.db, speech, ["kokoro", "org/whisper-x-ct2"])
+    assert list(models) == ["whisper-x"] and models["whisper-x"].servers[0].backend.name == "s1"
 
 
 async def test_a_limit_can_be_removed_after_its_model_is_gone(world):

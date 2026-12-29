@@ -206,7 +206,7 @@ Admin → Settings → "Extraction API (System One: Extract)", or `app_config`:
 | `extract.enabled` | `false` | Master switch (404 when off) |
 | `extract.default_model` | `clairic` | What `extract-latest` and a missing `model` resolve to |
 | `extract.upstreams` | `{}` | `{"clairic": {"url": "https://aspen4.hpc.uidaho.edu:8011", "api_key": "…", "model": "clairic", "timeout": 120, "images": true, "documents": true, "replicas": [{"url": "https://marten.hpc.uidaho.edu:8001", "api_key": "…"}]}}`. `/v1/extract` is appended to `url`; `timeout` ≤ 300 s. `replicas` (up to 16) lists more copies of the same model; the other keys are shared. Keys, replicas' too, are masked as `(stored)` in the form. |
-| `extract.fallbacks` | `{}` | `{"clairic": "clairic-flash"}`: one hop, both names must be servers above |
+| `extract.fallbacks` | `{}` | `{"clairic": "clairic-flash"}`: one hop, both names must be servers above. Not used for a caller who has reached the alternative's own [RPM limit](index.md#rate-limiting): the original error is returned |
 | `extract.max_state_chars` | `262144` | Longest state (hard cap 262,144) |
 | `extract.max_fields` | `64` | Most fields per request (hard cap 256) |
 | `extract.backend_concurrency` | `4` | Requests one app worker sends one server at a time, for a server that is not scheduled. A scheduled copy uses its backend's `max_concurrent` across all workers instead. |

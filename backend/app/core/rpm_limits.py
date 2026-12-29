@@ -49,6 +49,7 @@ when a server stops reporting a model, which would silently drop the limit.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
@@ -186,6 +187,7 @@ def resolve_rpm(
 
 _SETTINGS_TTL_S = 30.0
 _settings_cache: Optional[tuple[RpmSettings, float]] = None
+_settings_lock = asyncio.Lock()
 
 
 async def load_rpm_settings(db: Any) -> RpmSettings:
@@ -201,29 +203,34 @@ async def load_rpm_settings(db: Any) -> RpmSettings:
 async def get_rpm_settings() -> RpmSettings:
     """The settings, at most 30 seconds old."""
     global _settings_cache
-    cached = _settings_cache
-    now = time.monotonic()
-    if cached is not None:
-        if now - cached[1] < _SETTINGS_TTL_S:
-            return cached[0]
-        # This request refreshes; the others keep using the old value meanwhile,
-        # so an expiry does not take a database connection per request.
-        _settings_cache = (cached[0], now)
-    try:
-        from backend.app.db.session import get_async_db_context
+    if (fresh := _fresh_settings()) is not None:
+        return fresh
+    # One request reads; those that arrive meanwhile wait for it instead of
+    # going on with the old limits, which on an idle worker can be hours old.
+    async with _settings_lock:
+        if (fresh := _fresh_settings()) is not None:
+            return fresh
+        now = time.monotonic()
+        try:
+            from backend.app.db.session import get_async_db_context
 
-        async with get_async_db_context() as db:
-            settings = await load_rpm_settings(db)
-    except Exception as exc:
-        # Keep the last known limits: a database hiccup must not lift them.
-        logger.warning("rpm_settings_unreadable", error=str(exc))
-        # Never read yet: use the built-in default, and try again next time.
-        return cached[0] if cached is not None else RpmSettings()
-    except BaseException:
-        _settings_cache = cached  # the client left: the next request refreshes
-        raise
-    _settings_cache = (settings, now)
-    return settings
+            async with get_async_db_context() as db:
+                settings = await load_rpm_settings(db)
+        except Exception as exc:
+            logger.warning("rpm_settings_unreadable", error=str(exc))
+            if _settings_cache is None:
+                # Never read yet: use the built-in default, and try again next time.
+                return RpmSettings()
+            # Keep the last known limits: a database hiccup must not lift them.
+            settings = _settings_cache[0]
+        _settings_cache = (settings, now)
+        return settings
+
+
+def _fresh_settings() -> Optional[RpmSettings]:
+    if _settings_cache is not None and time.monotonic() - _settings_cache[1] < _SETTINGS_TTL_S:
+        return _settings_cache[0]
+    return None
 
 
 def reset_rpm_settings_cache() -> None:

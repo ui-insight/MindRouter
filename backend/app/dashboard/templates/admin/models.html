@@ -242,6 +242,8 @@
                     <tbody>
                         {% for model_name, instances in grouped_models.items() %}
                         {% set first = instances[0] %}
+                        {# Named in a setting, not reported by a server: decision, extraction, speech by URL #}
+                        {% set configured = configured_models.get(model_name) %}
                         {% set engines = [] %}
                         {% for m in instances %}
                             {% if m.backend and m.backend.engine.value not in engines %}
@@ -321,6 +323,22 @@
                                         <!-- Model Details -->
                                         <div class="col-md-4">
                                             <h6>Model Details</h6>
+                                            {% if configured %}
+                                            {% set kind, endpoint, page, setting = {
+                                                'decision': ('Decision model', '/v1/systemone', '/admin/settings', 'Settings'),
+                                                'extract': ('Extraction model', '/v1/systemone/extract', '/admin/settings', 'Settings'),
+                                                'tts': ('Text to speech', '/v1/audio/speech', '/admin/voice-config', 'Voice Config'),
+                                                'stt': ('Speech to text', '/v1/audio/transcriptions', '/admin/voice-config', 'Voice Config'),
+                                            }[configured.engine] %}
+                                            <dl class="row small mb-0">
+                                                <dt class="col-5">Kind:</dt>
+                                                <dd class="col-7">{{ kind }}</dd>
+                                                <dt class="col-5">Used through:</dt>
+                                                <dd class="col-7"><code>{{ endpoint }}</code></dd>
+                                                <dt class="col-5">Set up under:</dt>
+                                                <dd class="col-7"><a href="{{ page }}">{{ setting }}</a></dd>
+                                            </dl>
+                                            {% else %}
                                             <dl class="row small mb-0">
                                                 <dt class="col-5">Family:</dt>
                                                 <dd class="col-7">{{ first.family or 'Unknown' }}{% if first.family_override is not none %} <span class="badge bg-info" style="font-size:0.6rem">override</span>{% endif %}</dd>
@@ -343,6 +361,7 @@
                                                 <dd class="col-7"><small>{{ first.parent_model }}</small>{% if first.parent_model_override is not none %} <span class="badge bg-info" style="font-size:0.6rem">override</span>{% endif %}</dd>
                                                 {% endif %}
                                             </dl>
+                                            {% endif %}
                                         </div>
 
                                         <!-- Architecture -->
@@ -397,6 +416,7 @@
 
                                         <!-- Toggle Controls -->
                                         <div class="col-md-4">
+                                            {% if not configured %}
                                             <h6>Multimodal</h6>
                                             <div class="d-flex align-items-center gap-2 mb-2">
                                                 <span class="badge {{ 'bg-success' if first.supports_multimodal else 'bg-secondary' }}">{{ 'ON' if first.supports_multimodal else 'OFF' }}</span>
@@ -487,6 +507,7 @@
                                                 {% endif %}
                                             </div>
 
+                                            {% endif %}
                                             <h6>RPM Limit</h6>
                                             <p class="small text-muted mb-1">Requests per minute each person may send to this model. It applies to everyone, on top of their aggregate limit over all models (set under <a href="/admin/groups">Groups</a>), so a number above that changes nothing. Blank = no limit of its own.</p>
                                             <div class="d-flex align-items-center gap-2 mb-2">
@@ -539,6 +560,8 @@
                                                     <td>
                                                         {% if m.backend and m.backend.status.value == 'healthy' %}
                                                         <span class="badge bg-success">Healthy</span>
+                                                        {% elif m.backend and m.backend.status.value == 'not monitored' %}
+                                                        <span class="badge bg-secondary" title="Register this server under Backends to monitor it">Not monitored</span>
                                                         {% elif m.backend %}
                                                         <span class="badge bg-danger">{{ m.backend.status.value }}</span>
                                                         {% else %}
@@ -546,7 +569,8 @@
                                                         {% endif %}
                                                     </td>
                                                     <td>
-                                                        {% if m.is_loaded %}
+                                                        {% if configured %}&mdash;
+                                                        {% elif m.is_loaded %}
                                                         <span class="badge bg-success">Yes</span>
                                                         {% else %}
                                                         <span class="badge bg-secondary">No</span>
@@ -569,7 +593,7 @@
                                     </div>
 
                                     <!-- Edit Metadata -->
-                                    {% if not is_read_only %}
+                                    {% if not is_read_only and not configured %}
                                     {% set has_any_override = first.context_length_override is not none or first.embedding_length_override is not none or first.head_count_override is not none or first.layer_count_override is not none or first.feed_forward_length_override is not none or first.capabilities_override is not none or first.family_override is not none or first.parameter_count_override is not none or first.quantization_override is not none or first.model_format_override is not none or first.parent_model_override is not none or first.description or first.model_url %}
                                     <div class="mb-2">
                                         <button class="btn btn-sm btn-outline-primary" type="button"

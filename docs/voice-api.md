@@ -36,6 +36,8 @@ An invalid, inactive, or expired key also returns `401`.
 Requests are subject to the per-user token quota and to requests-per-minute limits: each request counts
 toward the caller's aggregate limit, and toward the speech model's own limit if it has one. Reaching any of
 these returns `429 Too Many Requests`, and the body says which (see [The 429 response](index.md#the-429-response)).
+An administrator sets a speech model's limit on Admin → Models, like any other model's, also when its server is
+set only by URL. Requests for `whisper-1` or without a `model` count for the configured Whisper model.
 A model's limit covers only the name it is set on. Where the speech server lists one engine under several
 names (`kokoro`, `tts-1`, `tts-1-hd`), set it on each, or make the others aliases of one name so that they
 share a limit and a count.

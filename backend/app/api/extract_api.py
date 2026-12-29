@@ -46,6 +46,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.auth import authenticate_request
 from backend.app.api.voice_api import _check_quota
+from backend.app.core.limit_errors import LimitExceeded
+from backend.app.core.rpm_limits import enforce_model_rpm
 from backend.app.core.scheduler.queue import JobModality
 from backend.app.core.scheduler.upstream_dispatch import (
     NoReplica,
@@ -292,12 +294,20 @@ async def extract(
     except _Unavailable as unavailable:
         # Known to be down before any work is done: go straight to the alternative.
         target = await _prepare_fallback(name, **ctx)
+        down = HTTPException(unavailable.status_code, detail=unavailable.detail, headers=unavailable.headers)
         if target is None:
-            raise HTTPException(unavailable.status_code, detail=unavailable.detail, headers=unavailable.headers) from None
+            raise down from None
         fallback = {"requested": name, "reason": unavailable.reason}
 
     # Quota + RPM BEFORE any GPU work, and before PDFs are parsed for DLP.
-    await _check_quota(db, user, api_key, model=target.name)
+    try:
+        await _check_quota(db, user, api_key, model=target.name)
+    except LimitExceeded as e:
+        if fallback and e.rate_limit["exceeded"] == "model":
+            # Only the alternative is full. Report what is wrong with the model
+            # that was asked for, as when it fails while answering (below).
+            raise down from None
+        raise
     backend = get_extract_backend()
     # The audit log keeps the caller's original request (and below, the original
     # answer) under the same policy as LLM requests (AUDIT_LOG_PROMPTS/RESPONSES).
@@ -434,6 +444,11 @@ async def extract(
     except _AttemptFailed as failed:
         alternative = await _prepare_fallback(name, **ctx) if failed.retryable and fallback is None else None
         if alternative is None:
+            raise failed.error from None
+        try:
+            # Already counted, but the alternative may have a limit of its own.
+            await enforce_model_rpm(user, alternative.name)
+        except HTTPException:
             raise failed.error from None
         fallback = {"requested": name, "reason": failed.reason}
         target = alternative

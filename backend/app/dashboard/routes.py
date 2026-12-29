@@ -1842,6 +1842,24 @@ async def admin_revoke_service_key(
     return RedirectResponse(url="/admin/api-keys?type_filter=service", status_code=302)
 
 
+def _configured_model_rows(model) -> list:
+    """A model named in a setting, in the shape of its ``models`` rows if it had
+    any (see services/configured_models.py), for the models page to list."""
+    from types import SimpleNamespace
+
+    from backend.app.db.models import Model
+
+    blank = {column.key: None for column in Model.__table__.columns}
+    rows = []
+    for server in model.servers:
+        backend = server.backend or SimpleNamespace(
+            id=None, name="Not registered", url=server.url, node=None,
+            engine=SimpleNamespace(value=model.engine), status=SimpleNamespace(value="not monitored"),
+        )
+        rows.append(SimpleNamespace(**{**blank, "name": model.name, "backend": backend}))
+    return rows
+
+
 @dashboard_router.get("/admin/models", response_class=HTMLResponse)
 async def admin_models(
     request: Request,
@@ -1883,6 +1901,16 @@ async def admin_models(
     from backend.app.core.reasoning import FORWARD_HISTORY_DEFAULT, FORWARD_HISTORY_KEY
     forward_history = bool(await crud.get_config_json(db, FORWARD_HISTORY_KEY, FORWARD_HISTORY_DEFAULT))
 
+    # Decision and extraction models, and speech models set only by URL, have no
+    # rows. List them with the others; after model_names, because their
+    # endpoints do not resolve aliases to them.
+    from backend.app.services.configured_models import get_configured_models
+    configured = await get_configured_models(db, all_backends, grouped_models)
+    grouped_models = dict(sorted(
+        {**grouped_models, **{name: _configured_model_rows(m) for name, m in configured.items()}}.items(),
+        key=lambda item: item[0].casefold(),
+    ))
+
     # Requests-per-minute limits, by model. A limit outlives its model's rows
     # (they go when no server reports the model), so list those apart.
     rpm_settings = await load_rpm_settings(db)
@@ -1904,6 +1932,7 @@ async def admin_models(
             "unlisted_rpm_limits": unlisted_rpm_limits,
             "default_rpm": rpm_settings.default,
             "grouped_models": grouped_models,
+            "configured_models": configured,
             "ollama_backends": ollama_backends,
             "aliases": aliases,
             "model_names": model_names,
@@ -2254,7 +2283,9 @@ async def set_model_rpm_limit(
         from sqlalchemy import select
         known = await db.execute(select(Model.id).where(Model.name == model_name).limit(1))
         if known.scalar_one_or_none() is None:
-            return RedirectResponse(url="/admin/models?error=Model+not+found", status_code=302)
+            from backend.app.services.configured_models import get_configured_models
+            if model_name not in await get_configured_models(db, await crud.get_all_backends(db)):
+                return RedirectResponse(url="/admin/models?error=Model+not+found", status_code=302)
 
     # End the read transaction: from MariaDB 11.6 the locking read in there would
     # fail if another admin saved a limit since it began.

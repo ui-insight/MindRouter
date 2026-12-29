@@ -1192,7 +1192,7 @@ The admin dashboard has a persistent sidebar with links to all admin pages:
 |------|-----|-------------|
 | Overview | `/admin` | System metrics overview with pending request badges and health alerts |
 | Backends | `/admin/backends` | Backend health, models, enable/disable/drain controls |
-| Models | `/admin/models` | Model catalog with capability overrides, metadata editing, context length configuration, and per-model RPM limits (see below and [Rate Limiting](#rate-limiting)) |
+| Models | `/admin/models` | Model catalog with capability overrides, metadata editing, context length configuration, and per-model RPM limits (see below and [Rate Limiting](#rate-limiting)). Decision and extraction models, and speech models set only by URL, are listed too, with their servers and RPM limit |
 | Nodes | `/admin/nodes` | GPU node management, sidecar status, take offline/bring online, force drain, active requests |
 | Queue | `/admin/queue` | Live queue monitor -- per-model capacity and per-user completion stats, polled from `GET /api/admin/queue/monitor` |
 | GPU Metrics | `/admin/metrics` | Real-time GPU utilization, memory, temperature, power charts with time range controls |
@@ -1427,8 +1427,9 @@ Special cases:
 - **Read-aloud and dictation on the chat page**, and the policy check the Images page runs before it generates, are not counted. The voice API, `/v1/moderations` and the image itself are.
 - **An image prompt sent to the API that the content policy refuses** is counted: judging it is a model call too.
 - **The models MindRouter itself uses to moderate image prompts** are exempt from their own limit, because the caller does not choose them. A call to `/v1/moderations` counts toward the aggregate limit.
-- **Decision and extraction servers** (`decisions.upstreams`, `extract.upstreams`) are not on the Models page and cannot have their own limit. They count toward the aggregate limit.
-- **Speech servers set only by URL** (Admin → Voice Config) are not on the Models page either. To give a speech model its own limit, register its server as a backend (see [Backend Management](#backend-management)).
+- **Decision, extraction and speech models** are on the Models page and can have a limit like any other model, also when their server does not report them: MindRouter takes the names from `decisions.upstreams`, `extract.upstreams` and Admin → Voice Config.
+- **A speech server that lists one engine under several names** (`kokoro`, `tts-1`, `tts-1-hd`) has a separate limit and count for each name. Set it on each, or make the others aliases of one.
+- **When a fallback answers for a decision or extraction model**, the fallback's own limit applies as well. If that is full, the fallback is not used and the caller gets the first model's error.
 
 #### The 429 response
 
