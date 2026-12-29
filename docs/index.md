@@ -663,7 +663,7 @@ These endpoints accept and return data in Ollama's native format. Ollama clients
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | POST | `/api/chat` | API Key | Ollama chat (streaming by default) |
-| POST | `/api/generate` | API Key | Ollama text generation |
+| POST | `/api/generate` | API Key | Ollama text generation (streaming by default), the text in `response` |
 | POST | `/api/embeddings` | API Key | Ollama embeddings: one text in `prompt` returns `embedding`; a list in `input` returns `embeddings`, as Ollama's `/api/embed` does |
 | GET | `/api/tags` | API Key | List models (Ollama format) |
 

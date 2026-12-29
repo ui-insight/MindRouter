@@ -2,7 +2,7 @@
 #
 # mindrouter - LLM Inference Translator and Load Balancer
 #
-# test_answer_formats.py: Tests for the formats of two answers
+# test_answer_formats.py: Tests for the formats of the answers
 #
 # Luke Sheneman
 # Research Computing and Data Services (RCDS)
@@ -12,9 +12,9 @@
 #
 ############################################################
 
-"""/v1/completions answers in OpenAI's text completion format, and
-/api/embeddings in Ollama's. Requests over HTTP to the real addresses; only
-the database, the quota and the model server are faked."""
+"""/v1/completions answers in OpenAI's text completion format; /api/embeddings,
+/api/generate and /api/chat in Ollama's. Requests over HTTP to the real
+addresses; only the database, the quota and the model server are faked."""
 
 import json
 from types import SimpleNamespace as NS
@@ -62,7 +62,7 @@ async def gateway(monkeypatch):
         g.completed.append(json.loads(json.dumps(response)))
 
     async def complete_stream(self, _ids, _backend, content, _count, _job, **kw):
-        g.completed.append((content, kw["finish_reason"], kw["usage"]))
+        g.completed.append((content, kw["finish_reason"], kw.get("usage")))
 
     service = inference.InferenceService
     monkeypatch.setattr(service, "_check_quota", AsyncMock())
@@ -190,3 +190,95 @@ async def test_a_list_gets_all_embeddings_in_order(gateway, texts):
 async def test_v1_embeddings_stay_as_they_are(gateway):
     gateway.answer = _embeddings((0, [0.1]), (1, [0.2]))
     assert (await gateway.post("/v1/embeddings", input=["a", "b"])).json() == gateway.answer
+
+
+# -- /api/generate and /api/chat ----------------------------------------------
+
+OLLAMA_LINES = [
+    {"model": "m", "created_at": "t", "message": {"role": "assistant", "content": "", "thinking": "hm"}, "done": False},
+    {"model": "m", "created_at": "t", "message": {"role": "assistant", "content": "four"}, "done": False},
+    {"model": "m", "created_at": "t", "message": {"role": "assistant", "content": ""}, "done": True,
+     "done_reason": "stop", "prompt_eval_count": 3, "eval_count": 2},
+]
+
+
+def _sse(*chunks, done=True):
+    return "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + ("data: [DONE]\n\n" if done else "")
+
+
+VLLM = [_chunk({"role": "assistant", "content": ""}), _chunk({"content": "fo"}), _chunk({"content": "ur"}, finish="length"),
+        {**HEAD, "object": "chat.completion.chunk", "choices": [], "usage": USAGE}]
+LAST = {"model": "m", "done": True, "done_reason": "length", "prompt_eval_count": 3, "eval_count": 2}
+
+
+@pytest.fixture
+def server(gateway, monkeypatch):
+    """The real reading of a model server's stream: set its engine and what it sends."""
+    from contextlib import asynccontextmanager
+
+    from backend.app.services.inference import InferenceService
+
+    @asynccontextmanager
+    async def body(self, _url, _payload):
+        async def pieces():
+            yield gateway.body.encode()
+        yield pieces()
+
+    async def proxy_stream(self, request, _job, _user, proxy_fn):
+        backend = NS(id=1, engine=gateway.engine, url="http://b")
+        async for chunk in getattr(self, proxy_fn)(request, backend):
+            yield chunk, backend
+
+    monkeypatch.setattr(InferenceService, "_backend_stream", body)
+    monkeypatch.setattr(InferenceService, "_proxy_stream_with_retry", proxy_stream)
+
+    async def lines(engine, body, path):
+        gateway.engine, gateway.body = engine, body
+        ask = {"prompt": "p"} if path == "/api/generate" else {"messages": [{"role": "user", "content": "p"}]}
+        return [json.loads(line) for line in (await gateway.post(path, **ask)).text.split("\n") if line]
+
+    return lines
+
+
+def _generate_line(line):
+    message = line["message"]
+    more = {"thinking": message["thinking"]} if "thinking" in message else {}
+    return {**{k: v for k, v in line.items() if k != "message"}, "response": message["content"], **more}
+
+
+async def test_generate_from_an_ollama_server(server):
+    from backend.app.db.models import BackendEngine
+
+    body = "".join(json.dumps(line) + "\n" for line in OLLAMA_LINES)
+    assert await server(BackendEngine.OLLAMA, body, "/api/chat") == OLLAMA_LINES
+    assert await server(BackendEngine.OLLAMA, body, "/api/generate") == [_generate_line(line) for line in OLLAMA_LINES]
+
+
+async def test_a_vllm_stream_ends_with_one_complete_line(server, gateway):
+    from backend.app.db.models import BackendEngine
+
+    want = [{"model": "m", "message": {"role": "assistant", "content": text}, "done": False} for text in ("", "fo", "ur")]
+    want.append({**LAST, "message": {"role": "assistant", "content": ""}})
+    assert await server(BackendEngine.VLLM, _sse(*VLLM), "/api/chat") == want
+    assert await server(BackendEngine.VLLM, _sse(*VLLM), "/api/generate") == [_generate_line(line) for line in want]
+    assert [(text, finish) for text, finish, _ in gateway.completed] == [("four", "length")] * 2
+
+
+@pytest.mark.parametrize("sent,want", [
+    (_sse(*VLLM[:3]), [("length", None)]),               # no token counts
+    (_sse(*VLLM[:2]), [("stop", None)]),                 # no reason
+    (_sse(*VLLM, done=False), [("length", 2)]),          # closed before [DONE]
+    (_sse(*VLLM[:2], done=False), []),                   # broken off in the answer
+])
+async def test_the_last_line_when_something_is_missing(server, sent, want):
+    from backend.app.db.models import BackendEngine
+
+    lines = await server(BackendEngine.VLLM, sent, "/api/generate")
+    assert [(line["done_reason"], line.get("eval_count")) for line in lines if line["done"]] == want
+    assert "".join(line["response"] for line in lines) in ("four", "fo")
+
+
+async def test_a_complete_generate_answer(gateway):
+    gateway.answer = {"model": "m", "message": {"role": "assistant", "content": "four", "thinking": "hm"}, "done": True}
+    r = await gateway.post("/api/generate", prompt="p", stream=False)
+    assert r.json() == {"model": "m", "done": True, "response": "four", "thinking": "hm"}

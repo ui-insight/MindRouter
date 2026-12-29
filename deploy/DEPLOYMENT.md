@@ -785,15 +785,18 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 
 ## Upgrading an install from before 2.9.141
 
-[Update Application](#update-application) works unchanged; there is no schema change. Two endpoints now answer in the format their own API documents. **Programs that were written for the old answers must be changed:**
+[Update Application](#update-application) works unchanged; there is no schema change. Three endpoints now answer in the format their own API documents. **Programs that were written for the old answers must be changed:**
 
 | Endpoint | Before | Now |
 |----------|--------|-----|
 | `/v1/completions` | `choices[].message.content`, streamed `choices[].delta.content` | `choices[].text` in both cases |
 | `/api/embeddings`, one text | `data[0].embedding` | `embedding` |
 | `/api/embeddings`, a list in `input` | `data[].embedding` | `embeddings` |
+| `/api/generate`, streamed | `message.content` in each line | `response` in each line |
 
-`/v1/chat/completions` and `/v1/embeddings` did not change, so a program can also switch to those. MindRouter's own request log does not tell who uses the two endpoints: it records them as `/v1/chat/completions` and `/v1/embeddings`. The access log of the web server in front does.
+`/v1/chat/completions` and `/v1/embeddings` did not change, so a program can also switch to those. A streamed `/api/chat` answer from a vLLM server now ends with one complete `done` line, with `done_reason` and the token counts. Before, it had two, and the second, without a `message`, stopped Ollama's Python client with an error.
+
+MindRouter's own request log does not tell who uses the three endpoints: it records them as `/v1/chat/completions`, `/v1/embeddings` and `/api/chat`. The access log of the web server in front does.
 
 ## Upgrading an install from before 2.9.140
 
