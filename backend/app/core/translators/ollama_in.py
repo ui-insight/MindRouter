@@ -194,6 +194,8 @@ class OllamaInTranslator:
         """
         # Ollama uses "prompt" while OpenAI uses "input"
         input_text = data.get("input") or data.get("prompt", "")
+        if input_text == "" and data.get("input") == []:
+            input_text = []  # an empty list is still a list, not an empty text
 
         return CanonicalEmbeddingRequest(
             model=data["model"],

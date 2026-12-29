@@ -51,6 +51,7 @@ from backend.app.core.stream_coalesce import StreamCoalescer
 from backend.app.core.text_stream import Utf8StreamDecoder
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.core.translators import DiffusionOutTranslator, OllamaOutTranslator, VLLMOutTranslator
+from backend.app.core.translators.text_completion_out import chat_to_text_completion
 from backend.app.core.translators.vllm_out import (
     reasoning_promotion_applies as _reasoning_promotion_applies,
 )
@@ -1205,11 +1206,13 @@ class InferenceService:
         endpoint: str = "/v1/chat/completions",
         skip_quota_check: bool = False,
         extra_parameters: Optional[Dict[str, Any]] = None,
+        as_text_completion: bool = False,
     ) -> AsyncIterator[bytes]:
         """
         Handle streaming chat completion.
 
-        Yields SSE-formatted chunks.
+        Yields SSE-formatted chunks, in the /v1/completions format with
+        ``as_text_completion``.
 
         ``skip_quota_check`` lets dialect routes pre-flight the quota
         before HTTP 200 headers are committed — this generator only
@@ -1294,6 +1297,8 @@ class InferenceService:
 
                 # Format as SSE (None keys already omitted, matching the old
                 # exclude_none serialization) and coalesce socket writes
+                if as_text_completion:
+                    chunk = chat_to_text_completion(chunk)
                 event = b"data: " + orjson.dumps(chunk) + b"\n\n"
                 out = coalescer.add(event, force=force_flush)
                 if out is not None:
@@ -1627,9 +1632,10 @@ class InferenceService:
         api_key: ApiKey,
         http_request: Request,
         skip_quota_check: bool = False,
+        as_generate: bool = False,
     ) -> AsyncIterator[bytes]:
         """Handle streaming Ollama chat request. ``skip_quota_check`` as in
-        stream_chat_completion."""
+        stream_chat_completion; ``as_generate`` gives /api/generate's format."""
         if not skip_quota_check:
             await self._check_quota(user, api_key, model=request.model)
 
@@ -1674,6 +1680,9 @@ class InferenceService:
                 done = bool(chunk_data.get("done"))
                 if done:
                     last_finish_reason = chunk_data.get("done_reason", "stop")
+
+                if as_generate:
+                    chunk_data = self._ollama_chat_to_generate(chunk_data)
 
                 # Coalesce NDJSON line writes; the final (done) chunk
                 # always flushes
@@ -1766,11 +1775,24 @@ class InferenceService:
         skip_quota_check: bool = False,
     ) -> AsyncIterator[bytes]:
         """Handle streaming Ollama generate request."""
-        # Reuse chat streaming with different endpoint recorded
         async for chunk in self.stream_ollama_chat(
-            request, user, api_key, http_request, skip_quota_check=skip_quota_check
+            request, user, api_key, http_request,
+            skip_quota_check=skip_quota_check, as_generate=True,
         ):
             yield chunk
+
+    @staticmethod
+    def _ollama_chat_to_generate(answer: Dict[str, Any]) -> Dict[str, Any]:
+        """Turn an /api/chat answer, or one line of a streamed one, into
+        /api/generate's format: the text in ``response``, not ``message``."""
+        msg = answer.get("message") or {}
+        result = {k: v for k, v in answer.items() if k != "message"}
+        result["response"] = msg.get("content") or ""
+        # Preserve thinking/reasoning in generate response
+        thinking = msg.get("thinking") or msg.get("reasoning") or msg.get("reasoning_content")
+        if thinking:
+            result["thinking"] = thinking
+        return result
 
     async def ollama_generate(
         self,
@@ -1781,14 +1803,7 @@ class InferenceService:
     ) -> Dict[str, Any]:
         """Handle Ollama generate request (non-streaming)."""
         result = await self.ollama_chat(request, user, api_key, http_request)
-        # Convert chat format (message) to generate format (response)
-        msg = result.pop("message", {})
-        result["response"] = msg.get("content", "")
-        # Preserve thinking/reasoning in generate response
-        thinking = msg.get("thinking") or msg.get("reasoning") or msg.get("reasoning_content")
-        if thinking:
-            result["thinking"] = thinking
-        return result
+        return self._ollama_chat_to_generate(result)
 
     async def ollama_embedding(
         self,
@@ -1797,8 +1812,25 @@ class InferenceService:
         api_key: ApiKey,
         http_request: Request,
     ) -> Dict[str, Any]:
-        """Handle Ollama embedding request."""
-        return await self.embedding(request, user, api_key, http_request)
+        """Handle Ollama embedding request.
+
+        One text is answered as Ollama's /api/embeddings does. That endpoint
+        takes no list; a list (in ``input``) is answered as its /api/embed does.
+        An empty list has nothing to embed, so no model server is asked.
+        """
+        if request.input == []:
+            await self._check_quota(user, api_key, model=request.model)
+            return {"model": request.model, "embeddings": [], "prompt_eval_count": 0}
+        result = await self.embedding(request, user, api_key, http_request)
+        rows = sorted(result.get("data") or [], key=lambda row: row.get("index", 0))
+        vectors = [row["embedding"] for row in rows]
+        if isinstance(request.input, str):
+            return {"embedding": vectors[0] if vectors else []}
+        return {
+            "model": result.get("model") or request.model,
+            "embeddings": vectors,
+            "prompt_eval_count": (result.get("usage") or {}).get("prompt_tokens", 0),
+        }
 
     # Flat quota cost per generated image. 0 disables the charge entirely
     # (images then cost nothing), mirroring search.quota_tokens_per_request.
@@ -3562,7 +3594,12 @@ class InferenceService:
         request: CanonicalChatRequest,
         backend: Backend,
     ) -> AsyncIterator[Dict[str, Any]]:
-        """Proxy streaming request, yield Ollama format chunks."""
+        """Proxy streaming request, yield Ollama format chunks.
+
+        Ollama ends a stream with exactly one ``done`` line, which has the
+        reason and the token counts. vLLM sends the reason with the last piece
+        of text and the counts after it, so for vLLM that line is made here.
+        """
         if backend.engine == BackendEngine.OLLAMA:
             payload = OllamaOutTranslator.translate_chat_request(request)
             payload["stream"] = True
@@ -3572,6 +3609,12 @@ class InferenceService:
             payload["stream"] = True
             url = f"{backend.url}/v1/chat/completions"
 
+        last: Dict[str, Any] = {
+            "model": request.model,
+            "message": {"role": "assistant", "content": ""},
+            "done": True,
+            "done_reason": None,
+        }
         async with self._backend_stream(url, payload) as body:
             buffer = ""
             decoder = Utf8StreamDecoder()   # a character split across chunks must not fail the stream
@@ -3588,21 +3631,33 @@ class InferenceService:
                     if line.startswith("data:"):
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
+                            yield {**last, "done_reason": last["done_reason"] or "stop"}
                             return
                         try:
                             data = json.loads(data_str)
-                            # Convert OpenAI chunk to Ollama format
-                            thinking_enabled = request.think if request.think is not None else True
-                            ollama_chunk = self._openai_chunk_to_ollama(data, thinking_enabled=thinking_enabled)
-                            yield ollama_chunk
                         except json.JSONDecodeError:
                             continue
+                        last["model"] = data.get("model") or last["model"]
+                        if data.get("usage"):
+                            last["prompt_eval_count"] = data["usage"].get("prompt_tokens", 0)
+                            last["eval_count"] = data["usage"].get("completion_tokens", 0)
+                        if not data.get("choices"):
+                            continue
+                        last["done_reason"] = data["choices"][0].get("finish_reason") or last["done_reason"]
+                        # Convert OpenAI chunk to Ollama format
+                        thinking_enabled = request.think if request.think is not None else True
+                        ollama_chunk = self._openai_chunk_to_ollama(data, thinking_enabled=thinking_enabled)
+                        yield {**ollama_chunk, "done": False}
                     else:
                         # Native Ollama format
                         try:
                             yield json.loads(line)
                         except json.JSONDecodeError:
                             continue
+
+            # vLLM finished its answer, but the connection closed before [DONE].
+            if last["done_reason"]:
+                yield last
 
     def _openai_chunk_to_ollama(
         self, openai_chunk: Dict, thinking_enabled: bool = True,

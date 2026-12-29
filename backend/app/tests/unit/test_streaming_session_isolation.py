@@ -136,6 +136,7 @@ def inf():
         "backend.app.core.scheduler.queue",
         "backend.app.core.translators",
         "backend.app.core.translators.vllm_out",
+        "backend.app.core.translators.text_completion_out",
     ]
     return _load_with_stubs(
         "mr2_inference_session_isolation",
