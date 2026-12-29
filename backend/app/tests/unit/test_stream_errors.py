@@ -16,9 +16,12 @@
 
 * An error inside a stream that began with 200. The client used to see an
   answer that just ended, and the request was recorded as completed.
+* A stream that just stops, without the server's end mark. The same.
 * An Ollama server's "length". It was reported as a normal "stop".
 * A tool call in an Ollama server's stream. That was a "stop" too, and two calls
   ran together into one.
+* A tool call that vLLM streams in pieces, on /api/chat. Each piece became a call
+  of its own, without arguments.
 
 Requests over HTTP to the real addresses. The model servers are faked at the
 HTTP level, so routing's retries and the reading of the streams are real.
@@ -249,6 +252,42 @@ def test_the_chat_page_keeps_the_error_out_of_the_answer():
     assert "el.textContent = `Error: ${message}`" in page, "never as HTML"
 
 
+STOPPED = "The model server stopped before the answer was complete"
+
+
+@pytest.mark.parametrize("engine", [VLLM, OLLAMA])
+@pytest.mark.parametrize("path", [*LAST_EVENT, "/v1/responses"])
+async def test_an_answer_that_just_stops_is_an_error(world, path, engine):
+    events = await world.ask(path, engine, SAY[engine])
+    assert _text(events) == "The answer"
+    if path == "/v1/responses":
+        assert events[-1]["type"] == "response.failed" and events[-1]["response"]["error"]["message"] == STOPPED
+    else:
+        assert events[-1] == json.loads(json.dumps(LAST_EVENT[path]).replace(DIED, STOPPED))
+    assert (world.completed, world.failed, world.released) == ([], [STOPPED], [1])
+
+
+@pytest.mark.parametrize("engine", [VLLM, OLLAMA])
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/api/chat"])
+async def test_an_empty_stream_is_tried_on_another_server(world, path, engine):
+    """It was neither completed nor failed, and kept its place on the server."""
+    events = await world.ask(path, engine, "", GOOD[engine])
+    assert _text(events) == "fine" and world.completed == [("fine", "stop")]
+    assert (world.asked, world.released, world.failed) == (["server-1", "server-2"], [1], [])
+
+    world.asked.clear()
+    [event] = await world.ask(path, engine, "", "", "")
+    assert STOPPED in json.dumps(event) and len(world.failed) == 1
+    assert world.asked == ["server-1", "server-2", "server-3"], "not blamed on the request"
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/api/chat"])
+@pytest.mark.parametrize("end", [_sse(_chunk({}, "stop")), _sse("[DONE]"), _sse(_chunk({}, "stop"), "[DONE]")])
+async def test_either_end_mark_of_vllm_is_enough(world, path, end):
+    assert _text(await world.ask(path, VLLM, SAY[VLLM] + end)) == "The answer"
+    assert [text for text, _ in world.completed] == ["The answer"] and world.failed == []
+
+
 async def test_an_empty_error_field_is_not_an_error(world):
     body = _sse(_chunk({"content": "fine"}, error=None), _chunk({}, "stop", error=None), "[DONE]")
     assert _text(await world.ask("/v1/chat/completions", VLLM, body)) == "fine"
@@ -380,3 +419,43 @@ async def test_every_block_has_its_own_index_and_is_closed(world, pieces, want, 
     assert [" ".join(block) for block in blocks] == want
     assert sorted(e["index"] for e in events if e["type"] == "content_block_stop") == list(range(len(want)))
     assert events[-1]["type"] == "message_stop"
+
+
+# -- vLLM's tool calls for Ollama's clients ------------------------------------
+
+def _pieces(index, name, *arguments):
+    """A call as vLLM streams it: the name first, then the arguments bit by bit."""
+    first = {"index": index, "id": f"c{index}", "type": "function", "function": {"name": name, "arguments": ""}}
+    return [_chunk({"content": None, "tool_calls": [piece]}) for piece in (
+        first, *({"index": index, "function": {"arguments": a}} for a in arguments))]
+
+
+USAGE = {**_chunk({}), "choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}}
+BOTH = [*_pieces(0, "look", '{"q', '": 1}'), *_pieces(1, "find", '{"q": ', "2", "}")]
+
+
+@pytest.mark.parametrize("pieces,reason,want,done_reason", [
+    (BOTH, "tool_calls", [("look", {"q": 1}), ("find", {"q": 2})], "tool_calls"),
+    (_pieces(0, "now"), "tool_calls", [("now", {})], "tool_calls"),          # takes no arguments
+    # Cut off by the token limit. vLLM says "tool_calls" for that, too.
+    (BOTH[:-1], "tool_calls", [("look", {"q": 1})], "length"),
+    (_pieces(0, "look", '{"q'), "tool_calls", [], "length"),
+    (_pieces(0, "look", '{"q'), "length", [], "length"),
+])
+@pytest.mark.parametrize("done", [["[DONE]"], []])
+async def test_ollama_clients_get_whole_tool_calls_from_vllm(world, pieces, reason, want, done_reason, done):
+    events = await world.ask("/api/chat", VLLM, _sse(_chunk({"content": "Look:"}), *pieces, _chunk({}, reason), USAGE, *done))
+    calls = [e["message"]["tool_calls"] for e in events if "tool_calls" in e["message"]]
+    assert calls == ([[{"function": {"name": name, "arguments": args}} for name, args in want]] if want else [])
+    assert _text(events) == "Look:" and [e["done"] for e in events] == [False] * (len(events) - 1) + [True]
+    assert (events[-1]["done_reason"], events[-1]["prompt_eval_count"], events[-1]["eval_count"]) == (done_reason, 3, 2)
+    assert all("name" not in e and e["message"]["content"] is not None for e in events)
+
+
+async def test_a_call_is_the_same_streamed_and_complete(world):
+    call = {"id": "c0", "type": "function", "function": {"name": "look", "arguments": '{"q": 1}'}}
+    whole = {**_chunk({}), "choices": [{"index": 0, "message": {"role": "assistant", "content": None, "tool_calls": [call]},
+                                        "finish_reason": "tool_calls"}]}
+    complete = await world.ask("/api/chat", VLLM, whole, stream=False)
+    streamed = await world.ask("/api/chat", VLLM, _sse(*BOTH[:3], _chunk({}, "tool_calls"), "[DONE]"))
+    assert [e["message"]["tool_calls"] for e in streamed if "tool_calls" in e["message"]] == [complete["message"]["tool_calls"]]

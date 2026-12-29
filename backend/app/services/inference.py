@@ -48,7 +48,12 @@ from backend.app.core.canonical_schemas import (
 from backend.app.core.scheduler.policy import get_scheduler
 from backend.app.core.scheduler.queue import Job, JobModality
 from backend.app.core.stream_coalesce import StreamCoalescer
-from backend.app.core.text_stream import BackendStreamError, Utf8StreamDecoder, raise_for_stream_error
+from backend.app.core.text_stream import (
+    BackendStreamError,
+    Utf8StreamDecoder,
+    incomplete_stream,
+    raise_for_stream_error,
+)
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.core.translators import DiffusionOutTranslator, OllamaOutTranslator, VLLMOutTranslator
 from backend.app.core.translators.text_completion_out import chat_to_text_completion
@@ -3589,24 +3594,10 @@ class InferenceService:
                 message["thinking"] = reasoning
             finish_reason = choices[0].get("finish_reason", "stop")
 
-            # Pass through tool_calls, converting arguments string → dict
-            if "tool_calls" in msg and msg["tool_calls"]:
-                ollama_tool_calls = []
-                for tc in msg["tool_calls"]:
-                    func = tc.get("function", {})
-                    args = func.get("arguments", "")
-                    if isinstance(args, str):
-                        try:
-                            args = json.loads(args)
-                        except (json.JSONDecodeError, TypeError):
-                            args = {}
-                    ollama_tool_calls.append({
-                        "function": {
-                            "name": func.get("name", ""),
-                            "arguments": args,
-                        },
-                    })
-                message["tool_calls"] = ollama_tool_calls
+            if msg.get("tool_calls"):
+                message["tool_calls"] = self._openai_tool_calls_to_ollama(
+                    [tc.get("function", {}) for tc in msg["tool_calls"]]
+                )
 
         usage = openai_response.get("usage", {})
         return {
@@ -3619,6 +3610,43 @@ class InferenceService:
             "eval_count": usage.get("completion_tokens", 0),
         }
 
+    @staticmethod
+    def _openai_tool_calls_to_ollama(functions: list) -> list:
+        """OpenAI's tool calls in Ollama's format: the arguments as an object."""
+        calls = []
+        for func in functions:
+            args = func.get("arguments", "")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    args = {}
+            calls.append({"function": {"name": func.get("name", ""), "arguments": args}})
+        return calls
+
+    def _ollama_stream_end(self, last: Dict[str, Any], functions: list) -> list:
+        """The last lines of a stream from vLLM: its tool calls, if any, and
+        the ``done`` line.
+
+        vLLM gives the reason "tool_calls" also when the token limit cut a call
+        off. Such a call is left out, so that nobody runs it without its
+        arguments, and the reason becomes "length".
+        """
+        reason = last["done_reason"] or "stop"
+        whole = []
+        for func in functions:
+            try:
+                json.loads(func["arguments"] or "{}")   # "": a tool without arguments
+                whole.append(func)
+            except json.JSONDecodeError:
+                reason = "length"
+        lines = []
+        if whole:
+            message = {"role": "assistant", "content": "", "tool_calls": self._openai_tool_calls_to_ollama(whole)}
+            lines.append({"model": last["model"], "message": message, "done": False})
+        lines.append({**last, "done_reason": reason})
+        return lines
+
     async def _proxy_ollama_stream(
         self,
         request: CanonicalChatRequest,
@@ -3629,6 +3657,7 @@ class InferenceService:
         Ollama ends a stream with exactly one ``done`` line, which has the
         reason and the token counts. vLLM sends the reason with the last piece
         of text and the counts after it, so for vLLM that line is made here.
+        Ollama also sends each tool call whole; vLLM's pieces are put together.
         """
         if backend.engine == BackendEngine.OLLAMA:
             payload = OllamaOutTranslator.translate_chat_request(request)
@@ -3645,6 +3674,8 @@ class InferenceService:
             "done": True,
             "done_reason": None,
         }
+        functions: Dict[int, Dict[str, str]] = {}   # vLLM's tool calls by index
+        finished = False
         async with self._backend_stream(url, payload) as body:
             buffer = ""
             decoder = Utf8StreamDecoder()   # a character split across chunks must not fail the stream
@@ -3661,7 +3692,8 @@ class InferenceService:
                     if line.startswith("data:"):
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
-                            yield {**last, "done_reason": last["done_reason"] or "stop"}
+                            for end in self._ollama_stream_end(last, list(functions.values())):
+                                yield end
                             return
                         try:
                             data = json.loads(data_str)
@@ -3675,9 +3707,18 @@ class InferenceService:
                         if not data.get("choices"):
                             continue
                         last["done_reason"] = data["choices"][0].get("finish_reason") or last["done_reason"]
+                        pieces = (data["choices"][0].get("delta") or {}).get("tool_calls") or []
+                        for piece in pieces:
+                            func = piece.get("function") or {}
+                            whole = functions.setdefault(piece.get("index", 0), {"name": "", "arguments": ""})
+                            whole["name"] = whole["name"] or func.get("name") or ""
+                            whole["arguments"] += func.get("arguments") or ""
                         # Convert OpenAI chunk to Ollama format
                         thinking_enabled = request.think if request.think is not None else True
                         ollama_chunk = self._openai_chunk_to_ollama(data, thinking_enabled=thinking_enabled)
+                        message = ollama_chunk["message"]
+                        if pieces and not message["content"] and not message.get("thinking"):
+                            continue
                         yield {**ollama_chunk, "done": False}
                     else:
                         # Native Ollama format
@@ -3686,24 +3727,29 @@ class InferenceService:
                         except json.JSONDecodeError:
                             continue
                         raise_for_stream_error(data)
+                        finished = finished or bool(data.get("done"))
                         yield data
 
             # vLLM finished its answer, but the connection closed before [DONE].
             if last["done_reason"]:
-                yield last
+                for end in self._ollama_stream_end(last, list(functions.values())):
+                    yield end
+            elif not finished:
+                raise incomplete_stream()
 
     def _openai_chunk_to_ollama(
         self, openai_chunk: Dict, thinking_enabled: bool = True,
     ) -> Dict:
-        """Convert OpenAI streaming chunk to Ollama format."""
+        """Convert OpenAI streaming chunk to Ollama format, without its pieces
+        of tool calls (see _proxy_ollama_stream)."""
         choices = openai_chunk.get("choices", [])
         if not choices:
             return {"done": True}
 
-        delta = choices[0].get("delta", {})
+        delta = choices[0].get("delta") or {}
         finish = choices[0].get("finish_reason")
 
-        content = delta.get("content", "")
+        content = delta.get("content") or ""
         reasoning = delta.get("reasoning_content") or delta.get("reasoning")
 
         # vLLM/Qwen3.5 bug: when thinking is disabled the model may
@@ -3727,25 +3773,6 @@ class InferenceService:
         # Pass through thinking/reasoning content
         if reasoning:
             message["thinking"] = reasoning
-
-        # Pass through tool_calls, converting arguments string → dict
-        if "tool_calls" in delta and delta["tool_calls"]:
-            ollama_tool_calls = []
-            for tc in delta["tool_calls"]:
-                func = tc.get("function", {})
-                args = func.get("arguments", "")
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except (json.JSONDecodeError, TypeError):
-                        args = {}
-                ollama_tool_calls.append({
-                    "function": {
-                        "name": func.get("name", ""),
-                        "arguments": args,
-                    },
-                })
-            message["tool_calls"] = ollama_tool_calls
 
         return {
             "model": openai_chunk.get("model", ""),

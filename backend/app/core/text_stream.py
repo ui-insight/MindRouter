@@ -29,6 +29,7 @@ failed request.
 
 ``raise_for_stream_error`` finds an error that a server reports inside a
 stream. The status was already sent as 200 by then, so nothing else shows it.
+``incomplete_stream`` is the error for a stream that just stops.
 """
 
 import codecs
@@ -47,6 +48,14 @@ class BackendStreamError(Exception):
         super().__init__(message)
         self.status_code = status_code
         self.body = body
+
+
+def incomplete_stream() -> BackendStreamError:
+    """For a stream that ended without the server's end mark: Ollama's line with
+    ``done: true``, vLLM's ``[DONE]`` or at least a ``finish_reason``."""
+    return BackendStreamError(
+        "The model server stopped before the answer was complete", 502, {"error": "incomplete stream"},
+    )
 
 
 def raise_for_stream_error(data: Dict[str, Any]) -> None:

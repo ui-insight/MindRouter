@@ -18,7 +18,7 @@ import json
 import time
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
-from backend.app.core.text_stream import Utf8StreamDecoder, raise_for_stream_error
+from backend.app.core.text_stream import Utf8StreamDecoder, incomplete_stream, raise_for_stream_error
 from backend.app.core.canonical_schemas import (
     CanonicalChatRequest,
     CanonicalChatResponse,
@@ -283,13 +283,15 @@ class OllamaOutTranslator:
             CanonicalStreamChunk objects
 
         Raises:
-            BackendStreamError: the server reported an error in the stream
+            BackendStreamError: the server reported an error in the stream, or
+                ended it without a "done" line
         """
         buffer = ""
         decoder = Utf8StreamDecoder()   # a character split across chunks must not fail the stream
         # Ollama sends each call whole, mostly in a line of its own before the
         # "done" line. Clients put calls together by index, so it runs on.
         tool_calls_sent = 0
+        finished = False
 
         async for chunk_bytes in ollama_stream:
             buffer += decoder.feed(chunk_bytes)
@@ -335,6 +337,7 @@ class OllamaOutTranslator:
 
                     finish_reason = None
                     if is_done:
+                        finished = True
                         finish_reason = OllamaOutTranslator._finish_reason(data, tool_calls_sent > 0)
 
                     thinking = message.get("thinking", "")
@@ -374,6 +377,9 @@ class OllamaOutTranslator:
 
                 except json.JSONDecodeError:
                     continue
+
+        if not finished:
+            raise incomplete_stream()
 
     @staticmethod
     def translate_embedding_response(

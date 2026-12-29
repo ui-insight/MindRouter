@@ -21,7 +21,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 import orjson
 import structlog
 
-from backend.app.core.text_stream import Utf8StreamDecoder, raise_for_stream_error
+from backend.app.core.text_stream import Utf8StreamDecoder, incomplete_stream, raise_for_stream_error
 from backend.app.core.canonical_schemas import (
     CanonicalChatRequest,
     CanonicalChatResponse,
@@ -492,7 +492,8 @@ class VLLMOutTranslator:
             — the hot path skips per-chunk Pydantic model construction.
 
         Raises:
-            BackendStreamError: the server reported an error in the stream
+            BackendStreamError: the server reported an error in the stream, or
+                ended it without a finish_reason or [DONE]
         """
         buffer = ""
         # State for extracting <think> tags from streaming content when
@@ -504,6 +505,7 @@ class VLLMOutTranslator:
         think_seen = False
         in_think = False
         think_tag_buf = ""  # buffer for partial tag matching
+        finished = False
 
         # A character split across two network chunks must not fail the stream.
         decoder = Utf8StreamDecoder()
@@ -666,6 +668,7 @@ class VLLMOutTranslator:
                             }
                             if choice_data.get("finish_reason") is not None:
                                 choice["finish_reason"] = choice_data["finish_reason"]
+                                finished = True
                             choices.append(choice)
 
                         chunk: Dict[str, Any] = {
@@ -689,6 +692,9 @@ class VLLMOutTranslator:
                             }
 
                         yield chunk
+
+        if not finished:
+            raise incomplete_stream()
 
     @staticmethod
     def translate_rerank_request(

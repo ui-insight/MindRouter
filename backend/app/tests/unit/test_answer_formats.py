@@ -314,7 +314,6 @@ async def test_a_vllm_stream_ends_with_one_complete_line(server, gateway):
     (_sse(*VLLM[:3]), [("length", None)]),               # no token counts
     (_sse(*VLLM[:2]), [("stop", None)]),                 # no reason
     (_sse(*VLLM, done=False), [("length", 2)]),          # closed before [DONE]
-    (_sse(*VLLM[:2], done=False), []),                   # broken off in the answer
 ])
 async def test_the_last_line_when_something_is_missing(server, sent, want):
     from backend.app.db.models import BackendEngine
@@ -322,6 +321,14 @@ async def test_the_last_line_when_something_is_missing(server, sent, want):
     lines = await server(BackendEngine.VLLM, sent, "/api/generate")
     assert [(line["done_reason"], line.get("eval_count")) for line in lines if line["done"]] == want
     assert "".join(line["response"] for line in lines) in ("four", "fo")
+
+
+async def test_a_stream_that_breaks_off_ends_with_an_error(server):
+    from backend.app.core.text_stream import BackendStreamError
+    from backend.app.db.models import BackendEngine
+
+    with pytest.raises(BackendStreamError, match="before the answer was complete"):
+        await server(BackendEngine.VLLM, _sse(*VLLM[:2], done=False), "/api/generate")
 
 
 async def test_a_complete_generate_answer(gateway):
