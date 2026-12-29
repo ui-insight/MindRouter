@@ -51,6 +51,7 @@ from backend.app.core.stream_coalesce import StreamCoalescer
 from backend.app.core.text_stream import Utf8StreamDecoder
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.core.translators import DiffusionOutTranslator, OllamaOutTranslator, VLLMOutTranslator
+from backend.app.core.translators.text_completion_out import chat_to_text_completion
 from backend.app.core.translators.vllm_out import (
     reasoning_promotion_applies as _reasoning_promotion_applies,
 )
@@ -1205,11 +1206,13 @@ class InferenceService:
         endpoint: str = "/v1/chat/completions",
         skip_quota_check: bool = False,
         extra_parameters: Optional[Dict[str, Any]] = None,
+        as_text_completion: bool = False,
     ) -> AsyncIterator[bytes]:
         """
         Handle streaming chat completion.
 
-        Yields SSE-formatted chunks.
+        Yields SSE-formatted chunks, in the /v1/completions format with
+        ``as_text_completion``.
 
         ``skip_quota_check`` lets dialect routes pre-flight the quota
         before HTTP 200 headers are committed — this generator only
@@ -1294,6 +1297,8 @@ class InferenceService:
 
                 # Format as SSE (None keys already omitted, matching the old
                 # exclude_none serialization) and coalesce socket writes
+                if as_text_completion:
+                    chunk = chat_to_text_completion(chunk)
                 event = b"data: " + orjson.dumps(chunk) + b"\n\n"
                 out = coalescer.add(event, force=force_flush)
                 if out is not None:
@@ -1797,8 +1802,21 @@ class InferenceService:
         api_key: ApiKey,
         http_request: Request,
     ) -> Dict[str, Any]:
-        """Handle Ollama embedding request."""
-        return await self.embedding(request, user, api_key, http_request)
+        """Handle Ollama embedding request.
+
+        One text is answered as Ollama's /api/embeddings does. That endpoint
+        takes no list; a list (in ``input``) is answered as its /api/embed does.
+        """
+        result = await self.embedding(request, user, api_key, http_request)
+        rows = sorted(result.get("data") or [], key=lambda row: row.get("index", 0))
+        vectors = [row["embedding"] for row in rows]
+        if isinstance(request.input, str):
+            return {"embedding": vectors[0] if vectors else []}
+        return {
+            "model": result.get("model") or request.model,
+            "embeddings": vectors,
+            "prompt_eval_count": (result.get("usage") or {}).get("prompt_tokens", 0),
+        }
 
     # Flat quota cost per generated image. 0 disables the charge entirely
     # (images then cost nothing), mirroring search.quota_tokens_per_request.

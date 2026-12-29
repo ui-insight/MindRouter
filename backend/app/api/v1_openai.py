@@ -41,6 +41,7 @@ from backend.app.core.canonical_schemas import (
 from backend.app.core.scheduler.policy import get_scheduler
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.core.translators import OpenAIInTranslator, OllamaOutTranslator, VLLMOutTranslator
+from backend.app.core.translators.text_completion_out import chat_to_text_completion
 from backend.app.db import crud
 from backend.app.db.models import ApiKey, BackendEngine, Modality, RequestStatus, User
 from backend.app.db.session import get_async_db
@@ -145,7 +146,7 @@ async def completions(
     """
     OpenAI-compatible text completions endpoint (legacy).
 
-    Internally converts to chat format for processing.
+    Runs as a chat request; the answer is turned back into a text completion.
     """
     user, api_key = auth
 
@@ -194,7 +195,9 @@ async def completions(
         # Check before the 200 goes out: the generator runs too late for a 429.
         await service._check_quota(user, api_key, model=canonical.model)
         return StreamingResponse(
-            service.stream_chat_completion(canonical, user, api_key, request, skip_quota_check=True),
+            service.stream_chat_completion(
+                canonical, user, api_key, request, skip_quota_check=True, as_text_completion=True
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -204,7 +207,7 @@ async def completions(
         )
     else:
         response = await service.chat_completion(canonical, user, api_key, request)
-        return response
+        return chat_to_text_completion(response)
 
 
 @router.post("/embeddings")

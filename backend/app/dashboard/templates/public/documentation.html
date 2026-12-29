@@ -345,7 +345,7 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                     <tbody>
                         <tr><td>POST</td><td><code>/v1/chat/completions</code></td><td>API Key</td><td>Chat completions (streaming and non-streaming)</td></tr>
                         <tr><td>POST</td><td><code>/v1/responses</code></td><td>API Key</td><td>OpenAI Responses API &mdash; agent clients (Codex), typed items and SSE events</td></tr>
-                        <tr><td>POST</td><td><code>/v1/completions</code></td><td>API Key</td><td>Text completions (legacy) &mdash; converted to a chat request internally, so the response is a <code>chat.completion</code> object, not <code>text_completion</code></td></tr>
+                        <tr><td>POST</td><td><code>/v1/completions</code></td><td>API Key</td><td>Text completions (legacy) &mdash; runs as a chat request and returns a <code>text_completion</code> object with <code>choices[].text</code>, also when streaming. Before 2.9.141 the answer had the chat format (<code>choices[].message.content</code>)</td></tr>
                         <tr><td>POST</td><td><code>/v1/embeddings</code></td><td>API Key</td><td>Generate embeddings</td></tr>
                         <tr><td>POST</td><td><code>/v1/rerank</code></td><td>API Key</td><td>Rerank documents against a query</td></tr>
                         <tr><td>POST</td><td><code>/v1/score</code></td><td>API Key</td><td>Score similarity between text pairs</td></tr>
@@ -873,7 +873,7 @@ curl -L "http://localhost:8000/v1/meshes/$MESH/content?variant=preview" -H "Auth
                     <tbody>
                         <tr><td>POST</td><td><code>/api/chat</code></td><td>API Key</td><td>Ollama chat (streaming by default)</td></tr>
                         <tr><td>POST</td><td><code>/api/generate</code></td><td>API Key</td><td>Ollama text generation</td></tr>
-                        <tr><td>POST</td><td><code>/api/embeddings</code></td><td>API Key</td><td>Ollama embeddings</td></tr>
+                        <tr><td>POST</td><td><code>/api/embeddings</code></td><td>API Key</td><td>Ollama embeddings &mdash; one text in <code>prompt</code> returns <code>embedding</code>; a list in <code>input</code> returns <code>embeddings</code>, as Ollama&rsquo;s <code>/api/embed</code> does. Before 2.9.141 the answer had OpenAI&rsquo;s format (<code>data[].embedding</code>)</td></tr>
                         <tr><td>GET</td><td><code>/api/tags</code></td><td>API Key</td><td>List models (Ollama format)</td></tr>
                     </tbody>
                 </table>
