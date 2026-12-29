@@ -30,11 +30,14 @@ failed request.
 ``raise_for_stream_error`` finds an error that a server reports inside a
 stream. The status was already sent as 200 by then, so nothing else shows it.
 ``incomplete_stream`` is the error for a stream that just stops.
+
+``end_last_line`` is for servers that send their last line without a line break,
+as Ollama does when it only loads a model. The readers wait for that break.
 """
 
 import codecs
 import json
-from typing import Any, Dict, Union
+from typing import Any, AsyncIterator, Dict, Union
 
 
 class BackendStreamError(Exception):
@@ -48,6 +51,13 @@ class BackendStreamError(Exception):
         super().__init__(message)
         self.status_code = status_code
         self.body = body
+
+
+async def end_last_line(stream: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    """The stream, and then an empty line, which every reader skips."""
+    async for chunk in stream:
+        yield chunk
+    yield b"\n\n"
 
 
 def incomplete_stream() -> BackendStreamError:

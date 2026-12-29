@@ -21,7 +21,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 import orjson
 import structlog
 
-from backend.app.core.text_stream import Utf8StreamDecoder, incomplete_stream, raise_for_stream_error
+from backend.app.core.text_stream import Utf8StreamDecoder, end_last_line, incomplete_stream, raise_for_stream_error
 from backend.app.core.canonical_schemas import (
     CanonicalChatRequest,
     CanonicalChatResponse,
@@ -510,7 +510,7 @@ class VLLMOutTranslator:
         # A character split across two network chunks must not fail the stream.
         decoder = Utf8StreamDecoder()
 
-        async for chunk_bytes in openai_stream:
+        async for chunk_bytes in end_last_line(openai_stream):
             buffer += decoder.feed(chunk_bytes)
 
             # Process complete SSE messages

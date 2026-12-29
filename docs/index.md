@@ -559,7 +559,7 @@ MindRouter supports OpenAI-style tool/function calling across all API formats (O
 - **Tool definitions** use `type: "function"` with a `function` object containing `name`, `description`, and `parameters` (JSON Schema).
 - **`tool_choice`** controls tool selection: `"auto"` (model decides), `"none"` (no tools), or `{"type": "function", "function": {"name": "..."}}` (force a specific tool). `tool_choice` is only forwarded to the backend when `tools` is non-empty: vLLM rejects the field without tools (and rejects `tools: []`), while OpenAI tolerates both, and agent clients such as Codex send `tools: []` with `tool_choice: "auto"` on context compaction. MindRouter drops the pair so those requests succeed as they do against OpenAI.
 - **Tool results** are submitted as follow-up messages with `role: "tool"`, including the `tool_call_id` from the model's response.
-- **Streaming** -- tool call data arrives as `tool_calls` deltas within SSE chunks, with each delta containing the function name and argument fragments. On `/api/chat`, each call arrives whole, before the last line.
+- **Streaming** -- tool call data arrives as `tool_calls` deltas within SSE chunks, with each delta containing the function name and argument fragments. On `/api/chat`, each call arrives whole.
 - **Finish reason** is set to `"tool_calls"` when the model invokes one or more tools.
 - **Backend requirement** -- the backend must support tool calling. For vLLM, this requires the `--enable-auto-tool-choice` and `--tool-call-parser <parser>` flags at serve time.
 

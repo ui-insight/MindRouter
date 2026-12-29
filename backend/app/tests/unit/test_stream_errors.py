@@ -82,19 +82,23 @@ async def world(monkeypatch):
     from backend.app.api.auth import authenticate_request
     from backend.app.db import crud
     from backend.app.db.session import get_async_db
-    from backend.app.services import inference
+    from backend.app.services import dlp_worker, inference
     from backend.app.settings import get_settings
 
     monkeypatch.setattr(get_settings(), "secret_key", "k3" * 24)  # importing main starts the app
     from backend.app.main import app
 
-    w = NS(engine=VLLM, answers=[], asked=[], completed=[], failed=[], released=[], charged=[])
+    w = NS(engine=VLLM, answers=[], asked=[], completed=[], failed=[], released=[], charged=[], scanned=[])
     registry = MagicMock(report_live_success=AsyncMock(), latency_tracker=AsyncMock())
     registry.resolve_alias.side_effect = lambda m: (m, None)
 
     async def released(_job, backend_id):
         w.released.append(backend_id)
 
+    async def scan(request_id):
+        w.scanned.append((request_id, len(w.failed)))
+
+    monkeypatch.setattr(dlp_worker, "enqueue_for_dlp", scan)
     scheduler = MagicMock(on_job_failed=released)
     monkeypatch.setattr(inference, "get_registry", lambda: registry)
     monkeypatch.setattr(inference, "get_scheduler", lambda: scheduler)
@@ -135,7 +139,7 @@ async def world(monkeypatch):
     monkeypatch.setitem(app.dependency_overrides, authenticate_request, lambda: (NS(id=1), NS(id=1)))
     monkeypatch.setitem(app.dependency_overrides, get_async_db, lambda: AsyncMock())
 
-    async def ask(path, engine, *answers, stream=True):
+    async def ask(path, engine, *answers, stream=True, **more):
         w.engine, w.answers = engine, list(answers)
         body = {"model": "m", "stream": stream}
         if path == "/v1/responses":
@@ -144,6 +148,7 @@ async def world(monkeypatch):
             body.update(prompt="p")
         else:
             body.update(messages=[{"role": "user", "content": "p"}], max_tokens=50)
+        body.update(more)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
             r = await client.post(path, json=body)
         assert r.status_code == 200, r.text
@@ -268,15 +273,18 @@ async def test_an_answer_that_just_stops_is_an_error(world, path, engine):
 
 
 @pytest.mark.parametrize("engine", [VLLM, OLLAMA])
-@pytest.mark.parametrize("path", ["/v1/chat/completions", "/api/chat"])
-async def test_an_empty_stream_is_tried_on_another_server(world, path, engine):
+@pytest.mark.parametrize("path,empty", [
+    ("/v1/chat/completions", ""), ("/v1/chat/completions", "\n"), ("/v1/chat/completions", _sse("[DONE]")),
+    ("/api/chat", ""), ("/api/chat", "\n"),
+])
+async def test_an_empty_stream_is_tried_on_another_server(world, path, engine, empty):
     """It was neither completed nor failed, and kept its place on the server."""
-    events = await world.ask(path, engine, "", GOOD[engine])
+    events = await world.ask(path, engine, empty, GOOD[engine])
     assert _text(events) == "fine" and world.completed == [("fine", "stop")]
     assert (world.asked, world.released, world.failed) == (["server-1", "server-2"], [1], [])
 
     world.asked.clear()
-    [event] = await world.ask(path, engine, "", "", "")
+    [event] = await world.ask(path, engine, empty, empty, empty)
     assert STOPPED in json.dumps(event) and len(world.failed) == 1
     assert world.asked == ["server-1", "server-2", "server-3"], "not blamed on the request"
 
@@ -286,6 +294,48 @@ async def test_an_empty_stream_is_tried_on_another_server(world, path, engine):
 async def test_either_end_mark_of_vllm_is_enough(world, path, end):
     assert _text(await world.ask(path, VLLM, SAY[VLLM] + end)) == "The answer"
     assert [text for text, _ in world.completed] == ["The answer"] and world.failed == []
+
+
+@pytest.mark.parametrize("path", ["/api/chat", "/v1/chat/completions"])
+@pytest.mark.parametrize("reason", ["load", "unload"])
+async def test_loading_a_model_is_a_complete_answer(world, path, reason):
+    """Ollama answers a request without messages in one line, without a line break."""
+    line = json.dumps({"model": "m", "message": {"role": "assistant", "content": ""}, "done": True, "done_reason": reason})
+    [event] = await world.ask(path, OLLAMA, line, messages=[])
+    assert event == json.loads(line) if path == "/api/chat" else event["choices"][0]["finish_reason"] == "stop"
+    assert (len(world.completed), world.asked, world.failed, world.charged) == (1, ["server-1"], [], [])
+
+
+@pytest.mark.parametrize("path", ["/api/chat", "/v1/chat/completions"])
+@pytest.mark.parametrize("engine,end", [
+    (VLLM, "data: [DONE]"), (VLLM, "data: " + json.dumps(_chunk({}, "stop"))), (OLLAMA, _lines(_end()).rstrip()),
+])
+async def test_the_last_line_counts_without_a_line_break(world, path, engine, end):
+    assert _text(await world.ask(path, engine, SAY[engine] + end)) == "The answer"
+    assert len(world.completed) == 1 and world.failed == []
+    # A line that was cut in the middle is no end.
+    events = await world.ask(path, engine, SAY[engine] + end[:-3])
+    assert STOPPED in json.dumps(events[-1]) and len(world.failed) == 1
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages", "/api/chat"])
+@pytest.mark.parametrize("engine", [VLLM, OLLAMA])
+async def test_dlp_still_scans_what_the_server_broke_off(world, path, engine):
+    """It did when these counted as completed. After the failure is recorded."""
+    await world.ask(path, engine, SAY[engine] + ERROR[engine])
+    await world.ask(path, engine, SAY[engine])
+    assert world.scanned == [(1, 1), (1, 2)]
+    refused = _sse({"error": {"message": "too long", "code": 400}})
+    await world.ask(path, VLLM, refused)
+    assert len(world.scanned) == 2, "nothing was processed"
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/api/chat"])
+@pytest.mark.parametrize("odd", ['{"error": {"message": "bad", "x": Infinity}}', '{"error": "bad \\ud800"}'])
+async def test_an_error_that_is_not_strict_json_is_retried(world, path, odd):
+    assert _text(await world.ask(path, OLLAMA, odd + "\n", GOOD[OLLAMA])) == "fine"
+    [event] = await world.ask(path, OLLAMA, *[odd + "\n"] * 3)
+    assert event["error"] and len(world.failed) == 1
 
 
 async def test_an_empty_error_field_is_not_an_error(world):
@@ -441,6 +491,10 @@ BOTH = [*_pieces(0, "look", '{"q', '": 1}'), *_pieces(1, "find", '{"q": ', "2", 
     (BOTH[:-1], "tool_calls", [("look", {"q": 1})], "length"),
     (_pieces(0, "look", '{"q'), "tool_calls", [], "length"),
     (_pieces(0, "look", '{"q'), "length", [], "length"),
+    (_pieces(0, "look"), "length", [], "length"),                            # right after the name
+    (_pieces(0, "now", "null"), "tool_calls", [("now", {})], "tool_calls"),
+    (_pieces(0, "odd", "[1]"), "tool_calls", [], "length"),                  # Ollama's client would fail
+    (_pieces(0, "run", '{"code": "a\nb"}'), "tool_calls", [("run", {"code": "a\nb"})], "tool_calls"),
 ])
 @pytest.mark.parametrize("done", [["[DONE]"], []])
 async def test_ollama_clients_get_whole_tool_calls_from_vllm(world, pieces, reason, want, done_reason, done):
@@ -450,6 +504,21 @@ async def test_ollama_clients_get_whole_tool_calls_from_vllm(world, pieces, reas
     assert _text(events) == "Look:" and [e["done"] for e in events] == [False] * (len(events) - 1) + [True]
     assert (events[-1]["done_reason"], events[-1]["prompt_eval_count"], events[-1]["eval_count"]) == (done_reason, 3, 2)
     assert all("name" not in e and e["message"]["content"] is not None for e in events)
+
+
+async def test_text_beside_a_piece_and_empty_fields_are_kept(world):
+    first, second = BOTH[0]["choices"][0]["delta"]["tool_calls"][0], BOTH[1]["choices"][0]["delta"]["tool_calls"][0]
+    events = await world.ask("/api/chat", VLLM, _sse(
+        _chunk({"reasoning": "hm", "tool_calls": [first]}),
+        _chunk({"content": "Look:", "tool_calls": [{**second, "function": {"name": None, "arguments": '{"q": 1}'}}]}),
+        _chunk({"tool_calls": [{"index": 0, "function": {"name": "", "arguments": None}}]}),
+        _chunk({"tool_calls": [{"index": 0, "function": None}]}),
+        _chunk({"content": None, "tool_calls": None}), _chunk(None, "tool_calls"), "[DONE]"))
+    assert "".join(e["message"].get("thinking", "") for e in events) == "hm" and _text(events) == "Look:"
+    assert [e["message"]["tool_calls"] for e in events if "tool_calls" in e["message"]] == [
+        [{"function": {"name": "look", "arguments": {"q": 1}}}]]
+    assert all(e["message"]["content"] is not None for e in events)
+    assert len(events) == 6, "no lines for pieces alone"
 
 
 async def test_a_call_is_the_same_streamed_and_complete(world):

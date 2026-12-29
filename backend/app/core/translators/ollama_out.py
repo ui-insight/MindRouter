@@ -18,7 +18,7 @@ import json
 import time
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
-from backend.app.core.text_stream import Utf8StreamDecoder, incomplete_stream, raise_for_stream_error
+from backend.app.core.text_stream import Utf8StreamDecoder, end_last_line, incomplete_stream, raise_for_stream_error
 from backend.app.core.canonical_schemas import (
     CanonicalChatRequest,
     CanonicalChatResponse,
@@ -293,7 +293,7 @@ class OllamaOutTranslator:
         tool_calls_sent = 0
         finished = False
 
-        async for chunk_bytes in ollama_stream:
+        async for chunk_bytes in end_last_line(ollama_stream):
             buffer += decoder.feed(chunk_bytes)
 
             # Process complete lines

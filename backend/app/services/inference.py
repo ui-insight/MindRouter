@@ -51,6 +51,7 @@ from backend.app.core.stream_coalesce import StreamCoalescer
 from backend.app.core.text_stream import (
     BackendStreamError,
     Utf8StreamDecoder,
+    end_last_line,
     incomplete_stream,
     raise_for_stream_error,
 )
@@ -577,6 +578,22 @@ def _error_message(detail: Any) -> str:
     error = detail.get("error") if isinstance(detail, dict) else None
     message = error.get("message") if isinstance(error, dict) else error
     return message if message and isinstance(message, str) else str(detail)
+
+
+async def _scan_unfinished(request_ids: _RequestIds, error: HTTPException) -> None:
+    """Queue the DLP scan of a request whose answer the model server broke off.
+
+    It is recorded as failed, but its text was processed and part of the answer
+    was delivered, so it is scanned like a completed one. Never fails.
+    """
+    if not isinstance(error.__cause__, BackendStreamError):
+        return
+    try:
+        from backend.app.services.dlp_worker import enqueue_for_dlp
+
+        await enqueue_for_dlp(request_ids.id)
+    except Exception:
+        pass
 
 
 def _record_key_use(api_key_id) -> None:
@@ -1371,6 +1388,7 @@ class InferenceService:
                 ))
             except BaseException:
                 pass
+            await _scan_unfinished(request_ids, e)
             # Drain coalesced events so they precede the error event
             pending = coalescer.flush()
             if pending is not None:
@@ -1750,6 +1768,7 @@ class InferenceService:
                 ))
             except BaseException:
                 pass
+            await _scan_unfinished(request_ids, e)
             # Drain coalesced events so they precede the error line
             pending = coalescer.flush()
             if pending is not None:
@@ -2986,6 +3005,8 @@ class InferenceService:
                             span.set_attribute("mindrouter.attempt", attempt + 1)
 
                         yield chunk, backend
+                    if not first_chunk_received:
+                        raise incomplete_stream()   # an end mark and nothing else
                 except BackendStreamError as e:
                     if first_chunk_received:
                         logger.warning(
@@ -3001,7 +3022,8 @@ class InferenceService:
                     raise httpx.HTTPStatusError(
                         str(e),
                         request=httpx.Request("POST", backend.url),
-                        response=httpx.Response(e.status_code, json=e.body),
+                        # Not json=: that refuses NaN and lone surrogates.
+                        response=httpx.Response(e.status_code, content=json.dumps(e.body)),
                     ) from e
 
                 # Stream completed successfully — record total latency
@@ -3594,10 +3616,24 @@ class InferenceService:
                 message["thinking"] = reasoning
             finish_reason = choices[0].get("finish_reason", "stop")
 
-            if msg.get("tool_calls"):
-                message["tool_calls"] = self._openai_tool_calls_to_ollama(
-                    [tc.get("function", {}) for tc in msg["tool_calls"]]
-                )
+            # Pass through tool_calls, converting arguments string → dict
+            if "tool_calls" in msg and msg["tool_calls"]:
+                ollama_tool_calls = []
+                for tc in msg["tool_calls"]:
+                    func = tc.get("function", {})
+                    args = func.get("arguments", "")
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except (json.JSONDecodeError, TypeError):
+                            args = {}
+                    ollama_tool_calls.append({
+                        "function": {
+                            "name": func.get("name", ""),
+                            "arguments": args,
+                        },
+                    })
+                message["tool_calls"] = ollama_tool_calls
 
         usage = openai_response.get("usage", {})
         return {
@@ -3611,38 +3647,34 @@ class InferenceService:
         }
 
     @staticmethod
-    def _openai_tool_calls_to_ollama(functions: list) -> list:
-        """OpenAI's tool calls in Ollama's format: the arguments as an object."""
-        calls = []
-        for func in functions:
-            args = func.get("arguments", "")
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except json.JSONDecodeError:
-                    args = {}
-            calls.append({"function": {"name": func.get("name", ""), "arguments": args}})
-        return calls
-
-    def _ollama_stream_end(self, last: Dict[str, Any], functions: list) -> list:
+    def _ollama_stream_end(last: Dict[str, Any], functions: list) -> list:
         """The last lines of a stream from vLLM: its tool calls, if any, and
         the ``done`` line.
 
         vLLM gives the reason "tool_calls" also when the token limit cut a call
-        off. Such a call is left out, so that nobody runs it without its
-        arguments, and the reason becomes "length".
+        off. So a call whose arguments are not a complete object is left out,
+        so that nobody runs it without them, and the reason becomes "length".
+        A call that vLLM closed itself after the cut looks like any other.
         """
         reason = last["done_reason"] or "stop"
-        whole = []
+        calls = []
         for func in functions:
+            text = func["arguments"]
+            if not text and last["done_reason"] != "length":
+                text = "{}"   # a tool without arguments
             try:
-                json.loads(func["arguments"] or "{}")   # "": a tool without arguments
-                whole.append(func)
+                args = json.loads(text, strict=False)   # a raw line break in a string is fine
             except json.JSONDecodeError:
+                args = text
+            if args is None:
+                args = {}
+            if isinstance(args, dict):
+                calls.append({"function": {"name": func["name"], "arguments": args}})
+            else:
                 reason = "length"
         lines = []
-        if whole:
-            message = {"role": "assistant", "content": "", "tool_calls": self._openai_tool_calls_to_ollama(whole)}
+        if calls:
+            message = {"role": "assistant", "content": "", "tool_calls": calls}
             lines.append({"model": last["model"], "message": message, "done": False})
         lines.append({**last, "done_reason": reason})
         return lines
@@ -3679,7 +3711,7 @@ class InferenceService:
         async with self._backend_stream(url, payload) as body:
             buffer = ""
             decoder = Utf8StreamDecoder()   # a character split across chunks must not fail the stream
-            async for chunk_bytes in body:
+            async for chunk_bytes in end_last_line(body):
                 buffer += decoder.feed(chunk_bytes)
 
                 while "\n" in buffer:
