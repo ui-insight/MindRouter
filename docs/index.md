@@ -346,7 +346,7 @@ These endpoints accept and return data in the OpenAI API format. Any OpenAI-comp
 | GET | `/v1/meshes/{mesh_id}` | API Key | Get a 3D job's status (stage, progress, queue position) |
 | GET | `/v1/meshes/{mesh_id}/content` | API Key | Download the GLB, or `?variant=preview` for the PNG preview |
 | DELETE | `/v1/meshes/{mesh_id}` | API Key | Cancel a running 3D job (refunded), or delete a finished one and its files |
-| GET | `/v1/models` | API Key | List available models (including aliases) |
+| GET | `/v1/models` | API Key | List available models (including aliases). Text models by default; [`?type=all`](#list-models) for every kind |
 
 #### OCR supported formats
 
@@ -609,6 +609,8 @@ curl http://localhost:8000/v1/models \
       "object": "model",
       "created": 1700000000,
       "owned_by": "mindrouter",
+      "type": "chat",
+      "endpoint": "/v1/chat/completions",
       "capabilities": {"multimodal": false, "embeddings": false, "structured_output": true, "thinking": false, "tools": true},
       "backends": ["ollama-gpu1", "ollama-gpu2"],
       "context_length": 32768,
@@ -633,6 +635,22 @@ Configured aliases are appended to the same `data` list. An alias entry inherits
   "capabilities": {"multimodal": false, "embeddings": false, "structured_output": true, "thinking": true, "tools": true}
 }
 ```
+
+**Other kinds of models.** The default list has the text models: chat, embedding and reranking. Every entry says its `type` and the `endpoint` that uses it. Ask for the others with `type`:
+
+```bash
+curl "http://localhost:8000/v1/models?type=all" -H "Authorization: Bearer mr2_your-api-key"
+```
+
+| `type` | Used through |
+|--------|--------------|
+| `chat` | `/v1/chat/completions` and the other chat APIs |
+| `embedding`, `reranking` | `/v1/embeddings`, `/v1/rerank` |
+| `tts`, `stt` | `/v1/audio/speech`, `/v1/audio/transcriptions` |
+| `image`, `video`, `mesh` | `/v1/images/generations`, `/v1/videos`, `/v1/meshes` |
+| `decision`, `extract` | `/v1/systemone`, `/v1/systemone/extract` |
+
+`?type=all` lists every kind, `?type=tts` one of them, and `?type=text` is the default. A service an administrator has switched off, and a model without a working server, are not listed. The others are not in the default list because many chat programs offer everything in it as a chat model. A chat request that names one of them gets a `404` that says what the model is and where to use it.
 
 ### Ollama-Compatible Endpoints
 
@@ -796,7 +814,7 @@ message = client.messages.create(
 
 ### Voice API Endpoints
 
-OpenAI-compatible text-to-speech and speech-to-text endpoints. These proxy to configured upstream TTS/STT services (e.g., Kokoro TTS, faster-whisper) and require API key authentication with quota tracking.
+OpenAI-compatible text-to-speech and speech-to-text endpoints. These forward to the TTS/STT servers (e.g., Kokoro TTS, faster-whisper) and require API key authentication with quota tracking.
 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
@@ -863,7 +881,7 @@ The transcription endpoint is designed for short-to-medium audio clips (up to ~1
 | Constraint | Value | Impact |
 |------------|-------|--------|
 | Upload size limit | 50 MB (nginx `client_max_body_size`) | A 1-hour MP3 at 128 kbps is ~57 MB -- over the limit. WAV files are much larger. |
-| Proxy timeout | 600 seconds (10 min, hardcoded in `voice_api.py`) | Generous, so the upload size cap usually binds first -- but a very long file can still exceed it. The bundled nginx allows `proxy_read_timeout 720s`, so this application timeout fires first. |
+| Proxy timeout | 600 seconds (10 min, set in `voice_api.py`) | Generous, so the upload size cap usually binds first -- but a very long file can still exceed it. The bundled nginx allows `proxy_read_timeout 720s`, so this application timeout fires first. |
 | Memory buffering | Entire file read into RAM | Large uploads spike container memory since the file is fully buffered before forwarding. |
 | No chunking | Single request per file | There is no server-side segmentation -- one file = one request to the upstream STT service. |
 | Flat quota cost | Same cost regardless of duration | A 1-hour file costs the same 200 tokens as a 5-second clip. |
@@ -1424,7 +1442,7 @@ Limits are read on each request, never copied, so a change reaches everyone it c
 
 Special cases:
 
-- **Read-aloud and dictation on the chat page**, and the policy check the Images page runs before it generates, are not counted. The voice API, `/v1/moderations` and the image itself are.
+- **Read-aloud and dictation on the chat page** are recorded but not counted, and neither is the policy check the Images page runs before it generates. The voice API, `/v1/moderations` and the image itself are.
 - **An image prompt sent to the API that the content policy refuses** is counted: judging it is a model call too.
 - **The models MindRouter itself uses to moderate image prompts** are exempt from their own limit, because the caller does not choose them. A call to `/v1/moderations` counts toward the aggregate limit.
 - **Decision and extraction models** are on the Models page and can have a limit like any other model. Their servers report no models, so MindRouter takes the names from `decisions.upstreams` and `extract.upstreams`.
@@ -1535,17 +1553,16 @@ Node: gpu-server-1 (4x A100-80GB, sidecar at :8007)
 
 The `BackendEngine` enum has exactly these eleven values. The registry builds an `OllamaAdapter` for `ollama` backends, a `DlpAdapter` for `dlp`, a `DecisionAdapter` for `extract` (migration 092: the Clairic extraction server in `clairic_service/`, skipped by `/v1/systemone/extract` when unhealthy; see [extract-api.md](extract-api.md)), for `decision` (migration 087: a System One decision server such as Clef, monitored like any backend and skipped by `/v1/systemone` when unhealthy; see [decisions-api.md](decisions-api.md)) and for `matting` (migration 089: the background-removal server in `matting_service/`, skipped by the images API when unhealthy, in which case callers get the opaque picture; see [images-api.md](images-api.md#transparent-backgrounds)), and a `VLLMAdapter` for every other engine, so diffusion, video, mesh and voice servers must expose the same OpenAI-compatible `/health` and `/v1/models` surface as vLLM. Discovery then assigns modality by engine before looking at the model name: every model found on a `diffusion` backend becomes `IMAGE_GENERATION`, every model on a `video` backend becomes `VIDEO_GENERATION`, every model on a `mesh` backend (the image-to-3D `mesh-worker/`, reached through `/v1/meshes`; see [mesh-api.md](mesh-api.md)) becomes `MESH_GENERATION`, every model on a `tts` backend becomes `TTS`, and every model on an `stt` backend becomes `STT`.
 
-> **The model catalog lists text models only.** `GET /v1/models`, `GET /api/tags` and
-> `GET /anthropic/v1/models` publish chat, completion, multimodal, embedding and
-> reranking models. Image, video and speech models are excluded as of 2.9.10 —
-> listing them there advertises them as LLMs, and a client that selects one for
-> `/v1/chat/completions` gets a confusing failure. Each has its own discovery
-> endpoint: `GET /v1/images/models`, `GET /videos/models`, and
-> `GET /v1/audio/voices` for TTS voices. Aliases follow their target, so an alias
-> pointing at a non-text model is likewise absent.
+> **The model catalog lists text models unless asked for more.** `GET /v1/models`,
+> `GET /api/tags` and `GET /anthropic/v1/models` publish chat, completion,
+> multimodal, embedding and reranking models. The others are left out because chat
+> programs would offer them as chat models. `GET /v1/models?type=all` lists every
+> kind (see [List Models](#list-models)); image, video and 3D models also have lists
+> of their own with their limits (`GET /v1/images/models`, `GET /v1/videos/models`,
+> `GET /v1/meshes/models`). Aliases follow their target.
 
 
-> **Registering a voice backend (2.9.10+).** `tts` and `stt` were added by migration 072 so speech services join the registry like any other backend, gaining health checks, circuit breakers and load balancing. Both reference implementations already speak the required surface — Kokoro advertises `kokoro`/`tts-1`/`tts-1-hd` and speaches advertises its whisper model — so no adapter work is needed. Register through the admin API (`POST /api/admin/backends/register` with `"engine": "tts"` or `"stt"`); the Admin → Backends form does not yet offer these engines. Until a voice backend is registered, requests continue to use the single `voice.tts_url` / `voice.stt_url` values on Admin → Voice Config, which remain the fallback. The upstream credential still comes from `voice.tts_api_key` / `voice.stt_api_key` — `backends` has no per-backend credential column.
+> **Registering a voice backend (2.9.10+).** `tts` and `stt` were added by migration 072 so speech services join the registry like any other backend, gaining health checks, circuit breakers and load balancing. Both reference implementations already speak the required surface — Kokoro advertises `kokoro`/`tts-1`/`tts-1-hd` and speaches advertises its whisper model — so no adapter work is needed. Register it on Admin → Backends (engine TTS or STT) or through the admin API (`POST /api/admin/backends/register` with `"engine": "tts"` or `"stt"`). Requests then go through the scheduler like chat requests: see [Voice API](#voice-api). The single `voice.tts_url` / `voice.stt_url` values on Admin → Voice Config are used when no registered server can take the request. The upstream credential still comes from `voice.tts_api_key` / `voice.stt_api_key` — `backends` has no per-backend credential column.
 
 ### Registration
 
@@ -1984,6 +2001,15 @@ The Voice API acts as a proxy between API consumers and upstream voice services:
 
 Both endpoints require API key authentication and deduct a configurable fixed token cost from the user's quota per request.
 
+**Which server answers.** Speech servers registered as `tts` or `stt` backends are scheduled like chat servers (`services/speech.py`, `core/scheduler/upstream_dispatch.py`):
+
+- The request goes to the least busy healthy server that has the model. *Max Concurrent* of the backend applies across all workers, where a worker sees another's requests after a quarter of a second at most, so a sudden burst can exceed it by a few. A text-to-speech request keeps its place until the last audio is sent.
+- When all are busy the request waits its turn by fair share, up to 30 seconds for text to speech and 120 for speech to text, then gets a `503` with `Retry-After`.
+- When a server fails before it has sent any audio, another one is tried. A timeout is not tried again.
+- `voice.tts_url` / `voice.stt_url` is one more server, used when no registered one is available. If it names a registered server, that server's state counts: **when every speech server is disabled or down, speech is off**, whatever the setting says.
+
+**What is recorded.** Each request is in the audit log from the moment it waits, with its model, server, time and outcome, also from the chat page (`/chat/api/tts`, `/chat/api/stt`), which does not count toward limits or quota. The text and the audio are not stored, only their size (`input_chars`, `audio_bytes`).
+
 ### Admin Configuration
 
 Voice API settings are managed on two admin pages:
@@ -2015,25 +2041,25 @@ The backend connection settings (URLs, API keys) are shared between the chat UI 
 
 ### Limitations
 
-The Voice API is a thin proxy layer. It does not perform any audio processing itself -- it forwards requests to the upstream TTS/STT service and relays the response.
+The Voice API does not perform any audio processing itself -- it forwards requests to the upstream TTS/STT service and relays the response.
 
 **STT upload constraints:**
 - **50 MB** maximum upload size (the reverse proxy's `client_max_body_size`, set to `50m` in the bundled `nginx/nginx.conf`)
-- **600-second** (10-minute) proxy timeout to the upstream Whisper service, hardcoded in `voice_api.py`. The bundled nginx sets `proxy_read_timeout 720s`, so the application timeout is the one that fires first.
+- **600-second** (10-minute) proxy timeout to the upstream Whisper service, set in `voice_api.py`. The bundled nginx sets `proxy_read_timeout 720s`, so the application timeout is the one that fires first.
 - The entire audio file is buffered in memory before forwarding
 - No server-side audio segmentation or chunking
 
 The 50 MB upload cap, not the timeout, is what usually binds: 50 MB is roughly 52 minutes of 128 kbps MP3 (a one-hour file at that bitrate is about 57 MB), and higher bitrates or uncompressed WAV reach it far sooner. Within that size, a request survives up to 10 minutes of upstream transcription. Clients should still split long audio into chunks -- it keeps each upload well under both ceilings, avoids buffering a large file in RAM, and gives per-segment error recovery. See [STT Limitations & Long Audio](#stt-limitations--long-audio) in the API Reference for code examples.
 
-**Quota model:** Both TTS and STT use a flat per-request token cost regardless of input size. Admins can adjust the cost via the Voice API Config page.
+**Quota model:** Both TTS and STT use a flat per-request token cost regardless of input size. Admins can adjust the cost via the Voice API Config page. A failed request is free. Text to speech is charged when the audio ends, or when the caller stops listening.
 
 ### DB Config Keys
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `voice.tts_url` | string | (none) | TTS service base URL |
+| `voice.tts_url` | string | (none) | TTS service base URL, used when no registered server is available |
 | `voice.tts_api_key` | string | (none) | TTS service API key |
-| `voice.stt_url` | string | (none) | STT service base URL |
+| `voice.stt_url` | string | (none) | STT service base URL, used when no registered server is available |
 | `voice.stt_api_key` | string | (none) | STT service API key |
 | `voice.stt_model` | string | `"whisper-large-v3-turbo"` | Default STT model |
 | `voice.tts_enabled` | boolean | `false` | Enable TTS -- gates both the chat UI and `POST /v1/audio/speech` (404 when false) |
@@ -2516,9 +2542,9 @@ In addition to the environment variables above, MindRouter stores runtime config
 | `voice.tts_voice` | string | `"af_heart"` | Default voice for chat TTS |
 | `voice.tts_speed` | float | `1.0` | Default playback speed (0.5--2.0) |
 | `voice.stt_enabled` | boolean | `false` | Enable microphone input in chat UI |
-| `voice.tts_url` | string | (none) | TTS service base URL |
+| `voice.tts_url` | string | (none) | TTS service base URL, used when no registered server is available |
 | `voice.tts_api_key` | string | (none) | TTS service API key |
-| `voice.stt_url` | string | (none) | STT service base URL |
+| `voice.stt_url` | string | (none) | STT service base URL, used when no registered server is available |
 | `voice.stt_api_key` | string | (none) | STT service API key |
 | `voice.stt_model` | string | `"whisper-large-v3-turbo"` | Default STT model |
 | `voice_api.tts_voices` | string | (see below) | Available TTS voices (newline-separated, restricts user choices) |

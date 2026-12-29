@@ -100,9 +100,9 @@ The `model` field decides how an answer is produced.
 Anything else, including a pinned TypeSafe version such as `jev-1.13.0`, is
 refused with 422 on `model` rather than silently answered by a different
 model. The one case where another model answers is a configured **fallback**
-(below), and the response says so. `GET /v1/models` lists the accepted names in TypeSafe's shape for
-callers that send the SDK's `X-TypeSafe-SDK` header (everyone else gets the
-normal OpenAI model list).
+(below), and the response says so. `GET /v1/models?type=decision` lists the
+decision servers' models. To callers that send the SDK's `X-TypeSafe-SDK` header,
+`GET /v1/models` lists every accepted name in TypeSafe's shape instead.
 
 ### Fallback
 
@@ -343,6 +343,7 @@ Every request writes a `requests` row (`endpoint`, model, backend, token
 counts, timings, status). Its `parameters` column holds the request's shape
 (question count and types, state length, the requested model name).
 
+The audit log shows these requests with the kind (`modality`) `decision`; before 2.9.139 it was `chat`.
 **The audit log keeps the request and the answer under the same policy as LLM
 requests** (`AUDIT_LOG_ENABLED` with `AUDIT_LOG_PROMPTS` /
 `AUDIT_LOG_RESPONSES`, `services/systemone_audit.py`): the caller's original

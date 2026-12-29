@@ -193,3 +193,36 @@ def test_a_waiting_chat_request_never_falls_back_to_other_servers():
 
 def test_model_less_servers_stay_out_as_before():
     assert BackendEngine.DECISION in MODELLESS_ENGINES and BackendEngine.EXTRACT in MODELLESS_ENGINES
+
+
+# -- the column ---------------------------------------------------------------
+
+
+def _migration_099():
+    import importlib.util
+    from pathlib import Path
+    path = next((Path(__file__).resolve().parents[2] / "db/migrations/versions").glob("*_099_*.py"))
+    spec = importlib.util.spec_from_file_location("migration_099", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_column_takes_every_kind_in_the_applications_order(monkeypatch):
+    """An ENUM may only grow at its end: another order rewrites every row."""
+    from backend.app.db.models import Modality
+    migration, ran = _migration_099(), []
+    monkeypatch.setattr(migration, "op", type("Op", (), {"execute": staticmethod(ran.append)}))
+    assert (migration.revision, migration.down_revision) == ("099", "098")
+    assert migration.MODALITY.replace("'", "").split(",") == [m.value for m in Modality]
+    migration.upgrade()
+    assert len(ran) == 2 and all("ALGORITHM=INSTANT, LOCK=NONE" in sql and "NOT NULL" in sql for sql in ran)
+    assert "DEFAULT" not in ran[0] and "NOT NULL DEFAULT 'chat'" in ran[1]     # as the two columns were
+
+
+def test_going_back_leaves_no_row_the_old_version_cannot_read(monkeypatch):
+    migration, ran = _migration_099(), []
+    monkeypatch.setattr(migration, "op", type("Op", (), {"execute": staticmethod(ran.append)}))
+    migration.downgrade()
+    assert [sql.split()[1] for sql in ran] == ["requests", "models"]
+    assert all("SET modality = 'chat' WHERE modality IN ('decision', 'extract')" in sql for sql in ran)
