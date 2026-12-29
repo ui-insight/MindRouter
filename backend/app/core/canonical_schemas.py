@@ -561,6 +561,12 @@ class CanonicalModelInfo(BaseModel):
     created: int
     owned_by: str = "mindrouter"
 
+    # What kind of model this is (api/models_api.py TYPES: chat, embedding,
+    # reranking, tts, stt, image, video, mesh, decision, extract) and the
+    # endpoint that uses it.
+    type: str = "chat"
+    endpoint: Optional[str] = None
+
     # Extended info
     capabilities: Optional[Dict[str, bool]] = None  # vision, embeddings, structured_output
     backends: Optional[List[str]] = None  # List of backend names

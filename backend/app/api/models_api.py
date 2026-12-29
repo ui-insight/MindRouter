@@ -15,16 +15,18 @@
 """Models listing API endpoint."""
 
 import time
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.auth import authenticate_request
+from backend.app.api.model_availability import KINDS
 from backend.app.core.canonical_schemas import CanonicalModelInfo, CanonicalModelList
 from backend.app.core.telemetry.registry import get_registry
-from backend.app.db.models import MODELLESS_ENGINES, ApiKey, BackendEngine, Modality, User
+from backend.app.db import crud
+from backend.app.db.models import MODELLESS_ENGINES, ApiKey, BackendEngine, BackendStatus, Modality, User
 from backend.app.db.session import get_async_db
 
 # Modalities published in the general model catalogs (/v1/models, /api/tags,
@@ -33,8 +35,8 @@ from backend.app.db.session import get_async_db
 #
 # Image, video and speech models are deliberately excluded: advertising them
 # here presents them as LLMs, and a client that picks one for
-# /v1/chat/completions gets a confusing failure. Each has its own discovery
-# endpoint — /v1/images/models, /videos/models, /v1/audio/voices.
+# /v1/chat/completions gets an error. A client that knows about types asks
+# /v1/models?type=all for them; see TYPES.
 CATALOG_MODALITIES = frozenset({
     Modality.CHAT,
     Modality.COMPLETION,
@@ -78,6 +80,71 @@ def is_chat_model(model) -> bool:
         return True
     return modality in CHAT_MODALITIES
 
+
+# The `type` of a model in /v1/models, by modality. Also what ?type= accepts,
+# next to "text" (the default) and "all".
+TYPES = {
+    "chat": "chat", "completion": "chat", "multimodal": "chat",
+    "embedding": "embedding", "reranking": "reranking",
+    "tts": "tts", "stt": "stt",
+    "image_generation": "image", "video_generation": "video", "mesh_generation": "mesh",
+    "decision": "decision", "extract": "extract",
+}
+TEXT_TYPES = ("chat", "embedding", "reranking")
+_ENDPOINTS = {kind: KINDS[modality][1] for modality, kind in TYPES.items()}
+
+# type -> its on/off setting and the default. What is off is not listed.
+_SWITCHES = {
+    "tts": ("voice.tts_enabled", False), "stt": ("voice.stt_enabled", False),
+    "image": ("img.enabled", True), "video": ("vid.enabled", True), "mesh": ("mesh.enabled", False),
+    "decision": ("decisions.enabled", False), "extract": ("extract.enabled", False),
+}
+
+
+def model_type(model) -> str:
+    """Unknown/NULL modality is "chat", as in is_catalog_model."""
+    modality = getattr(model, "modality", None)
+    return TYPES.get(getattr(modality, "value", modality), "chat")
+
+
+async def _wanted_types(db, asked: Optional[str]) -> set:
+    """The types to list for ?type=, without the services that are off."""
+    asked = (asked or "text").strip().lower()
+    if asked == "text":
+        return set(TEXT_TYPES)
+    kinds = list(dict.fromkeys(TYPES.values()))
+    if asked != "all" and asked not in kinds:
+        raise HTTPException(status_code=400, detail={"error": {
+            "message": f"'type' must be one of: text, all, {', '.join(kinds)}",
+            "type": "invalid_request_error", "param": "type", "code": "invalid_value"}})
+    wanted = set()
+    for kind in kinds if asked == "all" else [asked]:
+        key, default = _SWITCHES.get(kind, (None, True))
+        if key is None or await crud.get_config_json(db, key, default):
+            wanted.add(kind)
+    return wanted
+
+
+async def _configured(db, registry, wanted: set) -> dict:
+    """Models of these types that are named in a setting instead of reported by
+    their server: name -> (type, backend names, reads images). Left out when
+    every server is down, or is a speech server that reports other models."""
+    from backend.app.services.configured_models import get_configured_models
+
+    if not wanted & {"tts", "stt", "decision", "extract"}:
+        return {}
+    backends = await registry.get_all_backends()
+    reported = {b.id: [m.name for m in await registry.get_backend_models(b.id)]
+                for b in backends if b.engine in (BackendEngine.TTS, BackendEngine.STT)}
+    found = {}
+    for name, model in (await get_configured_models(db, backends, sum(reported.values(), []))).items():
+        up = [s for s in model.servers if s.backend is None or (
+            s.backend.status == BackendStatus.HEALTHY and not reported.get(s.backend.id))]
+        if model.engine in wanted and up:
+            found[name] = (model.engine, [s.backend.name for s in up if s.backend is not None], model.images)
+    return found
+
+
 router = APIRouter(tags=["models"])
 
 
@@ -86,11 +153,18 @@ async def list_models(
     request: Request,
     db: AsyncSession = Depends(get_async_db),
     auth: Tuple[User, ApiKey] = Depends(authenticate_request),
+    type: Optional[str] = None,
 ) -> CanonicalModelList:
     """
     List available models (OpenAI-compatible).
 
-    Returns all models available across healthy backends.
+    Returns the text models (chat, embedding, reranking) available across
+    healthy backends. ``?type=all`` adds speech, image, video, 3D, decision and
+    extraction models, ``?type=tts`` lists one type. Every entry says its
+    ``type`` and the ``endpoint`` that uses it.
+
+    They are not in the default list because many chat programs offer all of it
+    as chat models, whatever fields an entry has.
     """
     user, api_key = auth
 
@@ -103,6 +177,7 @@ async def list_models(
 
         return JSONResponse(typesafe_model_list(await get_decisions_config(db)))
 
+    wanted = await _wanted_types(db, type)
     registry = get_registry()
     backends = await registry.get_healthy_backends()
 
@@ -117,15 +192,17 @@ async def list_models(
         backend_models = await registry.get_backend_models(backend.id)
 
         for model in backend_models:
-            if not is_catalog_model(model):
+            kind = model_type(model)
+            if kind not in wanted:
                 continue
             if model.name not in model_data:
                 model_data[model.name] = {
+                    "type": kind,
                     "backends": [],
                     "capabilities": {
                         "multimodal": False,
                         "embeddings": False,
-                        "structured_output": True,
+                        "structured_output": kind in TEXT_TYPES,
                         "thinking": False,
                         "tools": False,
                     },
@@ -172,7 +249,8 @@ async def list_models(
     # in core/reasoning.py, so clients can pick a level the model accepts.
     from backend.app.core.reasoning import profile_for
 
-    for name, data in model_data.items():
+    text_models = {name: data for name, data in model_data.items() if data["type"] in TEXT_TYPES}
+    for name, data in text_models.items():
         data["reasoning"] = profile_for(
             name, family=data["family"], supports_thinking=data["capabilities"]["thinking"]
         ).describe()
@@ -185,13 +263,25 @@ async def list_models(
     from backend.app.core.sampling_policy import SamplingPolicy
     from backend.app.services.inference import get_sampling_policy
 
-    for name, data in model_data.items():
+    for name, data in text_models.items():
         data["sampling"] = ((await get_sampling_policy(name)) or SamplingPolicy()).describe()
+
+    for name, (kind, servers, images) in (await _configured(db, registry, wanted)).items():
+        model_data.setdefault(name, {
+            "type": kind,
+            "backends": servers,
+            "capabilities": {
+                "multimodal": images, "embeddings": False, "structured_output": False,
+                "thinking": False, "tools": False,
+            },
+            "created": int(time.time()),
+        })
 
     # Append model aliases (inherit target model's metadata)
     alias_map = registry.get_alias_cache()
     for alias_name, target_model in alias_map.items():
-        if target_model in model_data:
+        # Decision and extraction servers' models are asked for by their own name.
+        if target_model in model_data and model_data[target_model]["type"] not in ("decision", "extract"):
             target = model_data[target_model]
             model_data[alias_name] = {
                 **target,
@@ -205,15 +295,17 @@ async def list_models(
         models.append(
             CanonicalModelInfo(
                 id=name,
+                type=data["type"],
+                endpoint=_ENDPOINTS[data["type"]],
                 created=data["created"],
                 owned_by="mindrouter",
                 capabilities=data["capabilities"],
                 backends=data["backends"],
-                context_length=data["context_length"],
-                model_max_context=data["model_max_context"],
-                parameter_count=data["parameter_count"],
-                quantization=data["quantization"],
-                family=data["family"],
+                context_length=data.get("context_length"),
+                model_max_context=data.get("model_max_context"),
+                parameter_count=data.get("parameter_count"),
+                quantization=data.get("quantization"),
+                family=data.get("family"),
                 reasoning=data.get("reasoning"),
                 sampling=data.get("sampling"),
                 is_alias=data.get("is_alias"),
