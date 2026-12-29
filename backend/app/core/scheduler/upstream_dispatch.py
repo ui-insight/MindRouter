@@ -57,6 +57,7 @@ import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Iterable, Optional
+from weakref import WeakKeyDictionary
 
 from backend.app.core.scheduler.queue import Job, JobModality
 from backend.app.logging_config import get_logger
@@ -234,6 +235,9 @@ async def _user_weight(user: Any) -> tuple[str, float]:
     return role_value, weight
 
 
+_claims: "WeakKeyDictionary[Any, asyncio.Lock]" = WeakKeyDictionary()       # by scheduler
+
+
 class UpstreamDispatch:
     """One request's way through the scheduler to one upstream model's replicas."""
 
@@ -360,10 +364,7 @@ class UpstreamDispatch:
         try:
             while True:
                 utilisation, latencies = await self._telemetry()
-                routing = asyncio.ensure_future(scheduler.route_job(
-                    self.job, rows, self._slot_models(rows), utilisation,
-                    exclude_backend_ids=set(self._tried), latency_emas=latencies,
-                ))
+                routing = asyncio.ensure_future(self._route(rows, utilisation, latencies))
                 try:
                     decision = await asyncio.shield(routing)
                 except asyncio.CancelledError:
@@ -405,6 +406,17 @@ class UpstreamDispatch:
         finally:
             if waiting:
                 scheduler.unregister_waiter(self.job)
+
+    async def _route(self, rows: list, utilisation: dict, latencies: dict):
+        """One routing decision at a time in this worker, so that each sees the
+        slots the ones before it took: the shared count is updated only after
+        the decision. Another worker's claim is seen within 0.25 s."""
+        scheduler = self._sched()
+        async with _claims.setdefault(scheduler, asyncio.Lock()):
+            return await scheduler.route_job(
+                self.job, rows, self._slot_models(rows), utilisation,
+                exclude_backend_ids=set(self._tried), latency_emas=latencies,
+            )
 
     async def _undo(self, routing: "asyncio.Future") -> None:
         """Let a routing decision nobody waits for finish, and give back the
