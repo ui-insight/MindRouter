@@ -46,6 +46,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.auth import authenticate_request
 from backend.app.api.voice_api import _check_quota
+from backend.app.core import redis_client
 from backend.app.core.limit_errors import LimitExceeded
 from backend.app.core.rpm_limits import enforce_model_rpm
 from backend.app.core.scheduler.queue import JobModality
@@ -348,7 +349,7 @@ async def extract(
             api_key_id=api_key.id,
             endpoint=endpoint,
             model=target.name,
-            modality=Modality.CHAT,
+            modality=Modality.EXTRACT,
             messages=await audit_record.get(),
             parameters={
                 "backend": backend.name, **shape,
@@ -576,6 +577,8 @@ async def extract(
         await crud.incr_quota_redis(user.id, token_cost)
     except Exception:
         logger.warning("extract_quota_redis_failed", user_id=user.id)
+    await redis_client.incr_cluster_tokens(
+        answered.input_tokens, answered.output_tokens, answered.input_tokens + answered.output_tokens)
 
     # The alert path sees what was scanned inline, plus the output it stood in for.
     if dlp_on:
@@ -618,7 +621,7 @@ async def _record_blocked(db, user, api_key, request, endpoint, model, shape, bl
     try:
         db_request = await crud.create_request(
             db=db, user_id=user.id, api_key_id=api_key.id, endpoint=endpoint, model=model,
-            modality=Modality.CHAT, messages=messages,
+            modality=Modality.EXTRACT, messages=messages,
             parameters={"backend": "dlp", **shape, "dlp": "blocked", "dlp_side": where},
             **_origin(request),
         )

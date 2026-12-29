@@ -43,6 +43,7 @@ from backend.app.db.models import ApiKey, User
 from backend.app.db.session import get_async_db, get_async_db_context
 from backend.app.dashboard.routes import get_effective_user_id, get_session_user_id, get_masquerade_user_id
 from backend.app.logging_config import get_logger
+from backend.app.services import speech
 from backend.app.services.inference import InferenceService
 from backend.app.core.client_ip import get_client_ip
 from backend.app.services.web_search import brave_web_search, format_search_results
@@ -1334,22 +1335,15 @@ async def chat_tts_proxy(
     request: Request,
     db: AsyncSession = Depends(get_async_db),
 ):
-    """Proxy TTS requests to the configured TTS service."""
-    user_id = get_session_user_id(request)
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Not authenticated")
+    """Read text aloud. Scheduled and recorded like /v1/audio/speech, but not
+    counted toward the person's limits or quota: the page sends one request per
+    sentence of an answer that was counted already."""
+    user, api_key = await _get_chat_user(request, db)
+    user_id = user.id
 
     tts_enabled = await crud.get_config_json(db, "voice.tts_enabled", False)
     if not tts_enabled:
         raise HTTPException(status_code=404, detail="TTS is not enabled")
-
-    # Prefer a registered TTS backend; fall back to the legacy config URL.
-    from backend.app.services.voice_router import resolve_voice_backend
-
-    tts_target = await resolve_voice_backend(db, "tts")
-    if tts_target is None:
-        raise HTTPException(status_code=500, detail="TTS service URL not configured")
-    tts_url = tts_target.url
 
     body = await request.json()
     text = body.get("text", "").strip()
@@ -1373,37 +1367,20 @@ async def chat_tts_proxy(
     )
     tts_provider = await crud.get_config_json(db, "voice.tts_provider", "kokoro")
 
-    headers = {"Content-Type": "application/json"}
-    if tts_target.api_key:
-        headers["Authorization"] = f"Bearer {tts_target.api_key}"
-
-    payload = {
-        "model": tts_provider,
-        "input": text,
-        "voice": tts_voice,
-        "speed": tts_speed,
-        "response_format": "mp3",
-    }
-
-    import httpx
-
-    async def stream_audio():
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                async with client.stream(
-                    "POST",
-                    f"{tts_url.rstrip('/')}/v1/audio/speech",
-                    json=payload,
-                    headers=headers,
-                ) as resp:
-                    if resp.status_code != 200:
-                        return
-                    async for chunk in resp.aiter_bytes(4096):
-                        yield chunk
-        except Exception as e:
-            logger.warning("tts_proxy_error", error=str(e))
-
-    return StreamingResponse(stream_audio(), media_type="audio/mpeg")
+    try:
+        return await speech.speak(
+            db, user=user, api_key=api_key, http_request=request, endpoint="/chat/api/tts", billed=False,
+            payload={
+                "model": real_model_name(tts_provider),
+                "input": text,
+                "voice": tts_voice,
+                "speed": tts_speed,
+                "response_format": "mp3",
+            },
+        )
+    except speech.UnknownModel as e:
+        logger.warning("chat_tts_unknown_model", model=str(e))
+        raise HTTPException(status_code=502, detail="No TTS server has the configured model") from None
 
 
 @chat_router.post("/chat/api/stt")
@@ -1412,49 +1389,24 @@ async def chat_stt_proxy(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_async_db),
 ):
-    """Proxy STT requests to the configured STT service."""
-    user_id = get_session_user_id(request)
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Not authenticated")
+    """Dictation. Scheduled and recorded like /v1/audio/transcriptions, but not
+    counted toward the person's limits or quota."""
+    user, api_key = await _get_chat_user(request, db)
 
     stt_enabled = await crud.get_config_json(db, "voice.stt_enabled", False)
     if not stt_enabled:
         raise HTTPException(status_code=404, detail="STT is not enabled")
 
-    # Prefer a registered STT backend; fall back to the legacy config URL.
-    from backend.app.services.voice_router import resolve_voice_backend
-
-    stt_target = await resolve_voice_backend(db, "stt")
-    if stt_target is None:
-        raise HTTPException(status_code=500, detail="STT service URL not configured")
-    stt_url = stt_target.url
-
     stt_model = await crud.get_config_json(db, "voice.stt_model", "whisper-large-v3-turbo")
-
-    headers = {}
-    if stt_target.api_key:
-        headers["Authorization"] = f"Bearer {stt_target.api_key}"
-
     audio_data = await file.read()
 
-    import httpx
-
     try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            resp = await client.post(
-                f"{stt_url.rstrip('/')}/v1/audio/transcriptions",
-                files={"file": (file.filename or "audio.webm", audio_data, file.content_type or "application/octet-stream")},
-                data={"model": stt_model},
-                headers=headers,
-            )
-            if resp.status_code != 200:
-                logger.warning("stt_proxy_error", status=resp.status_code, body=resp.text[:500])
-                raise HTTPException(status_code=502, detail="STT service error")
-            result = resp.json()
-            return JSONResponse({"text": result.get("text", "")})
-    except httpx.TimeoutException as e:
-        logger.warning("stt_proxy_timeout", error=str(e))
-        raise HTTPException(status_code=502, detail="STT service timed out (model may be loading)")
-    except httpx.HTTPError as e:
-        logger.warning("stt_proxy_error", error=str(e))
-        raise HTTPException(status_code=502, detail=f"STT service unavailable: {e}")
+        resp = await speech.transcribe(
+            db, user=user, api_key=api_key, http_request=request, endpoint="/chat/api/stt", billed=False,
+            file=(file.filename or "audio.webm", audio_data, file.content_type or "application/octet-stream"),
+            data={"model": real_model_name(stt_model)}, default=stt_model, timeout=120.0,
+        )
+    except speech.UnknownModel as e:
+        logger.warning("chat_stt_unknown_model", model=str(e))
+        raise HTTPException(status_code=502, detail="No STT server has the configured model") from None
+    return JSONResponse({"text": resp.json().get("text", "")})

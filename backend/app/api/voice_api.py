@@ -12,40 +12,39 @@
 #
 ############################################################
 
-"""Public voice API endpoints (TTS and STT) with API key authentication."""
+"""Public voice API endpoints (TTS and STT) with API key authentication.
+
+Choosing a server, waiting for it and recording the request is in
+services/speech.py, which the chat page uses too.
+"""
 
 import re
-import time
 from typing import List, Optional, Tuple
 
-import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.auth import authenticate_request
+from backend.app.api.model_availability import model_availability, openai_error
 from backend.app.core.quota_budget import effective_token_budget, token_quota_exceeded
 from backend.app.core.rpm_limits import enforce_rpm, real_model_name
+from backend.app.core.telemetry.registry import get_registry
 from backend.app.db import crud
-from backend.app.db.models import ApiKey, Modality, RequestStatus, User
+from backend.app.db.models import ApiKey, Modality, User
 from backend.app.db.session import get_async_db
 from backend.app.logging_config import get_logger
+from backend.app.services import key_usage, speech
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/v1/audio", tags=["voice"])
 
 
-# Upstream TTS call budget.  Covers connect through the last audio chunk;
-# httpx applies it per-operation, so it is a gap timeout while streaming.
-TTS_TIMEOUT_SECONDS = 30.0
-
-
 # Permitted characters in a voice/STT model name. Broad enough for any real
 # TTS/STT model name while rejecting the HTML/script metacharacters that would
 # otherwise let a hostile model name become stored XSS in admin request views.
-# This is a FORMAT check only — it does NOT validate against a model registry,
-# so every legitimately-installed voice model name still passes.
+# This is a FORMAT check only; services/speech.py checks that a server has it.
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:/\-]{1,128}$")
 
 
@@ -73,7 +72,8 @@ async def _check_quota(
     db: AsyncSession, user: User, api_key: ApiKey = None, model: Optional[str] = None
 ):
     """Check that the user has quota left and is under their aggregate
-    requests-per-minute limit and, when the request has one, ``model``'s own."""
+    requests-per-minute limit and, when the request has one, ``model``'s own.
+    A request that passes counts as one use of the key."""
     await crud.reset_quota_if_needed(db, user.id)
     quota = await crud.get_user_quota(db, user.id)
     budget = effective_token_budget(user, quota)
@@ -81,6 +81,7 @@ async def _check_quota(
         raise token_quota_exceeded(quota, budget)
 
     await enforce_rpm(user, quota, api_key, model)
+    key_usage.record(getattr(api_key, "id", None))
 
 
 async def _record_and_complete(
@@ -93,19 +94,10 @@ async def _record_and_complete(
     token_cost: int,
     model: str,
     error_message: Optional[str] = None,
-    backend_id: Optional[int] = None,
 ):
-    """Create a request record, mark it completed, update quota, and commit.
-
-    ``backend_id`` is which registered voice backend served the call, or None
-    when it went to the legacy single-URL config. Without it every voice row
-    reports a NULL backend, so per-backend latency, failure attribution and
-    "which GPU is doing the work" are all blind for TTS and STT while every
-    other modality has them.
-    """
-    client_ip = http_request.client.host if http_request.client else None
-    user_agent = http_request.headers.get("user-agent")
-
+    """Record a finished request, charge it, and commit. For /v1/moderations,
+    whose answers do not come from one scheduled server; speech requests are
+    recorded by services/speech.py."""
     db_request = await crud.create_request(
         db=db,
         user_id=user.id,
@@ -113,12 +105,9 @@ async def _record_and_complete(
         endpoint=endpoint,
         model=model,
         modality=modality,
-        client_ip=client_ip,
-        user_agent=user_agent,
+        client_ip=http_request.client.host if http_request.client else None,
+        user_agent=http_request.headers.get("user-agent"),
     )
-    if backend_id is not None:
-        db_request.backend_id = backend_id
-        await db.flush()
 
     if error_message:
         await crud.update_request_failed(db, db_request.id, error_message)
@@ -151,12 +140,13 @@ async def tts_speech(
     """
     OpenAI-compatible text-to-speech endpoint.
 
-    Proxies to the configured TTS service (Kokoro).
+    Goes through the scheduler to a TTS server (Kokoro).
     Requires API key authentication.
     """
     user, api_key = auth
 
-    await _check_quota(db, user, api_key, model=real_model_name(body.model))
+    model = real_model_name(body.model)
+    await _check_quota(db, user, api_key, model=model)
 
     _validate_model_format(body.model)
 
@@ -168,131 +158,21 @@ async def tts_speech(
     if not tts_enabled:
         raise HTTPException(status_code=404, detail="TTS is not enabled")
 
-    # Prefer a registered, health-checked TTS backend; fall back to the legacy
-    # single-URL config when none is registered (see services/voice_router.py).
-    from backend.app.services.voice_router import resolve_voice_backend
-
-    target = await resolve_voice_backend(db, "tts")
-    if target is None:
-        raise HTTPException(status_code=500, detail="TTS service URL not configured")
-    tts_url = target.url
-
-    headers = {"Content-Type": "application/json"}
-    if target.api_key:
-        headers["Authorization"] = f"Bearer {target.api_key}"
-
-    payload = {
-        "model": body.model,
-        "input": body.input,
-        "voice": body.voice,
-        "speed": body.speed,
-        "response_format": body.response_format,
-    }
-
-    token_cost = await crud.get_config_json(db, "voice_api.tts_quota_tokens", 100)
-
-    # Send the upstream request and inspect its status BEFORE returning a
-    # response body or charging quota.  Previously the request was recorded
-    # completed (and the caller billed) before the generator ran at all, so a
-    # dead TTS service produced HTTP 200 with zero bytes, billed in full, and
-    # left nothing in the audit trail to show it had failed.
-    #
-    # The client and response are opened here rather than in an `async with`
-    # so the connection can outlive this function and be consumed by the
-    # streaming generator; the generator's `finally` closes both.
-    # Release the read transaction before dialing out. Every config lookup above
-    # issued a SELECT, so the session holds a pooled connection; without this it
-    # would stay checked out for the whole upstream call (up to
-    # TTS_TIMEOUT_SECONDS) and a wedged TTS service could exhaust the pool.
-    await db.commit()
-
-    client = httpx.AsyncClient(timeout=TTS_TIMEOUT_SECONDS)
-    upstream_url = f"{tts_url.rstrip('/')}/v1/audio/speech"
-
-    async def _fail(detail: str, error_message: str, status_code: int = 502):
-        """Record the failure, charge nothing, and surface a real error.
-
-        The audit write must never mask the upstream failure — if it throws we
-        still raise, so the caller gets 502 rather than an unbound-variable 500.
-        """
-        try:
-            await _record_and_complete(
-                db, user, api_key, request,
-                endpoint="/v1/audio/speech",
-                modality=Modality.TTS,
-                token_cost=0,
-                model=body.model,
-                error_message=error_message,
-                backend_id=target.backend_id if target else None,
-            )
-        except Exception:
-            logger.exception("tts_failure_record_failed")
-        raise HTTPException(status_code=status_code, detail=detail)
-
     try:
-        upstream_req = client.build_request("POST", upstream_url, json=payload, headers=headers)
-        resp = await client.send(upstream_req, stream=True)
-    except httpx.TimeoutException:
-        await client.aclose()
-        logger.warning("tts_api_proxy_timeout", timeout_s=TTS_TIMEOUT_SECONDS)
-        await _fail("TTS service timed out", "TTS upstream timed out")
-    except Exception as e:
-        await client.aclose()
-        logger.warning("tts_api_proxy_error", error=str(e))
-        await _fail("TTS service is unavailable", f"TTS upstream unreachable: {e}")
-
-    if resp.status_code != 200:
-        # Reading the error body is itself network I/O on a streamed response —
-        # an upstream that dies after sending headers makes aread() raise. That
-        # must not skip the failure record, which is the whole point of this
-        # path, so the read is best-effort and cleanup happens regardless.
-        body_chars = -1
-        try:
-            body_chars = len(await resp.aread())
-        except Exception:
-            logger.warning("tts_error_body_read_failed", status=resp.status_code)
-        finally:
-            try:
-                await resp.aclose()
-            finally:
-                await client.aclose()
-        # Deliberately not logging the body itself: an upstream validation error
-        # can echo the caller's input text back, which is user content.
-        logger.warning(
-            "tts_api_proxy_error",
-            status=resp.status_code,
-            body_chars=body_chars,
+        return await speech.speak(
+            db, user=user, api_key=api_key, http_request=request, endpoint="/v1/audio/speech",
+            payload={
+                "model": model,
+                "input": body.input,
+                "voice": body.voice,
+                "speed": body.speed,
+                "response_format": body.response_format,
+            },
         )
-        await _fail(
-            "TTS service returned an error",
-            f"TTS upstream returned HTTP {resp.status_code}",
-        )
-
-    # Upstream accepted the request — only now is it correct to bill.
-    await _record_and_complete(
-        db, user, api_key, request,
-        endpoint="/v1/audio/speech",
-        modality=Modality.TTS,
-        token_cost=token_cost,
-        model=body.model,
-        backend_id=target.backend_id if target else None,
-    )
-
-    async def stream_audio():
-        try:
-            async for chunk in resp.aiter_bytes(4096):
-                yield chunk
-        except Exception as e:
-            # The upstream accepted and we already billed; a break here means
-            # the caller gets truncated audio.  Nothing to un-charge, but it
-            # must not be silent.
-            logger.warning("tts_stream_interrupted", error=str(e))
-        finally:
-            await resp.aclose()
-            await client.aclose()
-
-    content_type = "audio/mpeg" if body.response_format == "mp3" else f"audio/{body.response_format}"
-    return StreamingResponse(stream_audio(), media_type=content_type)
+    except speech.UnknownModel:
+        code, detail, headers = openai_error(
+            model, await model_availability(get_registry(), model, Modality.TTS))
+        raise HTTPException(status_code=code, detail=detail, headers=headers) from None
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +253,7 @@ async def stt_transcriptions(
     """
     OpenAI-compatible speech-to-text endpoint.
 
-    Proxies to the configured STT service (Whisper).
+    Goes through the scheduler to an STT server (Whisper).
     Requires API key authentication.
     """
     user, api_key = auth
@@ -384,8 +264,9 @@ async def stt_transcriptions(
         stt_model = stt_default
     else:
         stt_model = requested_model
+    stt_model = real_model_name(stt_model)
 
-    await _check_quota(db, user, api_key, model=real_model_name(stt_model))
+    await _check_quota(db, user, api_key, model=stt_model)
 
     if model is not None and model.strip():
         _validate_model_format(model.strip())
@@ -403,19 +284,6 @@ async def stt_transcriptions(
     stt_enabled = await crud.get_config_json(db, "voice.stt_enabled", False)
     if not stt_enabled:
         raise HTTPException(status_code=404, detail="STT is not enabled")
-
-    # Prefer a registered, health-checked STT backend; fall back to the legacy
-    # single-URL config when none is registered (see services/voice_router.py).
-    from backend.app.services.voice_router import resolve_voice_backend
-
-    target = await resolve_voice_backend(db, "stt")
-    if target is None:
-        raise HTTPException(status_code=500, detail="STT service URL not configured")
-    stt_url = target.url
-
-    headers = {}
-    if target.api_key:
-        headers["Authorization"] = f"Bearer {target.api_key}"
 
     audio_data = await file.read()
 
@@ -440,8 +308,6 @@ async def stt_transcriptions(
             ),
         )
 
-    token_cost = await crud.get_config_json(db, "voice_api.stt_quota_tokens", 200)
-
     data = {"model": stt_model, "response_format": fmt}
     if language:
         data["language"] = language
@@ -450,90 +316,13 @@ async def stt_transcriptions(
         data[_STT_GRANULARITIES_FIELD] = granularities
 
     try:
-        async with httpx.AsyncClient(timeout=600.0) as client:
-            resp = await client.post(
-                f"{stt_url.rstrip('/')}/v1/audio/transcriptions",
-                files={"file": (file.filename or "audio.webm", audio_data, file.content_type or "application/octet-stream")},
-                data=data,
-                headers=headers,
-            )
-            if resp.status_code != 200:
-                logger.warning("stt_api_proxy_error", status=resp.status_code, body=resp.text[:500])
-                await _record_and_complete(
-                    db, user, api_key, request,
-                    endpoint="/v1/audio/transcriptions",
-                    modality=Modality.STT,
-                    token_cost=0,
-                    model=stt_model,
-                    error_message=(
-                        "STT rejected the audio: could not decode"
-                        if (resp.status_code == 415 or "decode audio" in (resp.text or "").lower())
-                        else f"STT service error: {resp.status_code}"
-                    ),
-                    backend_id=target.backend_id if target else None,
-                )
-                # Undecodable audio is the CALLER's problem, not the
-                # service's. speaches reports it two different ways depending on
-                # version — 415 with a helpful message, or a bare 500 — and both
-                # used to surface as "STT service error", which reads as a
-                # backend fault and sends people to check GPUs.
-                body_lc = (resp.text or "").lower()
-                if resp.status_code == 415 or "decode audio" in body_lc:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            "The audio could not be decoded. It may be empty, "
-                            "truncated, or in an unsupported format — if you were "
-                            "recording, try a longer capture."
-                        ),
-                    )
-                if resp.status_code == 404:
-                    # The Whisper server doesn't know this model name — tell the
-                    # caller what IS valid instead of an opaque 502.
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            f"Unknown STT model '{stt_model}'. Omit 'model' to use the "
-                            f"configured default ('{stt_default}'), or pass an installed "
-                            f"model name."
-                        ),
-                    )
-                raise HTTPException(status_code=502, detail="STT service error")
-
-    except httpx.TimeoutException as e:
-        logger.warning("stt_api_proxy_timeout", error=str(e))
-        await _record_and_complete(
-            db, user, api_key, request,
-            endpoint="/v1/audio/transcriptions",
-            modality=Modality.STT,
-            token_cost=0,
-            model=stt_model,
-            error_message=f"STT timeout: {e}",
-            backend_id=target.backend_id if target else None,
+        resp = await speech.transcribe(
+            db, user=user, api_key=api_key, http_request=request, endpoint="/v1/audio/transcriptions",
+            file=(file.filename or "audio.webm", audio_data, file.content_type or "application/octet-stream"),
+            data=data, default=stt_default, timeout=600.0,
         )
-        raise HTTPException(status_code=502, detail="STT service timed out (model may be loading)")
-    except httpx.HTTPError as e:
-        logger.warning("stt_api_proxy_error", error=str(e))
-        await _record_and_complete(
-            db, user, api_key, request,
-            endpoint="/v1/audio/transcriptions",
-            modality=Modality.STT,
-            token_cost=0,
-            model=stt_model,
-            error_message=f"STT unavailable: {e}",
-            backend_id=target.backend_id if target else None,
-        )
-        raise HTTPException(status_code=502, detail=f"STT service unavailable: {e}")
-
-    # Success — record and deduct quota
-    await _record_and_complete(
-        db, user, api_key, request,
-        endpoint="/v1/audio/transcriptions",
-        modality=Modality.STT,
-        token_cost=token_cost,
-        model=stt_model,
-        backend_id=target.backend_id if target else None,
-    )
+    except speech.UnknownModel:
+        raise speech.unknown_stt_model(stt_model, stt_default) from None
 
     if fmt in _STT_TEXT_FORMATS:
         content_types = {"text": "text/plain", "srt": "text/plain", "vtt": "text/vtt"}

@@ -1665,6 +1665,15 @@ async def get_extract_servers(db: AsyncSession) -> list:
     return [(row[0], row[1], row[2]) for row in result.all()]
 
 
+async def get_servers_with_models(db: AsyncSession, engine: BackendEngine) -> list:
+    """(id, url, status, model names) of every backend with this engine, for
+    speech requests, which look for a server that has their model."""
+    result = await db.execute(
+        select(Backend).where(Backend.engine == engine).order_by(Backend.id).options(selectinload(Backend.models))
+    )
+    return [(b.id, b.url, b.status, [m.name for m in b.models]) for b in result.scalars().all()]
+
+
 async def create_backend(
     db: AsyncSession,
     name: str,

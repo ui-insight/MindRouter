@@ -599,6 +599,13 @@ class TestRoute:
         m.crud.update_quota_usage.assert_awaited_once_with(m.db, 1, 1669)
         m.crud.incr_quota_redis.assert_awaited_once_with(1, 1669)
 
+    async def test_it_is_recorded_as_an_extraction_and_counted_in_the_live_total(self, monkeypatch):
+        total = AsyncMock()
+        monkeypatch.setattr(api.redis_client, "incr_cluster_tokens", total)
+        m = await _call(BODY)
+        assert m.crud.create_request.call_args.kwargs["modality"].value == "extract"
+        total.assert_awaited_once_with(2008, 31, 2039)
+
     async def test_without_the_breakdown_all_input_is_charged(self):
         m = await _call(BODY, answer=_answer(usage={"input_tokens": 500, "output_tokens": 7}))
         m.crud.update_quota_usage.assert_awaited_once_with(m.db, 1, 507)
