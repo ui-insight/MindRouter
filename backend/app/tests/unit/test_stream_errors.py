@@ -521,6 +521,7 @@ BOTH = [*_pieces(0, "look", '{"q', '": 1}'), *_pieces(1, "find", '{"q": ', "2", 
     (_pieces(0, "look", '{"q'), "tool_calls", [], "length"),
     (_pieces(0, "look", '{"q'), "length", [], "length"),
     (_pieces(0, "look"), "length", [], "length"),                            # right after the name
+    ([*_pieces(0, "now"), *_pieces(1, "look", '{"q')], "length", [("now", {})], "length"),
     (_pieces(0, "now", "null"), "tool_calls", [("now", {})], "tool_calls"),
     (_pieces(0, "odd", "[1]"), "tool_calls", [], "length"),                  # Ollama's client would fail
     (_pieces(0, "run", '{"code": "a\nb"}'), "tool_calls", [("run", {"code": "a\nb"})], "tool_calls"),

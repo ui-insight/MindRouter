@@ -3660,8 +3660,8 @@ class InferenceService:
         calls = []
         for func in functions:
             text = func["arguments"]
-            if not text and last["done_reason"] != "length":
-                text = "{}"   # a tool without arguments
+            if not text and (last["done_reason"] != "length" or func is not functions[-1]):
+                text = "{}"   # a tool without arguments: only the last call can be cut off
             try:
                 args = json.loads(text, strict=False)   # a raw line break in a string is fine
             except json.JSONDecodeError:
