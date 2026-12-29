@@ -2003,7 +2003,7 @@ Both endpoints require API key authentication and deduct a configurable fixed to
 
 **Which server answers.** Speech servers registered as `tts` or `stt` backends are scheduled like chat servers (`services/speech.py`, `core/scheduler/upstream_dispatch.py`):
 
-- The request goes to the least busy healthy server that has the model. *Max Concurrent* of the backend applies across all workers, where a worker sees another's requests after a quarter of a second at most, so a sudden burst can exceed it by a few. A text-to-speech request keeps its place until the last audio is sent.
+- The request goes to the least busy healthy server that has the model. *Max Concurrent* of the backend applies across all workers, where a worker sees another's requests after a quarter of a second at most. Requests that arrive at the same instant can therefore exceed it several times over, because each worker can fill the limit on its own: with 8 workers, a server limited to 2 got up to 7 at once in a test. A text-to-speech request keeps its place until the last audio is sent.
 - The configured speech-to-text model (`voice.stt_model`) is asked for even if no server listed it: servers are asked for their models at registration, on Refresh and at a restart, so a newly installed one may be missing from the list.
 - When all are busy the request waits its turn by fair share, up to 30 seconds for text to speech and 120 for speech to text, then gets a `503` with `Retry-After`.
 - When a server fails before it has sent any audio, another one is tried. A timeout is not tried again.

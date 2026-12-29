@@ -787,7 +787,7 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 
 [Update Application](#update-application) works unchanged, and the schema change takes no noticeable time. If you use speech, check three things:
 
-- **Max Concurrent of the speech servers** (Admin → Backends) now applies. Before, speech requests ignored it. Requests above it wait, and get a `503` after 30 seconds (text to speech) or 120 (speech to text).
+- **Max Concurrent of the speech servers** (Admin → Backends) now applies. Before, speech requests ignored it. Requests above it wait, and get a `503` after 30 seconds (text to speech) or 120 (speech to text). A burst at the same instant can still exceed it several times over, so leave room if a server cannot take more.
 - **Disabling every registered speech server now stops speech**, also when `voice.tts_url` or `voice.stt_url` names one of them. If the setting names a server that is not registered, speech continues there: clear the setting, or switch speech off on Admin → Chat Config.
 - **A text-to-speech request for a model no server has** now gets a `404`. Before, the name was passed on, and a server that ignores it answered. With the provider `openedai` (Admin → Chat Config), read-aloud now asks for `tts-1`, so a server must have that model.
 
