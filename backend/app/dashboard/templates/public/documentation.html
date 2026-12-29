@@ -873,7 +873,7 @@ curl -L "http://localhost:8000/v1/meshes/$MESH/content?variant=preview" -H "Auth
                     <tbody>
                         <tr><td>POST</td><td><code>/api/chat</code></td><td>API Key</td><td>Ollama chat (streaming by default)</td></tr>
                         <tr><td>POST</td><td><code>/api/generate</code></td><td>API Key</td><td>Ollama text generation (streaming by default), the text in <code>response</code>. Before 2.9.141 a streamed answer had it in <code>message.content</code></td></tr>
-                        <tr><td>POST</td><td><code>/api/embeddings</code></td><td>API Key</td><td>Ollama embeddings &mdash; one text in <code>prompt</code> returns <code>embedding</code>; a list in <code>input</code> returns <code>embeddings</code>, as Ollama&rsquo;s <code>/api/embed</code> does. Before 2.9.141 the answer had OpenAI&rsquo;s format (<code>data[].embedding</code>)</td></tr>
+                        <tr><td>POST</td><td><code>/api/embeddings</code></td><td>API Key</td><td>Ollama embeddings &mdash; one text in <code>prompt</code> returns <code>embedding</code>; a list in <code>input</code> returns <code>embeddings</code>, as Ollama&rsquo;s <code>/api/embed</code> does (a model on an Ollama server embeds only the first text). Before 2.9.141 the answer had OpenAI&rsquo;s format (<code>data[].embedding</code>)</td></tr>
                         <tr><td>GET</td><td><code>/api/tags</code></td><td>API Key</td><td>List models (Ollama format)</td></tr>
                     </tbody>
                 </table>

@@ -574,9 +574,9 @@ MindRouter supports OpenAI-style tool/function calling across all API formats (O
 - **`echo`** -- Parsed, then **silently dropped**. The prompt is not echoed back.
 - **`best_of`** -- Parsed, then **silently dropped**. No beam search is requested of the backend.
 
-- **`stream_options`** -- **Silently dropped**. A streamed completion carries no usage chunk.
+- **`stream_options`** -- **Silently dropped**. A streamed completion has no usage chunk of its own (a model on an Ollama server sends `usage` with the last piece of text).
 
-The answer is a `text_completion` object with `choices[].text`, complete or streamed, as OpenAI documents it. `logprobs` is always `null`. When a model reasoned, the choice also has `reasoning_content`, which is not part of OpenAI's format. Only the prompt is carried over: a list-valued `prompt` uses only its first element, and it becomes a single `user` message.
+The answer is a `text_completion` object with `choices[].text`, complete or streamed, as OpenAI documents it. `logprobs` is always `null`. When a model reasoned, the choice also has `reasoning_content`, which is not part of OpenAI's format. The prompt becomes a single `user` message; of a list-valued `prompt`, only the first element is used.
 
 > **Before 2.9.141**, the answer was a `chat.completion` object with `choices[].message.content` (streamed: `choices[].delta.content`). Programs written for that must now read `choices[].text`, or use `/v1/chat/completions`.
 
@@ -664,7 +664,7 @@ These endpoints accept and return data in Ollama's native format. Ollama clients
 |--------|------|------|-------------|
 | POST | `/api/chat` | API Key | Ollama chat (streaming by default) |
 | POST | `/api/generate` | API Key | Ollama text generation (streaming by default), the text in `response` |
-| POST | `/api/embeddings` | API Key | Ollama embeddings: one text in `prompt` returns `embedding`; a list in `input` returns `embeddings`, as Ollama's `/api/embed` does |
+| POST | `/api/embeddings` | API Key | Ollama embeddings: one text in `prompt` returns `embedding`; a list in `input` returns `embeddings`, as Ollama's `/api/embed` does (a model on an Ollama server embeds only the first text) |
 | GET | `/api/tags` | API Key | List models (Ollama format) |
 
 #### Ollama Chat

@@ -77,6 +77,7 @@ def inf():
         "backend.app.core.telemetry", "backend.app.core.telemetry.registry",
         "backend.app.core.scheduler.policy", "backend.app.core.scheduler.queue",
         "backend.app.core.translators", "backend.app.core.translators.vllm_out",
+        "backend.app.core.translators.text_completion_out",
     ]
     return _load(
         "mr2_inference_route_transient", _APP_DIR / "services" / "inference.py",

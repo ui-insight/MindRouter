@@ -14,7 +14,9 @@
 
 """/v1/completions answers in OpenAI's text completion format; /api/embeddings,
 /api/generate and /api/chat in Ollama's. Requests over HTTP to the real
-addresses; only the database, the quota and the model server are faked."""
+addresses. Everything around the answer is faked: login, database, quota, DLP
+gate, scheduler, and what a model server returned. The tests of /api/generate
+and /api/chat also run the real reading of a model server's stream."""
 
 import json
 from types import SimpleNamespace as NS
@@ -148,6 +150,17 @@ async def test_a_streamed_completion_has_the_same_format(gateway):
     assert (content, finish, usage.completion_tokens) == ("four", "stop", 2)
 
 
+async def test_a_streamed_completion_from_an_ollama_server(gateway):
+    """These chunks are models, not dicts, and the last one has text and usage."""
+    from backend.app.core.canonical_schemas import CanonicalStreamChunk
+
+    gateway.chunks = [CanonicalStreamChunk(**_chunk({"role": "assistant", "content": "fo"})),
+                      CanonicalStreamChunk(**_chunk({"content": "ur"}, finish="stop", usage=USAGE))]
+    first, last = _events(await gateway.post("/v1/completions", prompt="p", stream=True))
+    assert first == {**HEAD, "object": "text_completion", "choices": [_text("fo")]}
+    assert last == {**HEAD, "object": "text_completion", "choices": [_text("ur", "stop")], "usage": USAGE}
+
+
 async def test_an_error_in_a_stream_is_passed_on(gateway):
     from fastapi import HTTPException
 
@@ -185,6 +198,17 @@ async def test_a_list_gets_all_embeddings_in_order(gateway, texts):
     gateway.answer = _embeddings(*reversed(rows))
     r = await gateway.post("/api/embeddings", input=texts)
     assert r.json() == {"model": "m", "embeddings": [e for _, e in rows], "prompt_eval_count": 3}
+
+
+@pytest.mark.parametrize("name,want", [("served-name", "served-name"), ("", "m")])
+async def test_the_model_of_a_list_is_the_servers_or_the_requested_one(gateway, name, want):
+    gateway.answer = {**_embeddings((0, [0.1])), "model": name}
+    assert (await gateway.post("/api/embeddings", input=["a"])).json()["model"] == want
+
+
+async def test_no_embedding_is_an_empty_list(gateway):
+    gateway.answer = _embeddings()
+    assert (await gateway.post("/api/embeddings", prompt="a")).json() == {"embedding": []}
 
 
 async def test_v1_embeddings_stay_as_they_are(gateway):
