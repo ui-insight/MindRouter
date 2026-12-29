@@ -986,7 +986,10 @@ document.addEventListener('mr-theme-changed', function(e) {
     // The answer that is coming in: {convId, model, answerEl, messageEls}. It keeps
     // its elements, so it goes on when another conversation is on the screen.
     let liveAnswer = null;
-    let loadingConvId = null;    // the conversation that switchConversation is fetching
+    // Answers that failed while another conversation was on the screen, by conversation:
+    // the server does not keep the error, so they stay here until the user has seen them.
+    const unseenFailures = new Map();
+    let currentLoad = null;      // the conversation that is being fetched; no sending meanwhile
     let modelCapabilities = {};  // { modelId: { multimodal: bool, ... } }
 
     // Voice (TTS/STT) state
@@ -1201,7 +1204,7 @@ document.addEventListener('mr-theme-changed', function(e) {
         conversations = conversations.filter(c => c.id !== id);
         if (activeConvId === id) {
             activeConvId = null;
-            loadingConvId = null;
+            currentLoad = null;
             clearMessages();
             showWelcome(true);
         }
@@ -1221,48 +1224,54 @@ document.addEventListener('mr-theme-changed', function(e) {
         activeConvId = id;
         renderConversationList();
 
-        if (liveAnswer?.convId === id) {
-            loadingConvId = null;
-            showLiveAnswer();
+        const kept = liveAnswer?.convId === id ? liveAnswer : unseenFailures.get(id);
+        if (kept) {
+            currentLoad = null;
+            unseenFailures.delete(id);
+            showKeptAnswer(kept);
             return;
         }
 
-        loadingConvId = id;
+        const load = currentLoad = { id };
         try {
             const res = await fetch(`/chat/api/conversations/${id}`);
             if (!res.ok) throw new Error('Not found');
             const data = await res.json();
-            if (activeConvId !== id) return;   // the user has moved on
+            if (currentLoad !== load) return;   // the user has moved on
 
             _currentConvModel = data.model || '';
-            if (data.model && modelSelect.querySelector(`option[value="${CSS.escape(data.model)}"]`)) {
-                modelSelect.value = data.model;
-            }
+            selectModel(data.model);
 
             renderMessages(data.messages || []);
             showWelcome(false);
             scrollToBottom();
             closeSidebarOnMobile();
         } catch (e) {
-            if (activeConvId !== id) return;
+            if (currentLoad !== load) return;
+            activeConvId = null;   // the page looks like a new chat now, so let it be one
             clearMessages();
             showWelcome(true);
+            renderConversationList();
         } finally {
-            if (loadingConvId === id) loadingConvId = null;
+            if (currentLoad === load) currentLoad = null;
         }
     }
 
+    function selectModel(model) {
+        if (!model || !modelSelect.querySelector(`option[value="${CSS.escape(model)}"]`)) return;
+        modelSelect.value = model;
+        updateThinkingControls();
+    }
+
     // Back to the conversation of the answer that is coming in, or that failed meanwhile.
-    function showLiveAnswer() {
-        const { model, messageEls } = liveAnswer;
+    function showKeptAnswer({ model, messageEls }) {
         _currentConvModel = model;
-        if (modelSelect.querySelector(`option[value="${CSS.escape(model)}"]`)) modelSelect.value = model;
+        selectModel(model);
         clearMessages();
         messagesEl.append(...messageEls);
         showWelcome(false);
         scrollToBottom();
         closeSidebarOnMobile();
-        if (!isStreaming) liveAnswer = null;
     }
 
     // ---------------------------------------------------------------
@@ -1966,6 +1975,7 @@ document.addEventListener('mr-theme-changed', function(e) {
         updateThinkingControls();
         // Update server-side model if conversation is active
         if (activeConvId) {
+            if (liveAnswer?.convId === activeConvId) liveAnswer.model = modelSelect.value;
             fetch(`/chat/api/conversations/${activeConvId}`, {
                 method: 'PATCH',
                 headers: { 'Content-Type': 'application/json' },
@@ -2175,15 +2185,20 @@ document.addEventListener('mr-theme-changed', function(e) {
         const text = inputEl.value.trim();
         if (!text && !pendingFiles.length) return;
         if (!modelSelect.value) { alert('Please select a model.'); return; }
-        if (isStreaming || loadingConvId) return;
+        if (isStreaming || currentLoad) return;
 
         // Get or create conversation on server
         if (!activeConvId) {
+            const model = modelSelect.value;
+            isStreaming = true;   // no second Send meanwhile
             const conv = await createConversation();
+            isStreaming = false;
             if (!conv) return;
             activeConvId = conv.id;
-            loadingConvId = null;
-            clearMessages();   // of a conversation that was opened meanwhile
+            // The user may have opened another conversation meanwhile.
+            currentLoad = null;
+            clearMessages();
+            selectModel(model);
         }
 
         // Snapshot pending files for display
@@ -2235,7 +2250,6 @@ document.addEventListener('mr-theme-changed', function(e) {
         stopBtn.classList.add('active');
         abortController = new AbortController();
         let streamError = '';
-        let failed = false;
 
         try {
             const bodyData = {
@@ -2341,8 +2355,7 @@ document.addEventListener('mr-theme-changed', function(e) {
             if (e.name === 'AbortError') {
                 _streamFullContent += '\n\n*[Generation stopped]*';
             } else {
-                _streamFullContent = `**Error:** ${e.message}`;
-                failed = true;
+                streamError = e.message;
             }
         } finally {
             isStreaming = false;
@@ -2353,9 +2366,8 @@ document.addEventListener('mr-theme-changed', function(e) {
             const finalContent = _streamFullContent;
             finalizeAssistantMessage(finalContent);
             if (streamError) showStreamError(streamError);
-            // The server does not keep the error. If the user has not seen it, keep it
-            // until they come back.
-            if (activeConvId === liveAnswer.convId || !(failed || streamError)) liveAnswer = null;
+            if (streamError && activeConvId !== liveAnswer.convId) unseenFailures.set(liveAnswer.convId, liveAnswer);
+            liveAnswer = null;
 
             // Server already saved the assistant message during streaming;
             // reload conversation list to pick up updated_at
@@ -2414,7 +2426,7 @@ document.addEventListener('mr-theme-changed', function(e) {
 
     newChatBtn.addEventListener('click', () => {
         activeConvId = null;
-        loadingConvId = null;
+        currentLoad = null;
         clearMessages();
         showWelcome(true);
         renderConversationList();

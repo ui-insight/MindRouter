@@ -262,9 +262,11 @@ def test_the_chat_page_writes_an_answer_into_its_own_conversation():
     """It wrote into the last answer on the screen, whichever conversation that was."""
     page = (Path(__file__).parents[2] / "dashboard" / "templates" / "chat.html").read_text()
     assert "querySelectorAll('.message-assistant" not in page
-    switch = page[page.index("async function switchConversation(id)"):page.index("function showLiveAnswer()")]
-    assert switch.index("showLiveAnswer();") < switch.index("await fetch(")
-    assert switch.count("if (activeConvId !== id) return;") == 2, "after loading, and when that failed"
+    switch = page[page.index("async function switchConversation(id)"):page.index("function selectModel(model)")]
+    assert switch.index("showKeptAnswer(kept);") < switch.index("await fetch(")
+    assert switch.count("if (currentLoad !== load) return;") == 2, "after loading, and when that failed"
+    send = page[page.index("async function sendMessage()"):page.index("appendMessageEl('user', text")]
+    assert send.index("if (isStreaming || currentLoad) return;") < send.index("isStreaming = true;") < send.index("await createConversation()")
     streaming = page[page.index("function initStreamingEls()"):page.index("function addCopyButtons(")]
     assert "scrollToBottom" not in streaming, "a background answer must not scroll another conversation"
     remove = page[page.index("async function deleteConversation(id)"):page.index("async function switchConversation(id)")]
@@ -478,12 +480,7 @@ LOOK, FIND = _pieces(0, "look", '{"q": "}', '"}'), _pieces(1, "find", '{"q"', ":
     ([TOOL, THINK, TOOL_2, TEXT], ['look {"q": 0}', "thinking hm", 'find {"q": 1}', "text Look:"]),
     ([*LOOK, *FIND], ['look {"q": "}"}', 'find {"q": 1}']),
     ([*LOOK[:2], *FIND[:2]], ['look {"q": "}', 'find {"q"']),                # both cut off
-    # No server is known to send these. What does not belong to the open call waits.
-    ([p for pair in zip(LOOK, FIND) for p in pair], ['look {"q": "}"}', 'find {"q": 1}']),
-    ([*LOOK[:2], TEXT, THINK, LOOK[2], TEXT], ['look {"q": "}"}', "text Look:", "thinking hm", "text Look:"]),
     ([*_pieces(0, "now"), *FIND, TEXT], ["now ", 'find {"q": 1}', "text Look:"]),
-    ([FIND[0], TEXT, *LOOK, FIND[1], TEXT, FIND[2]],
-     ['find {"q": 1}', "text Look:", 'look {"q": "}"}', "text Look:"]),
 ])
 @pytest.mark.parametrize("end", [[_chunk({}, "stop")], []])
 async def test_every_block_has_its_own_index_and_ends_before_the_next(world, pieces, want, end):
@@ -505,6 +502,23 @@ async def test_every_block_has_its_own_index_and_ends_before_the_next(world, pie
             blocks[-1][1] += next(v for k, v in e["delta"].items() if k != "type")
     assert [" ".join(block) for block in blocks] == want
     assert not is_open and [e["type"] for e in events[-2:]] == ["message_delta", "message_stop"]
+
+
+@pytest.mark.parametrize("pieces,want", [
+    ([p for pair in zip(LOOK, FIND) for p in pair], ['look {"q": "}"}', 'find {"q": 1}']),
+    ([*LOOK[:2], TEXT, LOOK[2], TEXT], ['look {"q": "}"}', "text Look:Look:"]),
+    ([TOOL, TEXT, _delta(tool_calls=[{"index": 0, "id": "c0", "function": {"name": "look", "arguments": ""}}])],
+     ['look {"q": 0}', "text Look:"]),
+])
+async def test_a_late_piece_reaches_its_own_call(world, pieces, want):
+    """No server is known to mix the pieces of calls. Nothing waits for them,
+    so that an odd call cannot hold back the rest of an answer."""
+    events = await world.ask("/v1/messages", VLLM, _sse(*pieces, _chunk({}, "tool_calls"), "[DONE]"))
+    starts = [e["content_block"] for e in events if e["type"] == "content_block_start"]
+    assert [" ".join([block.get("name") or block["type"], "".join(
+        next(v for k, v in e["delta"].items() if k != "type")
+        for e in events if e["type"] == "content_block_delta" and e["index"] == i)]) for i, block in enumerate(starts)] == want
+    assert [e["index"] for e in events if e["type"] == "content_block_stop"] == list(range(len(want)))
 
 
 # -- vLLM's tool calls for Ollama's clients ------------------------------------

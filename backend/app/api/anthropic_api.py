@@ -16,7 +16,7 @@
 
 import json
 import uuid
-from typing import Any, AsyncIterator, Dict, List, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -188,99 +188,63 @@ def _stream_error(error: Dict[str, Any]) -> Dict[str, Any]:
 
 
 class _ContentBlocks:
-    """Anthropic's numbered content blocks, one open at a time, from OpenAI's deltas.
+    """Anthropic's numbered content blocks from OpenAI's deltas: each one ends
+    before the next one starts.
 
-    A block must end before the next one starts, but OpenAI's format lets the
-    pieces of several tool calls alternate. So while the arguments of a call are
-    incomplete, everything that is not part of it waits. Model servers send one
-    call after the other, so normally nothing does.
-
-    A block's ``kind`` is "thinking", "text" or the index of a tool call.
+    OpenAI's format would let the pieces of several tool calls alternate. No
+    model server is known to send that. A late piece still goes to its own
+    call's block, by number, and Anthropic's client accepts it there.
     """
 
     def __init__(self) -> None:
-        self._index = -1
-        self._open: Any = None
-        self._arguments = ""          # of the open tool call
-        self._ended: set = set()      # tool calls whose block has ended
-        self._waiting: List[tuple] = []
+        self._count = 0
+        self._open: Any = None             # "thinking", "text" or a tool call's index
+        self._calls: Dict[Any, int] = {}   # the block of each tool call
 
-    def add(self, kind: Any, data: Any) -> List[str]:
-        """The events for a piece of text or thinking, or of a tool call."""
-        self._waiting.append((kind, data))
-        return self._emit_waiting()
+    def thinking(self, text: str) -> List[str]:
+        return self._start("thinking", {"type": "thinking", "thinking": ""}) + [
+            self._event("content_block_delta", delta={"type": "thinking_delta", "thinking": text})]
 
-    def end(self) -> List[str]:
-        """The events at the end of the answer: nothing waits any longer."""
-        events = self._stop()
-        while self._waiting:
-            events += self._emit_waiting() + self._stop()
-        return events
+    def text(self, text: str) -> List[str]:
+        return self._start("text", {"type": "text", "text": ""}) + [
+            self._event("content_block_delta", delta={"type": "text_delta", "text": text})]
 
-    def _emit_waiting(self) -> List[str]:
-        events: List[str] = []
-        i = 0
-        while i < len(self._waiting):
-            if self._waiting[i][0] == self._open or not self._incomplete():
-                events += self._emit(*self._waiting.pop(i))
-                i = 0
-            else:
-                i += 1
-        return events
-
-    def _incomplete(self) -> bool:
-        if not isinstance(self._open, int):
-            return False
-        if not self._arguments.rstrip().endswith("}"):
-            return True
-        try:
-            json.loads(self._arguments, strict=False)
-            return False
-        except json.JSONDecodeError:
-            return True
-
-    def _emit(self, kind: Any, data: Any) -> List[str]:
-        events: List[str] = []
-        if kind == "thinking":
-            block = {"type": "thinking", "thinking": ""}
-            delta = {"type": "thinking_delta", "thinking": data}
-        elif kind == "text":
-            block = {"type": "text", "text": ""}
-            delta = {"type": "text_delta", "text": data}
-        else:
-            function = data.get("function") or {}
-            if kind in self._ended and not function.get("name"):
-                return []   # its arguments were complete
-            block = {
+    def tool_call(self, piece: Dict[str, Any]) -> List[str]:
+        call = piece.get("index") or 0
+        function = piece.get("function") or {}
+        events = []
+        if call not in self._calls:
+            events = self._start(call, {
                 "type": "tool_use",
-                "id": data.get("id") or f"toolu_{kind}",
+                "id": piece.get("id") or f"toolu_{call}",
                 "name": function.get("name") or "",
                 "input": {},
-            }
-            arguments = function.get("arguments") or ""
-            delta = {"type": "input_json_delta", "partial_json": arguments} if arguments else None
-
-        if kind != self._open:
-            events += self._stop()
-            self._index += 1
-            self._open = kind
-            events.append(self._event("content_block_start", content_block=block))
-        if delta:
-            if isinstance(kind, int):
-                self._arguments += arguments
-            events.append(self._event("content_block_delta", delta=delta))
+            })
+            self._calls[call] = self._count - 1
+        if function.get("arguments"):
+            events.append(self._event(
+                "content_block_delta", self._calls[call],
+                delta={"type": "input_json_delta", "partial_json": function["arguments"]},
+            ))
         return events
 
-    def _stop(self) -> List[str]:
+    def end(self) -> List[str]:
         if self._open is None:
             return []
-        if isinstance(self._open, int):
-            self._ended.add(self._open)
-        self._open, self._arguments = None, ""
+        self._open = None
         return [self._event("content_block_stop")]
 
-    def _event(self, name: str, **more: Any) -> str:
-        return AnthropicInTranslator.format_stream_event(name, {"type": name, "index": self._index, **more})
+    def _start(self, kind: Any, block: Dict[str, Any]) -> List[str]:
+        if kind == self._open:
+            return []
+        events = self.end()
+        self._open = kind
+        self._count += 1
+        return events + [self._event("content_block_start", content_block=block)]
+
+    def _event(self, name: str, index: Optional[int] = None, **more: Any) -> str:
+        index = self._count - 1 if index is None else index
+        return AnthropicInTranslator.format_stream_event(name, {"type": name, "index": index, **more})
 
 
 async def _stream_anthropic_events(
@@ -363,16 +327,16 @@ async def _stream_anthropic_events(
             finish_reason = choice.get("finish_reason")
 
             if reasoning_content:
-                for event in blocks.add("thinking", reasoning_content):
+                for event in blocks.thinking(reasoning_content):
                     yield event
 
             if content:
                 output_tokens += 1  # Approximate token count
-                for event in blocks.add("text", content):
+                for event in blocks.text(content):
                     yield event
 
             for piece in tool_calls or ():
-                for event in blocks.add(piece.get("index") or 0, piece):
+                for event in blocks.tool_call(piece):
                     yield event
 
             if finish_reason:
