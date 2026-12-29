@@ -2380,6 +2380,19 @@ class TestFallback:
         assert second["fallback_from"] == "clef" and "fallback_from" not in crud.create_request.call_args_list[0].kwargs["parameters"]
         quota.assert_awaited_once()                                    # one request, one quota check
 
+    async def test_the_alternatives_own_rpm_limit_still_applies(self, monkeypatch):
+        """Else a busy model's fallback is a way around the limit of the model
+        that answers. The caller gets the first model's error, as when the
+        alternative cannot take the request for any other reason."""
+        enforce = AsyncMock(side_effect=HTTPException(429, "Rate limit exceeded"))
+        monkeypatch.setattr(api, "enforce_model_rpm", enforce)
+        ub = _clef_backend(DecisionBackendError("decision upstream unreachable", 503))
+        with pytest.raises(HTTPException) as exc:
+            await _call(_BODY, cfg=_FB_CFG, upstream_backend=ub)
+        assert exc.value.status_code == 503
+        exc.value.mocks[0].decide.assert_not_awaited()
+        assert enforce.await_args.args[2] == "qwen3.8-27b" and enforce.await_args.kwargs == {"counted": True}
+
     async def test_the_callers_own_mistake_is_not_retried_elsewhere(self):
         refused = so.SystemOneValidationError([{"loc": ["body", "questions"], "msg": "no", "type": "value_error"}], "refused")
         ub = _clef_backend(refused)

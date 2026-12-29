@@ -33,10 +33,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.model_availability import (
     AVAILABLE,
+    UNKNOWN,
     model_availability,
     openai_error,
 )
 from backend.app.api.auth import authenticate_request
+from backend.app.core.rpm_limits import enforce_model_rpm
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.db import crud
 from backend.app.db.models import (
@@ -293,6 +295,16 @@ async def submit_video_job(
     if _availability != AVAILABLE:
         _code, _detail, _headers = openai_error(model, _availability)
         raise HTTPException(status_code=_code, detail=_detail, headers=_headers)
+    # The check above compares names in the database, where "ltx " and "ltx" are
+    # equal. Go on with the served name, so its limit and its record apply.
+    served = {n.casefold(): n for n in await _video_model_names(registry)}
+    if model.strip().casefold() not in served:
+        _code, _detail, _headers = openai_error(model, UNKNOWN)
+        raise HTTPException(status_code=_code, detail=_detail, headers=_headers)
+    model = served[model.strip().casefold()]
+
+    # The model's own requests-per-minute limit, when an admin set one.
+    await enforce_model_rpm(user, api_key, model)
 
     # ── Per-user concurrency (fairness on a one-render-at-a-time GPU) ──
     active = await crud.count_active_video_jobs_for_user(db, user.id)

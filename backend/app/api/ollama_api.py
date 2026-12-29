@@ -98,8 +98,10 @@ async def ollama_chat(
 
     # Ollama defaults to streaming
     if canonical.stream:
+        # Check before the 200 goes out: the generator runs too late for a 429.
+        await service._check_quota(user, api_key, model=canonical.model)
         return StreamingResponse(
-            service.stream_ollama_chat(canonical, user, api_key, request),
+            service.stream_ollama_chat(canonical, user, api_key, request, skip_quota_check=True),
             media_type="application/x-ndjson",
             headers={
                 "Cache-Control": "no-cache",
@@ -162,8 +164,10 @@ async def ollama_generate(
     service = InferenceService(db)
 
     if canonical.stream:
+        # As in /api/chat: check before the 200 goes out.
+        await service._check_quota(user, api_key, model=chat_canonical.model)
         return StreamingResponse(
-            service.stream_ollama_generate(chat_canonical, user, api_key, request),
+            service.stream_ollama_generate(chat_canonical, user, api_key, request, skip_quota_check=True),
             media_type="application/x-ndjson",
             headers={
                 "Cache-Control": "no-cache",

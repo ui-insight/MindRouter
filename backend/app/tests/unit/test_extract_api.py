@@ -590,6 +590,7 @@ class TestRoute:
     async def test_it_is_metered_input_plus_output_with_the_state_charged_once(self):
         m = await _call(BODY)
         m.quota.assert_awaited_once()
+        assert m.quota.await_args.kwargs == {"model": "clairic"}  # its own RPM limit applies
         # The row records all 2,008 input tokens processed; quota is charged the
         # state and schema once (37 + 0 + 1,601) plus 31 output, as decisions do
         # not charge prefix-cached tokens twice.

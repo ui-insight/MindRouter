@@ -40,6 +40,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from fastapi import HTTPException
 from PIL import Image
 
 from backend.app.core.canonical_schemas import (
@@ -1167,6 +1168,11 @@ def failure_note(err: Exception) -> str:
         return (
             f"This PDF appears to be scanned, but OCR could not process it ({err}), "
             "so little or no text could be extracted."
+        )
+    if isinstance(err, HTTPException) and err.status_code == 429:
+        return (
+            "This PDF appears to be scanned, but you have reached a usage limit for OCR, so little "
+            f"or no text could be extracted. {err.detail}"
         )
     return (
         "This PDF appears to be scanned, but OCR is unavailable right now, "

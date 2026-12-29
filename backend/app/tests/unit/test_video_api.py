@@ -83,6 +83,7 @@ _STUBS = {
     "backend.app.api.auth": MagicMock(),
     "backend.app.core": MagicMock(),
     "backend.app.core.pathsafe": _pathsafe,
+    "backend.app.core.rpm_limits": MagicMock(enforce_model_rpm=AsyncMock()),
     "backend.app.core.telemetry": MagicMock(),
     "backend.app.core.telemetry.registry": MagicMock(),
     "backend.app.db": MagicMock(),
@@ -194,6 +195,8 @@ def _patch_registry(monkeypatch, exists=True):
     # Unknown-model fixtures: configured mirrors exists (503 is the
     # configured-but-no-healthy-backend case, covered separately).
     reg.model_is_configured = AsyncMock(return_value=exists)
+    reg.get_all_backends = AsyncMock(return_value=[SimpleNamespace(id=1, engine="video")])
+    reg.get_backend_models = AsyncMock(return_value=[SimpleNamespace(name="lightricks/ltx-2.3-distilled")])
     monkeypatch.setattr(_mod, "get_registry", lambda: reg)
 
 
@@ -292,6 +295,22 @@ async def test_create_video_model_not_found_returns_404(monkeypatch):
     _patch_registry(monkeypatch, exists=False)
     with pytest.raises(HTTPException) as e:
         await create_video(_request({"prompt": "x"}), db=_db(), auth=_auth())
+    assert e.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_the_served_name_is_used_for_the_limit_and_the_job(monkeypatch):
+    """The availability check compares in the database, where trailing spaces and
+    accents do not count: such a spelling would get past the model's RPM limit."""
+    _patch_crud(monkeypatch, config={"vid.enabled": True})
+    _patch_registry(monkeypatch)
+    enforce = AsyncMock()
+    monkeypatch.setattr(_mod, "enforce_model_rpm", enforce)
+    await create_video(_request({"prompt": "x", "model": "Lightricks/LTX-2.3-distilled "}), db=_db(), auth=_auth())
+    assert enforce.await_args.args[2] == "lightricks/ltx-2.3-distilled"
+    assert _mod.crud.create_request.await_args.kwargs["model"] == "lightricks/ltx-2.3-distilled"
+    with pytest.raises(HTTPException) as e:
+        await create_video(_request({"prompt": "x", "model": "lightricks/ltx-2.3-distilléd"}), db=_db(), auth=_auth())
     assert e.value.status_code == 404
 
 

@@ -4,9 +4,8 @@ The endpoint exists so a long-running client (VandalChat's Deep Research: a
 few hundred requests over half an hour on the launching user's own key) can
 pace itself from the real numbers instead of discovering them through a 429.
 Its one promise is PARITY: it must report exactly what
-`InferenceService._check_quota` enforces, resolved in the same order — the
-key's own `rpm_limit` override, else the quota row; the quota's
-`token_budget_override`, else the group budget, with 0 meaning unlimited in
+`InferenceService._check_quota` enforces, through the same two helpers
+(core/rpm_limits.py, core/quota_budget.py), with 0 meaning unlimited in
 both. A number that disagrees with enforcement is worse than no endpoint,
 because the pacer would trust it.
 
@@ -14,9 +13,8 @@ me_api.py imports the db package chain at module top, so per the project's
 import-chain rules the import happens inside a module-scoped fixture and the
 file skips cleanly when those deps are unavailable.
 
-Only the two crud reads the endpoint makes are stubbed; the budget resolution
-itself runs for real through core/quota_budget.py, so a drift there shows up
-here too.
+Only the crud reads, the RPM settings and the alias list are stubbed; both
+resolutions run for real, so a drift there shows up here too.
 """
 
 import inspect
@@ -40,15 +38,15 @@ def me_mod():
 # --------------------------------------------------------------------------
 
 
-def _user(group_budget=100_000, has_group=True, uid=7):
-    group = SimpleNamespace(name="faculty", token_budget=group_budget) if has_group else None
+def _user(group_budget=100_000, has_group=True, uid=7, group_rpm=30):
+    group = SimpleNamespace(name="faculty", token_budget=group_budget, rpm_limit=group_rpm) if has_group else None
     return SimpleNamespace(id=uid, username="alice", group=group)
 
 
 # budget_period_start is naive on purpose: that is how MariaDB hands it back.
-def _quota(rpm=30, used=0, override=None, days=30, start=datetime(2026, 9, 1, 12, 0, 0)):
+def _quota(rpm=None, used=0, override=None, days=30, start=datetime(2026, 9, 1, 12, 0, 0)):
     return SimpleNamespace(
-        rpm_limit=rpm,
+        rpm_limit_override=rpm,
         tokens_used=used,
         token_budget_override=override,
         budget_period_days=days,
@@ -60,8 +58,16 @@ def _key(rpm=None, prefix="mr2_abcdefgh"):
     return SimpleNamespace(rpm_limit=rpm, key_prefix=prefix)
 
 
-def _wire(monkeypatch, me_mod, quota, calls=None):
-    """Replace the endpoint's two crud reads with stubs that record order."""
+def _wire(monkeypatch, me_mod, quota, calls=None, models=None, aliases=None):
+    """Replace what the endpoint reads with stubs; the crud ones record order."""
+    from backend.app.core.rpm_limits import RpmSettings
+
+    async def _settings():
+        return RpmSettings(default=45, models=models or {})
+
+    monkeypatch.setattr(me_mod, "get_rpm_settings", _settings)
+    monkeypatch.setattr(me_mod, "get_registry",
+                        lambda: SimpleNamespace(get_alias_cache=lambda: aliases or {}))
 
     async def _reset(db, user_id):
         if calls is not None:
@@ -82,31 +88,49 @@ async def _call(me_mod, user, key):
 
 
 # --------------------------------------------------------------------------
-# RPM: the key's own override wins, else the quota row — as _check_quota does.
+# RPM: key, then person, then group, then the MindRouter default; models with
+# a limit of their own are listed apart. test_rpm_limits.py covers the rule.
 # --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_key_rpm_override_beats_the_quota_row(me_mod, monkeypatch):
-    _wire(monkeypatch, me_mod, _quota(rpm=30))
-    out = await _call(me_mod, _user(), _key(rpm=120))
-    assert out.rpm_limit == 120
+@pytest.mark.parametrize("key,person,group,expected", [
+    (120, 80, 30, 120),
+    (None, 80, 30, 80),
+    (0, None, 30, 30),       # a key's 0 is "not set", as in enforcement
+    (None, None, 30, 30),
+    (None, None, None, 45),  # the group is on the default
+    (None, 0, 30, 0),        # 0 = no limit
+])
+async def test_rpm_limit_is_the_one_enforced(me_mod, monkeypatch, key, person, group, expected):
+    _wire(monkeypatch, me_mod, _quota(rpm=person))
+    out = await _call(me_mod, _user(group_rpm=group), _key(rpm=key))
+    assert out.rpm_limit == expected
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("key_rpm", [None, 0])
-async def test_quota_rpm_applies_when_the_key_has_no_override(me_mod, monkeypatch, key_rpm):
-    """_check_quota tests the key's rpm_limit for truthiness, so 0 falls through too."""
-    _wire(monkeypatch, me_mod, _quota(rpm=30))
-    out = await _call(me_mod, _user(), _key(rpm=key_rpm))
+async def test_models_with_their_own_limit_are_listed_with_their_aliases(me_mod, monkeypatch):
+    """A pacing client asks for a model by whatever name it uses."""
+    _wire(monkeypatch, me_mod, _quota(), models={"big/Model": 20, "small": 600},
+          aliases={"best": "big/model", "small": "no-limit-of-its-own"})
+    out = await _call(me_mod, _user(group_rpm=30), _key())
     assert out.rpm_limit == 30
+    # "small" was retired and is now an alias, so its stored limit is unused.
+    assert out.model_rpm_limits == {"big/Model": 20, "best": 20}
 
 
 @pytest.mark.asyncio
-async def test_no_quota_row_means_no_rpm_limit_and_the_group_budget(me_mod, monkeypatch):
+async def test_a_keys_own_limit_covers_every_model(me_mod, monkeypatch):
+    _wire(monkeypatch, me_mod, _quota(), models={"small": 600})
+    out = await _call(me_mod, _user(), _key(rpm=10))
+    assert (out.rpm_limit, out.model_rpm_limits) == (10, {})
+
+
+@pytest.mark.asyncio
+async def test_no_quota_row_still_reports_the_group_limits(me_mod, monkeypatch):
     _wire(monkeypatch, me_mod, None)
-    out = await _call(me_mod, _user(group_budget=100_000), _key())
-    assert out.rpm_limit == 0
+    out = await _call(me_mod, _user(group_budget=100_000, group_rpm=30), _key())
+    assert out.rpm_limit == 30
     assert out.tokens_used == 0
     assert out.token_budget == 100_000
     assert out.tokens_remaining == 100_000

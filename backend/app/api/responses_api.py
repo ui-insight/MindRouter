@@ -305,7 +305,7 @@ async def responses(
     # iteration — too late for a clean 429, and check_rpm increments
     # a Redis counter so it must not run twice).
     try:
-        await service._check_quota(user, api_key)
+        await service._check_quota(user, api_key, model=canonical.model)
     except HTTPException as e:
         return _reshape_http_exception(e)
 
@@ -528,9 +528,11 @@ async def count_input_tokens(
     # tokenizer, so it must respect the same RPM limit as the metered inference
     # endpoints, and reject inputs too large to count cheaply. No token-cost
     # quota is debited here — counting tokens is not billed generation.
+    registry = get_registry()
+    canonical.model, _ = registry.resolve_alias(canonical.model)
     service = InferenceService(db)
     try:
-        await service._check_quota(user, api_key)
+        await service._check_quota(user, api_key, model=canonical.model)
     except HTTPException as e:
         return _reshape_http_exception(e)
 
@@ -545,8 +547,6 @@ async def count_input_tokens(
             413, "Input too large to tokenize", code="input_too_large",
         )
 
-    registry = get_registry()
-    canonical.model, _ = registry.resolve_alias(canonical.model)
     backends = await registry.get_backends_with_model(canonical.model)
     if not backends:
         if await registry.model_is_configured(canonical.model):

@@ -309,15 +309,11 @@ class TestGroupClassificationFix:
         assert 'kwargs.get("group_id")' in block
         assert "user.group_classified = True" in block
 
-    def test_reclassification_resyncs_the_rate_limit(self):
-        """Token budget and scheduler weight are read from the group at request
-        time, but RPM is copied into the user's quota row at creation. Without
-        this the fix is two-thirds applied and the rest is invisible."""
-        src = self._azure_src()
-        i = src.index("user.group_classified = True")
-        block = src[i - 400:i + 600]
-        assert "get_user_quota" in block
-        assert "rpm_limit" in block
+    def test_reclassification_needs_no_rate_limit_resync(self):
+        """The RPM limit is read from the group at request time, like the token
+        budget and scheduler weight, so moving the account is enough. Writing
+        the group's number to the person would pin them to it."""
+        assert "rpm_limit" not in self._azure_src()
 
     def test_default_is_classified_so_nobody_is_reassigned_on_upgrade(self):
         mig = (_APP / "db" / "migrations" / "versions"

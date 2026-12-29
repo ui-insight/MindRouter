@@ -129,7 +129,7 @@ async def create_first_admin(
     )
     # A MindRouter account, not one that exists only through an app (migration 088).
     user.last_direct_login_at = datetime.now(UTC)
-    await crud.create_quota(db, user_id=user.id, rpm_limit=group.rpm_limit)
+    await crud.create_quota(db, user_id=user.id)
 
     full_key, key_hash, key_prefix, key_sha256 = generate_api_key()
     await crud.create_api_key(

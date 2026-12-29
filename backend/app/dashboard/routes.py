@@ -42,7 +42,13 @@ from backend.app.core.quota_budget import (
     budget_source,
     effective_token_budget,
     parse_budget_override,
-    rpm_after_admin_edit,
+)
+from backend.app.core.rpm_limits import (
+    DEFAULT_RPM_KEY,
+    general_rpm,
+    load_rpm_settings,
+    parse_rpm_field,
+    reset_rpm_settings_cache,
 )
 from backend.app.db import crud, chat_crud
 from backend.app.db.models import ApiKeyStatus, BackendEngine, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole
@@ -900,6 +906,10 @@ async def user_dashboard(
     if quota and group_budget > 0:
         usage_percent = min(100, (tokens_used_display / group_budget) * 100)
 
+    # Requests per minute: the general limit, and the models with their own
+    rpm_settings = await load_rpm_settings(db)
+    rpm_limit, _ = general_rpm(user, quota, rpm_settings)
+
     # Key limit info
     max_keys = user.group.max_api_keys if user.group else 16
     active_key_count = await crud.count_user_active_api_keys(db, effective_id)
@@ -931,6 +941,8 @@ async def user_dashboard(
             "quota": quota,
             "tokens_used_display": tokens_used_display,
             "group_budget": group_budget,
+            "rpm_limit": rpm_limit,
+            "model_rpm_limits": rpm_settings.models,
             "usage_percent": usage_percent,
             "pw_error": pw_error,
             "pw_success": pw_success,
@@ -1870,6 +1882,15 @@ async def admin_models(
     from backend.app.core.reasoning import FORWARD_HISTORY_DEFAULT, FORWARD_HISTORY_KEY
     forward_history = bool(await crud.get_config_json(db, FORWARD_HISTORY_KEY, FORWARD_HISTORY_DEFAULT))
 
+    # Requests-per-minute limits, by model. A limit outlives its model's rows
+    # (they go when no server reports the model), so list those apart.
+    rpm_settings = await load_rpm_settings(db)
+    rpm_limits = {name: rpm_settings.for_model(name) for name in grouped_models}
+    listed = {name.casefold() for name in grouped_models}
+    unlisted_rpm_limits = {
+        name: limit for name, limit in sorted(rpm_settings.models.items()) if name.casefold() not in listed
+    }
+
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
         request, "admin/models.html",
@@ -1878,6 +1899,9 @@ async def admin_models(
             "user": user,
             **masq,
             "forward_history": forward_history,
+            "rpm_limits": rpm_limits,
+            "unlisted_rpm_limits": unlisted_rpm_limits,
+            "default_rpm": rpm_settings.default,
             "grouped_models": grouped_models,
             "ollama_backends": ollama_backends,
             "aliases": aliases,
@@ -2196,6 +2220,53 @@ async def reset_model_reasoning_history(
     return RedirectResponse(
         url="/admin/models?success=reset", status_code=302
     )
+
+
+@dashboard_router.post("/admin/models/set-rpm-limit")
+async def set_model_rpm_limit(
+    request: Request,
+    model_name: str = Form(...),
+    rpm_limit: str = Form(""),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Set how many requests per minute each person may send to a model.
+
+    Blank removes the model's limit, so people's group limits apply again.
+    See core/rpm_limits.py for the order the limits are applied in.
+    """
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    try:
+        limit = parse_rpm_field(rpm_limit)
+    except ValueError as e:
+        return RedirectResponse(url="/admin/models?error=" + quote_plus(str(e)), status_code=302)
+
+    if limit is not None:
+        # Removing a limit needs no model: it may be gone from every server.
+        from backend.app.db.models import Model
+        from sqlalchemy import select
+        known = await db.execute(select(Model.id).where(Model.name == model_name).limit(1))
+        if known.scalar_one_or_none() is None:
+            return RedirectResponse(url="/admin/models?error=Model+not+found", status_code=302)
+
+    previous = await crud.set_model_rpm_limit(db, model_name, limit)
+    await crud.log_admin_action(
+        db, user_id=user_id, action="model.set_rpm_limit",
+        entity_type="model", entity_id=model_name,
+        before_value={"rpm_limit": previous}, after_value={"rpm_limit": limit},
+        ip_address=get_client_ip(request),
+    )
+    await db.commit()
+    reset_rpm_settings_cache()
+
+    outcome = "rpm_limit_removed" if limit is None else "rpm_limit_set"
+    return RedirectResponse(url=f"/admin/models?success={outcome}", status_code=302)
 
 
 @dashboard_router.post("/admin/models/toggle-tools")
@@ -3783,10 +3854,47 @@ async def admin_groups(
             "user": user,
             **masq,
             "groups": groups_with_counts,
+            "default_rpm": (await load_rpm_settings(db)).default,
             "success": success,
             "error": error,
         },
     )
+
+
+@dashboard_router.post("/admin/groups/default-rpm")
+async def set_default_rpm(
+    request: Request,
+    default_rpm: str = Form(""),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Set the MindRouter-wide requests-per-minute default, used by every
+    group without a limit of its own."""
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    try:
+        limit = parse_rpm_field(default_rpm, blank_ok=False)
+    except ValueError as e:
+        return RedirectResponse(url="/admin/groups?error=" + quote_plus(str(e)), status_code=302)
+
+    previous = (await load_rpm_settings(db)).default
+    await crud.set_config(
+        db, DEFAULT_RPM_KEY, limit,
+        description="Requests per minute per person for groups without their own limit (0 = no limit)",
+    )
+    await crud.log_admin_action(
+        db, user_id=user_id, action="settings.set_default_rpm", entity_type="config",
+        before_value={"default_rpm": previous}, after_value={"default_rpm": limit},
+        ip_address=get_client_ip(request),
+    )
+    await db.commit()
+    reset_rpm_settings_cache()
+    return RedirectResponse(url="/admin/groups?success=default_rpm", status_code=302)
 
 
 @dashboard_router.post("/admin/groups")
@@ -3796,7 +3904,7 @@ async def create_group(
     display_name: str = Form(...),
     description: Optional[str] = Form(None),
     token_budget: int = Form(100000),
-    rpm_limit: int = Form(30),
+    rpm_limit: str = Form(""),
     scheduler_weight: int = Form(1),
     is_admin: Optional[str] = Form(None),
     is_auditor: Optional[str] = Form(None),
@@ -3814,6 +3922,11 @@ async def create_group(
         return RedirectResponse(url="/dashboard", status_code=302)
 
     try:
+        group_rpm = parse_rpm_field(rpm_limit)
+    except ValueError as e:
+        return RedirectResponse(url="/admin/groups?error=" + quote_plus(str(e)), status_code=302)
+
+    try:
         existing = await crud.get_group_by_name(db, name)
         if existing:
             return RedirectResponse(url="/admin/groups?error=Group+name+already+exists", status_code=302)
@@ -3824,7 +3937,7 @@ async def create_group(
             display_name=display_name,
             description=description if description else None,
             token_budget=token_budget,
-            rpm_limit=rpm_limit,
+            rpm_limit=group_rpm,
             scheduler_weight=scheduler_weight,
             is_admin=(is_admin == "on"),
             is_auditor=(is_auditor == "on"),
@@ -3834,7 +3947,7 @@ async def create_group(
         await crud.log_admin_action(
             db, user_id=user_id, action="group.create",
             entity_type="group", entity_id=name,
-            after_value={"display_name": display_name, "token_budget": token_budget},
+            after_value={"display_name": display_name, "token_budget": token_budget, "rpm_limit": group_rpm},
             ip_address=get_client_ip(request),
         )
         await db.commit()
@@ -3850,7 +3963,7 @@ async def edit_group(
     display_name: str = Form(...),
     description: Optional[str] = Form(None),
     token_budget: int = Form(100000),
-    rpm_limit: int = Form(30),
+    rpm_limit: str = Form(""),
     scheduler_weight: int = Form(1),
     is_admin: Optional[str] = Form(None),
     is_auditor: Optional[str] = Form(None),
@@ -3868,12 +3981,15 @@ async def edit_group(
         return RedirectResponse(url="/dashboard", status_code=302)
 
     try:
+        group_rpm = parse_rpm_field(rpm_limit)
+        previous = await crud.get_group_by_id(db, group_id)
+        previous_rpm = previous.rpm_limit if previous else None
         await crud.update_group(
             db, group_id,
             display_name=display_name,
             description=description if description else None,
             token_budget=token_budget,
-            rpm_limit=rpm_limit,
+            rpm_limit=group_rpm,
             scheduler_weight=scheduler_weight,
             is_admin=(is_admin == "on"),
             is_auditor=(is_auditor == "on"),
@@ -3883,7 +3999,8 @@ async def edit_group(
         await crud.log_admin_action(
             db, user_id=user_id, action="group.edit",
             entity_type="group", entity_id=str(group_id),
-            after_value={"display_name": display_name, "token_budget": token_budget},
+            before_value={"rpm_limit": previous_rpm},
+            after_value={"display_name": display_name, "token_budget": token_budget, "rpm_limit": group_rpm},
             ip_address=get_client_ip(request),
         )
         await db.commit()
@@ -4115,6 +4232,9 @@ async def admin_user_detail(
     monthly_usage = await crud.get_user_monthly_usage(db, user_id)
     groups = await crud.get_all_groups(db)
     recent_ips = await crud.get_user_recent_ips(db, user_id, days=90)
+    rpm_settings = await load_rpm_settings(db)
+    effective_rpm, rpm_source = general_rpm(stats["user"], stats.get("quota"), rpm_settings)
+    inherited_rpm, _ = general_rpm(stats["user"], None, rpm_settings)
 
     masq = await _admin_masquerade_context(request, admin_user, db)
     return templates.TemplateResponse(
@@ -4131,6 +4251,9 @@ async def admin_user_detail(
             # whose override had capped them at 10 tokens.
             "effective_budget": effective_token_budget(stats["user"], stats.get("quota")),
             "budget_source": budget_source(stats["user"], stats.get("quota")),
+            "effective_rpm": effective_rpm,
+            "rpm_source": rpm_source,
+            "inherited_rpm": inherited_rpm,
             "monthly_usage": monthly_usage,
             "groups": groups,
             "recent_ips": recent_ips,
@@ -4149,7 +4272,7 @@ async def edit_user(
     college: Optional[str] = Form(None),
     department: Optional[str] = Form(None),
     intended_use: Optional[str] = Form(None),
-    rpm_limit: Optional[int] = Form(None),
+    rpm_limit_override: Optional[str] = Form(None),
     weight_override: Optional[str] = Form(None),
     token_budget_override: Optional[str] = Form(None),
     db: AsyncSession = Depends(get_async_db),
@@ -4164,9 +4287,11 @@ async def edit_user(
         return RedirectResponse(url="/dashboard", status_code=302)
 
     try:
+        # Blank inherits the group's limit, whichever group that is. Parsed
+        # before anything is changed: a redirect still commits what was.
+        rpm_override = parse_rpm_field(rpm_limit_override)
         target = await crud.get_user_by_id(db, user_id)
         previous_group_id = target.group_id if target else None
-        new_group = await crud.get_group_by_id(db, group_id)
 
         # Update user fields
         await crud.update_user(
@@ -4181,17 +4306,9 @@ async def edit_user(
         # Update quota if provided
         quota = await crud.get_user_quota(db, user_id)
         previous_override = quota.token_budget_override if quota else None
-        previous_rpm = quota.rpm_limit if quota else None
+        previous_rpm = quota.rpm_limit_override if quota else None
         if quota:
-            # The RPM field arrives pre-filled with the current value, so a
-            # group change alone used to keep the old group's RPM.
-            quota.rpm_limit = rpm_after_admin_edit(
-                current_rpm=quota.rpm_limit,
-                previous_group_id=previous_group_id,
-                new_group_id=group_id,
-                new_group_rpm=new_group.rpm_limit if new_group else None,
-                submitted_rpm=rpm_limit,
-            )
+            quota.rpm_limit_override = rpm_override
             quota.weight_override = int(weight_override) if weight_override and weight_override.strip() else None
             # Blank inherits the group budget (NULL), 0 is unlimited, else the
             # budget in tokens. Validated loudly: a bad value redirects with
@@ -4204,12 +4321,12 @@ async def edit_user(
             entity_type="user", entity_id=str(user_id),
             before_value={
                 "group_id": previous_group_id,
-                "rpm_limit": previous_rpm,
+                "rpm_limit_override": previous_rpm,
                 "token_budget_override": previous_override,
             },
             after_value={
                 "group_id": group_id, "full_name": full_name,
-                "rpm_limit": quota.rpm_limit if quota else None,
+                "rpm_limit_override": quota.rpm_limit_override if quota else None,
                 "token_budget_override": quota.token_budget_override if quota else None,
             },
             ip_address=get_client_ip(request),
@@ -4278,7 +4395,7 @@ async def create_local_user(
         # Created in MindRouter by an administrator: a MindRouter account, not
         # one that exists only through an app (bulk-email audiences, migration 088).
         new_user.last_direct_login_at = datetime.now(timezone.utc)
-        await crud.create_quota(db, user_id=new_user.id, rpm_limit=group.rpm_limit)
+        await crud.create_quota(db, user_id=new_user.id)
         await crud.log_admin_action(
             db, user_id=session_user_id, action="user.create",
             entity_type="user", entity_id=str(new_user.id),

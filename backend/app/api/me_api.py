@@ -20,15 +20,15 @@ A long-running client (VandalChat's Deep Research runs, which make a few
 hundred requests over half an hour on the user's own key) has to stay
 inside that user's RPM window without ever tripping it, and inside their
 token budget. Until now the only way to learn either was a 429. This
-endpoint reports the same numbers `_check_quota` enforces, resolved the
-same way: the key's own `rpm_limit` override, else the user's quota row;
-the quota's `token_budget_override`, else the group budget (0 = unlimited).
-It is read-only, costs no tokens, and is available to any inference-scoped
+endpoint reports the same numbers `_check_quota` enforces, resolved by the
+same helpers (core/rpm_limits.py, core/quota_budget.py; 0 = unlimited).
+`rpm_limit` covers every model not listed in `model_rpm_limits`; a listed
+model has its own limit and its own count. It is read-only, costs no tokens, and is available to any inference-scoped
 key for its own identity only.
 """
 
 from datetime import timedelta
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
@@ -36,6 +36,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.auth import authenticate_request
 from backend.app.core.quota_budget import effective_token_budget
+from backend.app.core.rpm_limits import SOURCE_KEY, get_rpm_settings, resolve_rpm
+from backend.app.core.telemetry.registry import get_registry
 from backend.app.db import crud
 from backend.app.db.crud import _ensure_aware
 from backend.app.db.models import ApiKey, User
@@ -50,8 +52,13 @@ class LimitsResponse(BaseModel):
     user_id: int
     username: str
     group: Optional[str] = None
-    # Requests per minute, as enforced (0 = no limit).
+    # Requests per minute, as enforced (0 = no limit), counted together over
+    # every model without a limit of its own.
     rpm_limit: int
+    # Models with their own limit, each counted separately. Aliases of such a
+    # model are listed too and share its count. Empty when the key has its own
+    # limit, which then covers everything.
+    model_rpm_limits: Dict[str, int] = {}
     # Tokens per budget period; 0 = unlimited, exactly as on the group.
     token_budget: int
     tokens_used: int
@@ -73,11 +80,18 @@ async def my_limits(
     await crud.reset_quota_if_needed(db, user.id)
     quota = await crud.get_user_quota(db, user.id)
     budget = effective_token_budget(user, quota)
-    rpm_limit = 0
-    if api_key is not None and api_key.rpm_limit:
-        rpm_limit = int(api_key.rpm_limit)
-    elif quota is not None:
-        rpm_limit = int(quota.rpm_limit or 0)
+    rpm_settings = await get_rpm_settings()
+    general = resolve_rpm(user, quota, api_key, None, rpm_settings)
+    model_limits: Dict[str, int] = {}
+    if general.source != SOURCE_KEY:
+        model_limits = dict(rpm_settings.models)
+        for alias, target in get_registry().get_alias_cache().items():
+            limit = rpm_settings.for_model(target)
+            if limit is not None:
+                model_limits[alias] = limit
+            else:
+                # A retired model's name, now an alias: its old limit is unused.
+                model_limits.pop(alias, None)
     tokens_used = int(quota.tokens_used) if quota is not None else 0
     period_days = int(quota.budget_period_days) if quota is not None else 30
     period_start = _ensure_aware(quota.budget_period_start) if quota is not None else None
@@ -87,7 +101,8 @@ async def my_limits(
         user_id=user.id,
         username=user.username,
         group=getattr(group, "name", None) if group is not None else None,
-        rpm_limit=rpm_limit,
+        rpm_limit=general.limit,
+        model_rpm_limits=model_limits,
         token_budget=int(budget),
         tokens_used=tokens_used,
         tokens_remaining=(max(0, int(budget) - tokens_used) if budget > 0 else None),

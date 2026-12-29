@@ -297,7 +297,7 @@ async def extract(
         fallback = {"requested": name, "reason": unavailable.reason}
 
     # Quota + RPM BEFORE any GPU work, and before PDFs are parsed for DLP.
-    await _check_quota(db, user, api_key)
+    await _check_quota(db, user, api_key, model=target.name)
     backend = get_extract_backend()
     # The audit log keeps the caller's original request (and below, the original
     # answer) under the same policy as LLM requests (AUDIT_LOG_PROMPTS/RESPONSES).

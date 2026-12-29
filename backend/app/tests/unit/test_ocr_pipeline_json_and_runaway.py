@@ -308,6 +308,11 @@ def test_a_service_failure_note_suggests_trying_again(ocr):
     assert "default-ocr" not in note
 
 
+def test_a_usage_limit_note_says_which_limit(ocr):
+    note = ocr.failure_note(ocr.HTTPException(429, "Rate limit exceeded: 2 requests per minute (current: 2)"))
+    assert "usage limit for OCR" in note and note.endswith("2 requests per minute (current: 2)")
+
+
 # --------------------------------------------------------------------------
 # ocr_chunk: the guard in situ — capped, looping completion is collapsed,
 # flagged, budgeted per page, and not retried.

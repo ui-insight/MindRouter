@@ -222,8 +222,19 @@
                         <dt class="col-6">Used:</dt>
                         <dd class="col-6"><span id="token-usage-detail">{{ "{:,}".format(tokens_used_display) }}</span> tokens</dd>
                         <dt class="col-6">RPM Limit:</dt>
-                        <dd class="col-6">{{ quota.rpm_limit }} req/min</dd>
+                        <dd class="col-6">{% if rpm_limit == 0 %}Unlimited{% else %}{{ "{:,}".format(rpm_limit) }} req/min{% endif %}</dd>
                     </dl>
+                    {% if model_rpm_limits %}
+                    <details class="mt-2 small">
+                        <summary>Models with their own RPM limit ({{ model_rpm_limits|length }})</summary>
+                        <p class="text-muted mb-1 mt-1">Counted separately for each of these models. Your RPM limit covers all the others together.</p>
+                        <ul class="list-unstyled mb-0">
+                            {% for name, limit in model_rpm_limits.items()|sort %}
+                            <li class="d-flex justify-content-between gap-2"><code class="text-break">{{ name }}</code><span class="text-nowrap">{% if limit == 0 %}Unlimited{% else %}{{ "{:,}".format(limit) }} req/min{% endif %}</span></li>
+                            {% endfor %}
+                        </ul>
+                    </details>
+                    {% endif %}
                     <hr>
                     <a href="/dashboard/request-quota" class="btn btn-outline-primary btn-sm">
                         <i class="bi bi-arrow-up"></i> Request Quota Increase

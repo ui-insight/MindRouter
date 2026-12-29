@@ -328,7 +328,7 @@ These endpoints accept and return data in the OpenAI API format. Any OpenAI-comp
 | POST | `/v1/systemone` | API Key | **Experimental.** TypeSafe System One wire format (Jev-compatible; TypeSafe's SDK works with `TYPESAFE_BASE_URL` pointed here): one `state` plus a map of typed `noul` / `choice` / `score` questions in, one typed answer with probabilities and confidence per question out; no text generated. `model` picks the engine: a vLLM model scored by one-token letter likelihood, an upstream decision server (e.g. `clef`, `laya`), or `jev-latest` for the admin's default. Optional `images` (up to 4 base64 PNG/JPEG/WebP, Cloudflare Clef's extension) for models that can see. Also served at `/v1/decisions`. Off unless `decisions.enabled`. See [decisions-api.md](decisions-api.md) A model that is not working is answered by its configured fallback (`decisions.fallbacks`); the response names the model that answered. |
 | POST | `/v1/systemone/extract` | API Key | Cloudflare Clairic's System One: Extract wire format: a `state` (text, JSON, up to 4 images or PDF pages) and typed `fields` in; one typed value per field out with `confidence`, `p_null` and character spans. Also served at `/v1/extract`. Off unless `extract.enabled`. DLP: the state, field text and PDF text are scanned under the site policy; for images the extracted values are. See [extract-api.md](extract-api.md) |
 | GET | `/v1/extract/models` | API Key | The extraction models a caller may name and what each accepts (also `/v1/systemone/extract/models`) |
-| GET | `/v1/me/limits` | API Key | The calling key's own rate limit (requests per minute) and token budget, as enforced — so a long-running client can pace itself instead of learning the limits from a 429 |
+| GET | `/v1/me/limits` | API Key | The calling key's own rate limit (`rpm_limit`, requests per minute) and token budget, as enforced — so a long-running client can pace itself instead of learning the limits from a 429. `model_rpm_limits` lists the models that have their own limit (`{name: limit}`, aliases included); each is counted separately, and `rpm_limit` covers all the others together. `0` = no limit |
 | POST | `/v1/images/generations` | API Key | Image generation (FLUX; requires per-account enablement). `background: "transparent"` returns a PNG with the background removed (`has_alpha` in the response says whether it was) |
 | POST | `/v1/images/edits` | API Key | Reference-image edit / img2img (multipart upload). Takes `background` too |
 | POST | `/v1/videos` | API Key | Submit an async video generation job (202 Accepted) |
@@ -1096,8 +1096,8 @@ These endpoints are mounted under `/api/admin/`. Authorization is not uniform:
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/admin/groups` | List all groups with user counts |
-| POST | `/api/admin/groups` | Create a new group |
-| PATCH | `/api/admin/groups/{id}` | Update group defaults (token budget, RPM, etc.) |
+| POST | `/api/admin/groups` | Create a new group. `rpm_limit` may be left out or null: the group then uses the MindRouter-wide default |
+| PATCH | `/api/admin/groups/{id}` | Update group defaults (token budget, RPM, etc.). Changes apply to current members at once. `"rpm_limit": null` puts the group back on the MindRouter-wide default; `0` means no limit |
 | DELETE | `/api/admin/groups/{id}` | Delete a group. Returns 409 `Cannot delete group with active users. Reassign users first.` while any user is still assigned — reassign every member to another group (Admin → Users, filter by the group, edit each user), then delete |
 
 #### API Key Management
@@ -1179,7 +1179,7 @@ The user dashboard includes the following features:
 - **TTS Speed Preference** -- A playback speed slider (0.5--2.0) lets users set their preferred TTS speed. Changes auto-save with a brief confirmation. A "Reset to default" button clears the override to use the admin-configured speed.
 - **Live Token Usage** -- Token usage statistics on the dashboard update in real-time via polling (every 1 second), providing live feedback without page refresh.
 - **Lifetime vs Rolling Usage** -- The dashboard displays two token metrics: **Lifetime Token Usage** (all-time total tokens consumed) and **Current Period Usage** (tokens used in the current rolling budget period). These are distinct -- the lifetime counter never resets, while the period counter resets when the budget period rolls over.
-- **Quota Details** -- The Quota Details card shows the group token budget, tokens used in the current period, and the RPM limit. There is no per-user concurrency limit to display; that field was dropped from the quota table (see [Rate Limiting](#rate-limiting)).
+- **Quota Details** -- The Quota Details card shows the group token budget, tokens used in the current period, the RPM limit in effect, and any models that have their own RPM limit. There is no per-user concurrency limit to display; that field was dropped from the quota table (see [Rate Limiting](#rate-limiting)).
 - **API Key Expiration Warnings** -- API keys nearing expiration (7 days or fewer remaining) display a yellow warning countdown. Expired keys show an "Expired" badge. The "Last Used" column shows when each key was last used for authentication.
 
 ### Admin Dashboard
@@ -1190,13 +1190,13 @@ The admin dashboard has a persistent sidebar with links to all admin pages:
 |------|-----|-------------|
 | Overview | `/admin` | System metrics overview with pending request badges and health alerts |
 | Backends | `/admin/backends` | Backend health, models, enable/disable/drain controls |
-| Models | `/admin/models` | Model catalog with capability overrides, metadata editing, context length configuration (see below) |
+| Models | `/admin/models` | Model catalog with capability overrides, metadata editing, context length configuration, and per-model RPM limits (see below and [Rate Limiting](#rate-limiting)) |
 | Nodes | `/admin/nodes` | GPU node management, sidecar status, take offline/bring online, force drain, active requests |
 | Queue | `/admin/queue` | Live queue monitor -- per-model capacity and per-user completion stats, polled from `GET /api/admin/queue/monitor` |
 | GPU Metrics | `/admin/metrics` | Real-time GPU utilization, memory, temperature, power charts with time range controls |
 | Energy | `/admin/energy` | Server and GPU power history per node and cluster-wide, with CSV/JSON export |
 | Users | `/admin/users` | User accounts, group assignment, quota management, masquerade, account-type filter, Create Local User |
-| Groups | `/admin/groups` | Group management with token budget, RPM, scheduler weight, admin/auditor flags, API key expiry and count limits |
+| Groups | `/admin/groups` | Group management with token budget, RPM (and the MindRouter-wide default RPM), scheduler weight, admin/auditor flags, API key expiry and count limits |
 | API Keys | `/admin/api-keys` | All API keys across users, status filtering, search |
 | Requests | `/admin/requests` | Pending API key, service key, and quota increase requests, approve/deny |
 | Audit Log | `/admin/audit` | Inference request history with filtering and search |
@@ -1212,7 +1212,7 @@ The admin dashboard has a persistent sidebar with links to all admin pages:
 | Blog Posts | `/admin/blog` | Blog/CMS management -- create, edit, publish, delete posts |
 | Email | `/admin/email` | Compose and send announcement email to selected users or groups, with recipient count preview and test send Every send requires an explicit **audience**: *Everyone*, or *Direct MindRouter users only* (people who have signed in to MindRouter itself; accounts that exist only through a registered app such as VandalChat are left out). The same choice applies to a blog post's *Send as Email*. |
 | Data Retention | `/admin/retention` | Retention policies for request, conversation, telemetry (raw readings in the app DB, 5-minute averages in the archive DB), request-image, stored-response, and Conversations-API data; archive statistics; an archive browser; and a **Purge** tab for immediate per-category deletion older than a chosen cutoff (typed `PURGE` confirmation) |
-| Backup & Restore | `/admin/backup` | Export or restore MindRouter configuration (nodes, backends, users, groups, API keys, quotas, models, settings, blog posts). The export is role-scoped since 2.9.9: full admins get a restorable dump including credential material, while read-only auditors get the same configuration with password hashes, API key hashes, and secret settings (SMTP password, provider API keys) nulled. A redacted file is marked in its metadata and is refused by Restore |
+| Backup & Restore | `/admin/backup` | Export or restore MindRouter configuration (nodes, backends, users, groups, API keys, quotas, models, settings, blog posts). A restore adds what is missing and leaves existing entries as they are, so after restoring into a new database check the built-in groups' token budgets and RPM limits: those groups already exist there with their initial values. The export is role-scoped since 2.9.9: full admins get a restorable dump including credential material, while read-only auditors get the same configuration with password hashes, API key hashes, and secret settings (SMTP password, provider API keys) nulled. A redacted file is marked in its metadata and is refused by Restore |
 | Branding | `/admin/branding` | Institution / organization name, logos (navbar / footer / login), favicon, and accessible light/dark accent colors (see [branding.md](branding.md)) |
 | Settings | `/admin/settings` | Site-wide settings: timezone, enforce `num_ctx` override |
 
@@ -1290,7 +1290,7 @@ The same three values drive the `account_type` query filter on `/admin/users` (`
 
 > **The filter is narrower than the badge.** The `account_type=sso` / `account_type=local` SQL filter tests `azure_oid` only, while the badge also accepts a generic `sso_subject`. A non-admin user provisioned through a non-Azure provider (SAML, generic OIDC, Google) therefore renders an **SSO** badge but is returned by `account_type=local`.
 
-Admins can create a local account directly from the user list with the **Create Local User** button, which posts to `POST /admin/users/create` (admin session required; `is_admin`, not auditor). The form takes username, email, password, and group, plus optional full name, college, department, and intended use. The handler rejects a password shorter than 8 characters and a username or email that already exists, provisions the user's quota from the selected group's `rpm_limit`, writes a `user.create` entry to the admin audit log, and redirects to the new user's detail page. Local accounts coexist with SSO accounts -- see [Change Password](#change-password) for how they differ afterward.
+Admins can create a local account directly from the user list with the **Create Local User** button, which posts to `POST /admin/users/create` (admin session required; `is_admin`, not auditor). The form takes username, email, password, and group, plus optional full name, college, department, and intended use. The handler rejects a password shorter than 8 characters and a username or email that already exists, creates the user's quota record (limits are inherited from the selected group), writes a `user.create` entry to the admin audit log, and redirects to the new user's detail page. Local accounts coexist with SSO accounts -- see [Change Password](#change-password) for how they differ afterward.
 
 ### Chat Interface
 
@@ -1325,7 +1325,7 @@ Each group has the following fields:
 | `display_name` | -- | Human-readable name shown in the UI |
 | `description` | `null` | Optional description |
 | `token_budget` | `100000` | Token budget applied to every member of the group. `0` means unlimited |
-| `rpm_limit` | `30` | Requests-per-minute limit, copied into each new member's quota record |
+| `rpm_limit` | `null` | Requests per minute for each member. `null` uses the MindRouter-wide default, `0` means no limit. Read on each request, not copied (see [Rate Limiting](#rate-limiting)) |
 | `scheduler_weight` | `1` | Scheduling priority weight for fair-share scheduling |
 | `is_admin` | `false` | Full admin access -- required for every mutating admin action |
 | `is_auditor` | `false` | Read-only admin access. `is_admin OR is_auditor` is exposed as `Group.has_admin_read` and gates all admin `GET` routes |
@@ -1355,7 +1355,7 @@ These names are only a starting point -- they are ordinary rows, and a deploymen
 
 Seeded groups get `api_key_expiry_days = 45` and `max_api_keys = 8` (the column defaults added by migration `020`); groups created afterwards through the admin UI or API get `max_api_keys = 16` from the model default.
 
-Group settings are editable through the admin UI or API. The per-role environment variables are **deprecated**: nothing reads `DEFAULT_TOKEN_BUDGET_*` or `DEFAULT_RPM_*` any more, and `SCHEDULER_WEIGHT_*` applies only to a user whose group has a scheduler weight of 0.
+A group's RPM may also be left blank, and then it follows the MindRouter-wide default (see [Rate Limiting](#rate-limiting)). Group settings are editable through the admin UI or API and apply to current members at once. The per-role environment variables are **deprecated**: nothing reads `DEFAULT_TOKEN_BUDGET_*` or `DEFAULT_RPM_*` any more, and `SCHEDULER_WEIGHT_*` applies only to a user whose group has a scheduler weight of 0.
 
 > **Per-user weight override:** Admins can override an individual user's scheduler weight via the user detail page (`/admin/users/{id}`). When set, the user's `weight_override` takes precedence over their group's `scheduler_weight`. An empty or null `weight_override` means the user inherits the group default. This allows fine-grained fair-share tuning for specific users without changing group-wide settings.
 
@@ -1383,7 +1383,7 @@ Each user has a quota record holding:
 - **`tokens_used`** -- Tokens consumed in the current rolling period. Incremented on each completed request (prompt + completion tokens).
 - **`lifetime_tokens_used`** -- All-time total, never reset.
 - **`budget_period_start` / `budget_period_days`** -- The rolling window (see below).
-- **`rpm_limit`** -- Maximum requests per minute for this user.
+- **`rpm_limit_override`** -- Optional requests-per-minute limit for this user (null = inherit the group's, or the MindRouter-wide default; `0` = no limit). The older `rpm_limit` column is no longer read.
 - **`weight_override`** -- Optional per-user scheduler weight (null = inherit the group's).
 
 The **token budget itself lives on the group**, not on the quota row: enforcement compares `quota.tokens_used` against `user.group.token_budget`, and a budget of `0` (or no group) means unlimited. There is no per-user concurrency field -- migration `056` dropped `max_concurrent` from `quotas`.
@@ -1396,11 +1396,30 @@ When a quota is exceeded, the request is rejected with HTTP 429.
 
 **RPM limiting is enforced.** It runs inside the same pre-flight check as the token budget (`InferenceService._check_quota`, and the equivalent helper in the voice API), not as middleware -- so it applies to requests that reach an inference or voice endpoint, and endpoints that never call the check are not rate limited.
 
-The limit that applies is the API key's `rpm_limit` when the key sets one, otherwise the user's quota `rpm_limit`. A limit of `0` disables the check. Counting is done in Redis (`check_rpm`) with an `INCR` plus a 60-second `EXPIRE` on a per-user key, so the window is shared across all application workers. Over-limit requests are rejected with **HTTP 429** and the message `Rate limit exceeded: N requests per minute (current: M)`; exceeding the token budget returns **HTTP 429** with `Token quota exceeded`.
+Every limit is per person. The first of these that is set applies:
 
-> **Redis fail-open.** If Redis is unavailable, or the Redis call raises, `check_rpm` returns "allowed" -- RPM limiting silently stops being enforced rather than blocking traffic. Token budget enforcement is unaffected, since it reads from the database.
+1. **API key** -- the key's own `rpm_limit`, for everything that key does.
+2. **Model** -- set at `/admin/models` (open the model's row, *RPM Limit*). It has the final say over the three below, higher or lower, for everyone including admins. Small models can allow far more than the default, large ones far less.
+3. **Person** -- *RPM Limit Override* on the user's admin page.
+4. **Group** -- the group's *RPM Limit* at `/admin/groups`; blank = use the default.
+5. **MindRouter-wide default** -- at the top of `/admin/groups` (60 until changed).
 
-> **Concurrency limiting per user or group does not exist.** Migration `056` dropped `max_concurrent` from `groups`, `quotas`, and `api_keys`, and `backend/app/security/rate_limits.py` is now only a docstring pointing at the Redis implementation. The surviving concurrency controls are per-backend (`backends.max_concurrent`, used by the scheduler) and, for video, a per-user concurrent **job** cap configured at `/admin/video-config`.
+From the second level down, `0` means no limit. Limits are read from these places on each request, never copied, so a change reaches everyone it covers: person and group changes on their next request, model and default changes within 30 seconds.
+
+A model with its own limit is **counted separately**: using it does not use up the person's general limit, and the other way round. All models without one share the person's general limit. Aliases count as the model they point to. A model's limit is stored by name (`app_config` key `rate_limits.model_rpm`), so it survives the model being unloaded or its server being down. The limit is checked once, before a request starts: an answer that is already streaming always completes.
+
+Special cases:
+
+- **Jobs.** Video jobs, 3D jobs and scanned PDFs uploaded in chat have no general RPM limit (jobs in progress are limited instead). A limit on their model, or on the API key, does apply.
+- **Read-aloud and dictation on the chat page** are not counted. The voice API is.
+- **The models MindRouter itself uses to moderate image prompts** are exempt, because the caller does not choose them.
+- **Decision and extraction servers** (`decisions.upstreams`, `extract.upstreams`) are not on the Models page and cannot have their own limit. They count toward the person's general limit.
+
+Counting is done in Redis (`check_rpm`) with an `INCR` plus a 60-second `EXPIRE` on a per-user key (`rpm:user:{id}`, or `rpm:user:{id}:model:{name}`), so the window is shared across all application workers. Over-limit requests are rejected with **HTTP 429** and the message `Rate limit exceeded: N requests per minute (current: M)`, followed by `. This limit applies to the model 'NAME'.` when it is a model's own limit; exceeding the token budget returns **HTTP 429** with `Token quota exceeded`.
+
+> **Without Redis.** If Redis is unavailable, or the Redis call raises, each application worker counts by itself (`RATE_LIMIT_LOCAL_FALLBACK`, on by default), so a person can reach up to the limit times the number of workers. With that setting off, RPM limits are not enforced until Redis returns. Token budget enforcement is unaffected, since it reads from the database.
+
+> **Concurrency limiting per user or group does not exist.** Migration `056` dropped `max_concurrent` from `groups`, `quotas`, and `api_keys`, and `backend/app/security/rate_limits.py` now holds only the per-worker RPM counter used without Redis. The surviving concurrency controls are per-backend (`backends.max_concurrent`, used by the scheduler) and per-user caps on work in progress: video jobs (`/admin/video-config`), 3D jobs (`mesh.max_concurrent_jobs_per_user`) and OCR documents.
 
 ### Quota Increase Requests
 
@@ -1872,7 +1891,7 @@ VandalChat's **Deep Research** is a client of this gateway, not a feature of it:
 | `POST /v1/chat/completions` | planner, auditors, writers, editor, reviewer, topic guard (streaming, JSON-mode prompts) |
 | `POST /v1/embeddings`, `POST /v1/rerank` | choosing which pages to read and which quotes support which section |
 | `POST /v1/search` | every planned query (typically 30–60 per run, up to 20 results each); with `"extra_snippets": true` when the VandalChat admin allows snippet-only sources and asks for extra excerpts |
-| `GET /v1/me/limits` | the caller's `rpm_limit` (and token budget), read once at launch to pace the run |
+| `GET /v1/me/limits` | the caller's `rpm_limit` (and token budget), read once at launch to pace the run. A model the run uses may have its own, lower limit: see `model_rpm_limits` in the same answer |
 
 Page fetching is VandalChat's own (pinned-IP fetcher, robots.txt, public reader APIs such as NCBI E-utilities and Crossref); MindRouter never fetches web pages for it.
 

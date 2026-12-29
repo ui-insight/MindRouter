@@ -122,7 +122,7 @@
                     <li><strong>Fair-Share Scheduling</strong> &mdash; Weighted Deficit Round Robin (WDRR) ensures equitable GPU access across users in different groups with configurable priorities.</li>
                     <li><strong>Cache-Aware Backend Selection</strong>: when a model runs on several backends, long conversations and agent sessions stay on the backend that already holds their prompt in its prefix cache, so each new turn prefills only its new tokens instead of the whole conversation. Load balancing still takes over when that backend is down, full or much busier (an admin setting; see <a href="#cache-aware-routing">Cache-Aware Routing</a>).</li>
                     <li><strong>Multi-Modal Support</strong> &mdash; Text chat, text completion, embeddings, multimodal models, structured JSON outputs, tool calling (function calling), and <a href="#voice">voice (TTS/STT)</a>.</li>
-                    <li><strong>Per-User Quotas</strong> &mdash; Token budgets and requests-per-minute (RPM) rate limits, with defaults inherited from the user's group. RPM enforcement is shared across all workers via Redis.</li>
+                    <li><strong>Per-User Quotas</strong> &mdash; Token budgets and requests-per-minute (RPM) rate limits, inherited from the user's group. A model can have its own RPM limit. RPM enforcement is shared across all workers via Redis.</li>
                     <li><strong>Full Audit Logging</strong> &mdash; Every prompt, response, and token count is recorded for compliance and review.</li>
                     <li><strong>Real-Time GPU Telemetry</strong> &mdash; Per-GPU utilization, memory, temperature, and power metrics via lightweight sidecar agents.</li>
                     <li><strong>Web Dashboards</strong> &mdash; Public status page, user self-service dashboard, admin control panel, and built-in chat interface.</li>
@@ -1252,8 +1252,8 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                     </thead>
                     <tbody>
                         <tr><td>GET</td><td><code>/api/admin/groups</code></td><td>List all groups with user counts</td></tr>
-                        <tr><td>POST</td><td><code>/api/admin/groups</code></td><td>Create a new group with quota defaults</td></tr>
-                        <tr><td>PATCH</td><td><code>/api/admin/groups/{id}</code></td><td>Update group defaults (token budget, RPM, weight, etc.)</td></tr>
+                        <tr><td>POST</td><td><code>/api/admin/groups</code></td><td>Create a new group with quota defaults. Leave out <code>rpm_limit</code> to use the MindRouter-wide default</td></tr>
+                        <tr><td>PATCH</td><td><code>/api/admin/groups/{id}</code></td><td>Update group defaults (token budget, RPM, weight, etc.); current members get the change at once. <code>"rpm_limit": null</code> puts the group back on the MindRouter-wide default</td></tr>
                         <tr><td>DELETE</td><td><code>/api/admin/groups/{id}</code></td><td>Delete a group. Returns 409 <code>Cannot delete group with active users. Reassign users first.</code> while any user is still assigned — reassign every member to another group (Admin &rarr; Users, filter by the group, edit each user) and the delete succeeds</td></tr>
                     </tbody>
                 </table>
@@ -1356,7 +1356,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                     <li><strong>Dark mode toggle</strong> &mdash; saved to browser localStorage, persists across sessions</li>
                     <li><strong>Live token usage</strong> &mdash; usage statistics poll every 1 second for real-time feedback without page refresh</li>
                     <li><strong>Lifetime vs rolling usage</strong> &mdash; displays both <em>Lifetime Token Usage</em> (all-time total, never resets) and <em>Current Period Usage</em> (resets when the budget period rolls over)</li>
-                    <li><strong>Quota details</strong> &mdash; current RPM limit shown in the Quota Details card</li>
+                    <li><strong>Quota details</strong> &mdash; the RPM limit in effect, and any models with their own RPM limit, in the Quota Details card</li>
                     <li><strong>API key expiration warnings</strong> &mdash; keys within 7 days of expiration show a yellow countdown; expired keys display an &ldquo;Expired&rdquo; badge; &ldquo;Last Used&rdquo; column shows last authentication time</li>
                 </ul>
 
@@ -1756,10 +1756,10 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                 </ul>
 
                 <h3>Quota Inheritance &amp; Overrides</h3>
-                <p>When a user is created, their quota defaults are inherited from their group. Admins can override any quota value per-user:</p>
+                <p>Users inherit their limits from their group, and a change to the group reaches its members at once. Admins can override any of them per user:</p>
                 <ul>
                     <li><strong>Token budget</strong> &mdash; inherited from group, overridable per user</li>
-                    <li><strong>RPM limit</strong> &mdash; inherited from group, overridable per user or per API key</li>
+                    <li><strong>RPM limit</strong> &mdash; inherited from group (or the MindRouter-wide default if the group has none), overridable per user; a limit on a model has the final say (see <a href="#rate-limiting">Rate Limiting</a>)</li>
                     <li><strong>Weight override</strong> &mdash; if set, overrides the group's scheduler weight for this user</li>
                 </ul>
 
@@ -1777,9 +1777,9 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                 <p>Each user has a quota record with:</p>
                 <ul>
                     <li><strong>Token budget</strong> &mdash; Total tokens allowed per period. Deducted on each completed request (prompt + completion tokens).</li>
-                    <li><strong>RPM limit</strong> &mdash; Maximum requests per minute. Enforced cluster-wide via Redis (shared across all workers). API key overrides take precedence over the user's quota RPM.</li>
+                    <li><strong>RPM limit</strong> &mdash; Maximum requests per minute. Enforced cluster-wide via Redis (shared across all workers). See <a href="#rate-limiting">Rate Limiting</a> for which limit applies.</li>
                 </ul>
-                <p>When a quota is exceeded, the request is rejected with HTTP 429. Token budget is checked first, then RPM. If Redis is unavailable, RPM enforcement fails open (requests are allowed).</p>
+                <p>When a quota is exceeded, the request is rejected with HTTP 429. Token budget is checked first, then RPM.</p>
 
                 <h3>Rolling Budget Period</h3>
                 <p>Token budgets use <strong>rolling 30-day windows</strong> per user, not calendar months. Usage is tracked continuously and the oldest usage falls off as the window advances.</p>
@@ -2034,8 +2034,20 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                 <p>MindRouter enforces two types of rate limits. Both return HTTP 429 when exceeded &mdash; clients should implement exponential backoff.</p>
                 <ul>
                     <li><strong>Token quota</strong> &mdash; Rolling token budget per user (period defaults to 30 days). When the budget is exhausted, all requests are rejected until the period resets. Configured per group, overridable per user.</li>
-                    <li><strong>Requests per minute (RPM)</strong> &mdash; Enforced cluster-wide via Redis using an atomic INCR + EXPIRE counter over a <strong>fixed</strong> 60-second window (the TTL is set only on the first request of a window, not refreshed per request). The limit is shared across all application workers, so a user configured for 120 RPM gets exactly 120 RPM regardless of which worker handles the request. Configured per group, overridable per user or per API key. If Redis is unavailable, RPM enforcement fails open (requests are allowed).</li>
+                    <li><strong>Requests per minute (RPM)</strong> &mdash; Enforced cluster-wide via Redis using an atomic INCR + EXPIRE counter over a <strong>fixed</strong> 60-second window (the TTL is set only on the first request of a window, not refreshed per request). The limit is shared across all application workers, so a user configured for 120 RPM gets exactly 120 RPM regardless of which worker handles the request. If Redis is unavailable, each worker counts by itself.</li>
                 </ul>
+
+                <h3>Which RPM limit applies</h3>
+                <p>Every limit is per person. The first of these that is set applies:</p>
+                <ol>
+                    <li><strong>API key</strong> &mdash; a limit on the key itself, for everything that key does.</li>
+                    <li><strong>Model</strong> &mdash; set under Admin &rarr; Models (open the model's row). It has the final say over the limits below, higher or lower, for everyone including admins. A small model can allow many more requests than a large one.</li>
+                    <li><strong>Person</strong> &mdash; the RPM override on the user's admin page.</li>
+                    <li><strong>Group</strong> &mdash; set under Admin &rarr; Groups. Blank uses the default.</li>
+                    <li><strong>MindRouter-wide default</strong> &mdash; at the top of Admin &rarr; Groups.</li>
+                </ol>
+                <p>A model with its own limit is counted separately, so using it does not use up your general limit. All other models share your general limit. The limit is checked before a request starts, so an answer that is already streaming always completes. When a model's limit is reached, the error names the model: <code>Rate limit exceeded: 20 requests per minute (current: 20). This limit applies to the model 'NAME'.</code></p>
+                <p>Your limits are on your dashboard, and clients can read them from <code>GET /v1/me/limits</code>: <code>rpm_limit</code> is your general limit and <code>model_rpm_limits</code> lists the models that have their own. <code>0</code> means no limit.</p>
             </section>
 
             <hr>
@@ -2956,8 +2968,8 @@ docker run --rm --gpus all nvidia/cuda:12.2.0-base-ubuntu22.04 nvidia-smi</code>
                 <ul>
                     <li><strong>Inflight streaming token counting</strong> &mdash; Atomically tracks tokens currently being streamed across all workers, enabling accurate real-time throughput metrics.</li>
                     <li><strong>Per-user quota token caching</strong> &mdash; Caches per-user token counters (<code>quota:tokens:{user_id}</code>) for fast atomic increments without hitting the database on every request.</li>
-                    <li><strong>RPM rate limiting</strong> &mdash; Cluster-wide requests-per-minute enforcement via atomic INCR + EXPIRE counters (<code>rpm:user:{user_id}</code>) over a fixed 60-second window. Shared across all workers.</li>
-                    <li><strong>Graceful degradation</strong> &mdash; All features that depend on Redis continue to work without it. Token quota enforcement falls back to database queries, RPM enforcement fails open (requests are allowed), and inflight token counts default to zero. No functionality is lost; only caching and rate limiting benefits are reduced.</li>
+                    <li><strong>RPM rate limiting</strong> &mdash; Cluster-wide requests-per-minute enforcement via atomic INCR + EXPIRE counters (<code>rpm:user:{user_id}</code>, plus <code>:model:{name}</code> for a model with its own limit) over a fixed 60-second window. Shared across all workers.</li>
+                    <li><strong>Graceful degradation</strong> &mdash; All features that depend on Redis continue to work without it. Token quota enforcement falls back to database queries, RPM limits are counted by each worker separately, and inflight token counts default to zero. No functionality is lost; only caching and rate limiting benefits are reduced.</li>
                 </ul>
             </section>
 

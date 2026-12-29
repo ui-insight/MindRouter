@@ -120,8 +120,10 @@ async def chat_completions(
 
     # Handle streaming vs non-streaming
     if canonical.stream:
+        # Check before the 200 goes out: the generator runs too late for a 429.
+        await service._check_quota(user, api_key, model=canonical.model)
         return StreamingResponse(
-            service.stream_chat_completion(canonical, user, api_key, request),
+            service.stream_chat_completion(canonical, user, api_key, request, skip_quota_check=True),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -189,8 +191,10 @@ async def completions(
     )
 
     if canonical.stream:
+        # Check before the 200 goes out: the generator runs too late for a 429.
+        await service._check_quota(user, api_key, model=canonical.model)
         return StreamingResponse(
-            service.stream_chat_completion(canonical, user, api_key, request),
+            service.stream_chat_completion(canonical, user, api_key, request, skip_quota_check=True),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -397,7 +401,7 @@ async def tokenize(
     # endpoints, and reject inputs too large to count cheaply. No token-cost
     # quota is debited here — counting tokens is not billed generation.
     service = InferenceService(db)
-    await service._check_quota(user, api_key)
+    await service._check_quota(user, api_key, model=model)
 
     settings = get_settings()
     max_chars = getattr(settings, "tokenize_max_input_chars", 2_000_000)
@@ -576,7 +580,7 @@ async def ocr(
     # One document = one request against the per-minute limit, and the token
     # quota is checked up front, before any page is converted. (Its chunks
     # skip the per-minute check; admission bounds them instead.)
-    await InferenceService(db)._check_quota(user, api_key)
+    await InferenceService(db)._check_quota(user, api_key, model=model)
 
     # A document can take minutes. End this request's transaction now so it
     # does not hold a pooled connection the whole time (each chunk opens its
@@ -725,7 +729,7 @@ async def ocrmd(
     # See /v1/ocr: one request against the per-minute limit, quota checked
     # up front, and no pooled connection held for the whole document.
     try:
-        await InferenceService(db)._check_quota(user, api_key)
+        await InferenceService(db)._check_quota(user, api_key, model=model)
     except HTTPException as e:
         return PlainTextResponse(str(e.detail), status_code=e.status_code)
     await db.commit()
@@ -1298,6 +1302,8 @@ async def moderations(
     from backend.app.api.voice_api import _check_quota as _shared_quota_check
     from backend.app.api.voice_api import _record_and_complete
 
+    # No model: the judges are the gateway's choice, not the caller's, so a
+    # judge model's own limit does not apply here.
     await _shared_quota_check(db, user, api_key)
 
     from backend.app.services.image_policy import evaluate_prompt

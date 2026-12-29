@@ -33,6 +33,7 @@ from backend.app.core.canonical_schemas import CanonicalModelInfo
 from backend.app.core.latex_normalize import normalize_latex
 from backend.app.core.pathsafe import PathEscapeError, resolve_under
 from backend.app.core.image_formats import DOCUMENT_FORMATS
+from backend.app.core.rpm_limits import enforce_model_rpm, real_model_name
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.core.translators.openai_in import OpenAIInTranslator
 from backend.app.db import crud
@@ -785,6 +786,10 @@ async def chat_upload(
                             )
                             ocr_live_key = first_live_api_key(ocr_api_keys)
                             if ocr_user and ocr_live_key:
+                                # A limit set on the OCR model applies here too.
+                                await enforce_model_rpm(
+                                    ocr_user, ocr_live_key, real_model_name(ocr_config["model"])
+                                )
                                 # Only reads so far: release the pooled
                                 # connection before OCR, which may wait for a
                                 # slot and then run for minutes.

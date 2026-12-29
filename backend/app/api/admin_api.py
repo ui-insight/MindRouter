@@ -31,7 +31,8 @@ from starlette.requests import Request
 from backend.app.api.auth import require_admin, require_admin_or_session, require_admin_read, require_admin_read_or_session
 from backend.app.core.scheduler.policy import get_scheduler
 from backend.app.core.telemetry.registry import get_registry
-from backend.app.core.quota_budget import effective_token_budget, rpm_after_admin_edit
+from backend.app.core.quota_budget import effective_token_budget
+from backend.app.core.rpm_limits import MAX_RPM, general_rpm, load_rpm_settings
 from backend.app.db import crud
 from backend.app.db.models import ApiKeyStatus, BackendEngine, BackendStatus, Group, RequestStatus, User, UserRole
 from backend.app.db.session import get_async_db, get_async_db_context
@@ -1558,12 +1559,7 @@ async def create_user(
     # that exists only through an app (bulk-email audiences, migration 088).
     user.last_direct_login_at = datetime.now(timezone.utc)
 
-    # Create quota with group defaults
-    await crud.create_quota(
-        db,
-        user_id=user.id,
-        rpm_limit=group.rpm_limit,
-    )
+    await crud.create_quota(db, user_id=user.id)
 
     await crud.log_admin_action(
         db,
@@ -1909,6 +1905,7 @@ async def get_user_detail(
     # Per-key token totals
     api_key_ids = [k.id for k in stats["api_keys"]]
     key_token_totals = await crud.get_api_key_token_totals(db, api_key_ids)
+    rpm_limit, rpm_source = general_rpm(user, stats["quota"], await load_rpm_settings(db))
 
     return {
         "user": {
@@ -1939,7 +1936,8 @@ async def get_user_detail(
             "token_budget": effective_token_budget(stats["user"], stats["quota"]),
             "tokens_used": stats["quota"].tokens_used,
             "lifetime_tokens_used": stats["quota"].lifetime_tokens_used,
-            "rpm_limit": stats["quota"].rpm_limit,
+            "rpm_limit": rpm_limit,
+            "rpm_limit_source": rpm_source,
             "weight_override": stats["quota"].weight_override,
         } if stats["quota"] else None,
         "api_keys": [
@@ -1993,7 +1991,6 @@ async def update_user(
         )
 
     # Validate group if changing
-    group = None
     if "group_id" in updates and updates["group_id"] is not None:
         group = await crud.get_group_by_id(db, updates["group_id"])
         if not group:
@@ -2002,26 +1999,8 @@ async def update_user(
                 detail=f"Group with id {updates['group_id']} not found",
             )
 
-    previous_group_id = user.group_id
+    before_value = {"group_id": user.group_id} if "group_id" in updates else None
     updated = await crud.update_user(db, user_id, **updates)
-
-    # RPM is copied into the quota row, not read from the group, so a group
-    # change must carry the new group's RPM with it.
-    before_value = None
-    after_value = dict(updates)
-    if group is not None:
-        quota = await crud.get_user_quota(db, user_id)
-        if quota is not None:
-            new_rpm = rpm_after_admin_edit(
-                current_rpm=quota.rpm_limit,
-                previous_group_id=previous_group_id,
-                new_group_id=group.id,
-                new_group_rpm=group.rpm_limit,
-            )
-            if new_rpm != quota.rpm_limit:
-                before_value = {"group_id": previous_group_id, "rpm_limit": quota.rpm_limit}
-                after_value["rpm_limit"] = new_rpm
-                quota.rpm_limit = new_rpm
 
     await crud.log_admin_action(
         db,
@@ -2030,7 +2009,7 @@ async def update_user(
         entity_type="user",
         entity_id=str(user_id),
         before_value=before_value,
-        after_value=after_value,
+        after_value=updates,
         ip_address=_get_client_ip(http_request),
     )
 
@@ -2046,7 +2025,8 @@ class CreateGroupRequest(BaseModel):
     display_name: str = Field(..., min_length=1, max_length=100)
     description: Optional[str] = None
     token_budget: int = Field(default=100000, ge=0)
-    rpm_limit: int = Field(default=30, ge=1)
+    # Requests per minute: null = the MindRouter-wide default, 0 = no limit.
+    rpm_limit: Optional[int] = Field(None, ge=0, le=MAX_RPM)
     scheduler_weight: int = Field(default=1, ge=1)
     is_admin: bool = False
     is_auditor: bool = False
@@ -2057,7 +2037,8 @@ class UpdateGroupRequest(BaseModel):
     display_name: Optional[str] = None
     description: Optional[str] = None
     token_budget: Optional[int] = Field(None, ge=0)
-    rpm_limit: Optional[int] = Field(None, ge=1)
+    # Leave out to keep it; null = the MindRouter-wide default, 0 = no limit.
+    rpm_limit: Optional[int] = Field(None, ge=0, le=MAX_RPM)
     scheduler_weight: Optional[int] = Field(None, ge=1)
     is_admin: Optional[bool] = None
     is_auditor: Optional[bool] = None
@@ -2071,6 +2052,8 @@ async def list_groups(
     """List all groups with user counts."""
     groups_with_counts = await crud.get_all_groups_with_counts(db)
     return {
+        # What a group whose rpm_limit is null gets.
+        "default_rpm_limit": (await load_rpm_settings(db)).default,
         "groups": [
             {
                 "id": g.id,

@@ -212,7 +212,9 @@ async def test_skip_rpm_check_keeps_the_token_quota_but_skips_the_rpm_counter(mo
     rpm = AsyncMock(return_value=(True, 1))
     monkeypatch.setattr("backend.app.core.redis_client.check_rpm", rpm)
     monkeypatch.setattr(inf.crud, "reset_quota_if_needed", AsyncMock())
-    quota = SimpleNamespace(tokens_used=10, rpm_limit=200)
+    from backend.app.core import rpm_limits
+    monkeypatch.setattr(rpm_limits, "get_rpm_settings", AsyncMock(return_value=rpm_limits.RpmSettings()))
+    quota = SimpleNamespace(tokens_used=10, rpm_limit_override=200)
     monkeypatch.setattr(inf.crud, "get_user_quota", AsyncMock(return_value=quota))
     monkeypatch.setattr(inf, "effective_token_budget", lambda u, q: 100)
     svc = inf.InferenceService.__new__(inf.InferenceService)
@@ -241,7 +243,8 @@ async def test_chat_completion_passes_skip_rpm_check_through(monkeypatch, skip, 
     class _Stop(Exception):
         pass
 
-    async def check(self, user, api_key, check_rpm=True):
+    async def check(self, user, api_key, check_rpm=True, model=None):
+        assert model == "m"
         seen.append(check_rpm)
 
     async def stop(self, *a, **k):
@@ -251,7 +254,7 @@ async def test_chat_completion_passes_skip_rpm_check_through(monkeypatch, skip, 
     monkeypatch.setattr(inf.InferenceService, "_create_request_record", stop)
     svc = inf.InferenceService.__new__(inf.InferenceService)
     with pytest.raises(_Stop):
-        await svc.chat_completion(SimpleNamespace(), SimpleNamespace(id=1), SimpleNamespace(id=2),
+        await svc.chat_completion(SimpleNamespace(model="m"), SimpleNamespace(id=1), SimpleNamespace(id=2),
                                   None, skip_rpm_check=skip)
     assert seen == [expected]
 
@@ -1244,7 +1247,8 @@ def _fake_service(order, quota_error=None):
         def __init__(self, db):
             pass
 
-        async def _check_quota(self, user, api_key, check_rpm=True):
+        async def _check_quota(self, user, api_key, check_rpm=True, model=None):
+            assert model == "dots.MOCR"  # so the model's own RPM limit applies
             order.append(("quota", check_rpm))
             if quota_error is not None:
                 raise quota_error

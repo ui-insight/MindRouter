@@ -406,8 +406,8 @@ All providers share the same semantics (`find_or_create_sso_user()` in
      account" and the server logs `sso_default_group_missing` naming the
      group. Existing users are unaffected; fix the setting (or create the
      group) and the login succeeds on retry.
-   - **Quota is seeded from the group** (`rpm_limit` copied from the group's
-     defaults).
+   - **Limits come from the group** (token budget, RPM and scheduler weight are
+     read from it on each request, so nothing is copied to the account).
 
 > **SSO cannot create your first admin.** Every SSO account is provisioned into
 > a non-admin group chosen at provision time — `*_DEFAULT_GROUP` (default
