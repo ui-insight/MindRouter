@@ -18,7 +18,7 @@ import json
 import time
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
-from backend.app.core.text_stream import Utf8StreamDecoder
+from backend.app.core.text_stream import Utf8StreamDecoder, raise_for_stream_error
 from backend.app.core.canonical_schemas import (
     CanonicalChatRequest,
     CanonicalChatResponse,
@@ -169,6 +169,19 @@ class OllamaOutTranslator:
         }
 
     @staticmethod
+    def _finish_reason(data: Dict[str, Any], tool_calls: Optional[List[Any]]) -> Optional[str]:
+        """OpenAI's reason for the end of an Ollama answer; None if it goes on.
+
+        As in Ollama's own OpenAI endpoint, "length" comes before "tool_calls":
+        an answer that ran into its limit may have an incomplete call.
+        """
+        if data.get("done_reason") == "length":
+            return "length"
+        if tool_calls:
+            return "tool_calls"
+        return "stop" if data.get("done") else None
+
+    @staticmethod
     def translate_chat_response(
         ollama_response: Dict[str, Any],
         request_id: str,
@@ -219,10 +232,6 @@ class OllamaOutTranslator:
                     )
                 )
 
-        finish_reason = "stop" if ollama_response.get("done") else None
-        if tool_calls:
-            finish_reason = "tool_calls"
-
         choice = CanonicalChoice(
             index=0,
             message=CanonicalMessage(
@@ -231,7 +240,7 @@ class OllamaOutTranslator:
                 reasoning=message.get("thinking") or None,
                 tool_calls=tool_calls,
             ),
-            finish_reason=finish_reason,
+            finish_reason=OllamaOutTranslator._finish_reason(ollama_response, tool_calls),
         )
 
         # Extract usage info
@@ -272,6 +281,9 @@ class OllamaOutTranslator:
 
         Yields:
             CanonicalStreamChunk objects
+
+        Raises:
+            BackendStreamError: the server reported an error in the stream
         """
         buffer = ""
         decoder = Utf8StreamDecoder()   # a character split across chunks must not fail the stream
@@ -289,6 +301,7 @@ class OllamaOutTranslator:
 
                 try:
                     data = json.loads(line)
+                    raise_for_stream_error(data)
 
                     message = data.get("message", {})
                     content = message.get("content", "")
@@ -318,7 +331,7 @@ class OllamaOutTranslator:
 
                     finish_reason = None
                     if is_done:
-                        finish_reason = "tool_calls" if tc_deltas else "stop"
+                        finish_reason = OllamaOutTranslator._finish_reason(data, tc_deltas)
 
                     thinking = message.get("thinking", "")
 

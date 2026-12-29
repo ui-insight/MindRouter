@@ -2250,6 +2250,7 @@ document.addEventListener('mr-theme-changed', function(e) {
             const reader = res.body.getReader();
             const decoder = new TextDecoder();
             let buffer = '';
+            let streamError = '';  // kept when the normalized text replaces the answer
 
             while (true) {
                 const { done, value } = await reader.read();
@@ -2271,13 +2272,15 @@ document.addEventListener('mr-theme-changed', function(e) {
                     try {
                         const chunk = JSON.parse(payload);
                         if (chunk.error) {
-                            const msg = typeof chunk.error === 'string' ? chunk.error : JSON.stringify(chunk.error);
-                            appendStreamDelta(`\n\n**Error:** ${msg}`);
+                            const msg = typeof chunk.error === 'string' ? chunk.error
+                                : (chunk.error.message || JSON.stringify(chunk.error));
+                            streamError = `\n\n**Error:** ${msg}`;
+                            appendStreamDelta(streamError);
                             break;
                         }
                         // Server sends normalized content after stream ends
                         if (chunk.normalized_content) {
-                            _streamFullContent = chunk.normalized_content;
+                            _streamFullContent = chunk.normalized_content + streamError;
                             continue;
                         }
                         const delta = chunk.choices?.[0]?.delta;

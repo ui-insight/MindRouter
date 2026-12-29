@@ -405,7 +405,7 @@ async def stream_round(
             except json.JSONDecodeError:
                 continue
 
-            # Inner error frame (backend 4xx before first chunk).
+            # Inner error frame (before the first chunk, or during the answer).
             if "error" in data and "choices" not in data:
                 err = data.get("error") or {}
                 st.pending_error = {

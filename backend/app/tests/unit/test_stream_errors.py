@@ -1,0 +1,270 @@
+############################################################
+#
+# mindrouter - LLM Inference Translator and Load Balancer
+#
+# test_stream_errors.py: errors and length limits that a model server reports
+#
+# Luke Sheneman
+# Research Computing and Data Services (RCDS)
+# Institute for Interdisciplinary Data Sciences (IIDS)
+# University of Idaho
+# sheneman@uidaho.edu
+#
+############################################################
+
+"""What a model server says at the end of an answer must reach the client.
+
+* An error inside a stream that began with 200. The client used to see an
+  answer that just ended, and the request was recorded as completed.
+* An Ollama server's "length". It was reported as a normal "stop".
+
+Requests over HTTP to the real addresses. The model servers are faked at the
+HTTP level, so routing's retries and the reading of the streams are real.
+Login, database, quota, DLP gate and the choice of a server are faked.
+"""
+
+import json
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+
+from backend.app.core.text_stream import BackendStreamError, raise_for_stream_error
+from backend.app.db.models import BackendEngine
+
+VLLM, OLLAMA = BackendEngine.VLLM, BackendEngine.OLLAMA
+DIED = "The model server reported an error: engine died"
+CALL = {"function": {"name": "look", "arguments": {"q": 1}}}
+
+
+def _sse(*events):
+    return "".join(f"data: {e if isinstance(e, str) else json.dumps(e)}\n\n" for e in events)
+
+
+def _chunk(delta, finish=None, **more):
+    return {"id": "x", "object": "chat.completion.chunk", "created": 7, "model": "m",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}], **more}
+
+
+def _lines(*lines):
+    return "".join(json.dumps(line) + "\n" for line in lines)
+
+
+def _line(content="", **more):
+    return {"model": "m", "message": {"role": "assistant", "content": content}, "done": False, **more}
+
+
+def _end(reason="stop", content="", **message):
+    line = {**_line(content), "done": True, "done_reason": reason, "prompt_eval_count": 3, "eval_count": 2}
+    line["message"].update(message)
+    return line
+
+
+VLLM_ERROR = {"error": {"message": "engine died", "type": "InternalServerError", "param": None, "code": 500}}
+SAY = {VLLM: _sse(_chunk({"role": "assistant", "content": ""}), _chunk({"content": "The answer"})),
+       OLLAMA: _lines(_line("The "), _line("answer"))}
+ERROR = {VLLM: _sse(VLLM_ERROR, "[DONE]"), OLLAMA: _lines({"error": "engine died"})}
+GOOD = {VLLM: _sse(_chunk({"role": "assistant", "content": ""}), _chunk({"content": "fine"}, "stop"), "[DONE]"),
+        OLLAMA: _lines(_line("fine"), _end())}
+
+
+@pytest.fixture
+async def world(monkeypatch):
+    from backend.app.api import anthropic_api, ollama_api, responses_api, v1_openai
+    from backend.app.api.auth import authenticate_request
+    from backend.app.db import crud
+    from backend.app.db.session import get_async_db
+    from backend.app.services import inference
+    from backend.app.settings import get_settings
+
+    monkeypatch.setattr(get_settings(), "secret_key", "k3" * 24)  # importing main starts the app
+    from backend.app.main import app
+
+    w = NS(engine=VLLM, answers=[], asked=[], completed=[], failed=[], released=[], charged=[])
+    registry = MagicMock(report_live_success=AsyncMock(), latency_tracker=AsyncMock())
+    registry.resolve_alias.side_effect = lambda m: (m, None)
+
+    async def released(_job, backend_id):
+        w.released.append(backend_id)
+
+    scheduler = MagicMock(on_job_failed=released)
+    monkeypatch.setattr(inference, "get_registry", lambda: registry)
+    monkeypatch.setattr(inference, "get_scheduler", lambda: scheduler)
+    monkeypatch.setattr(crud, "get_config_json", AsyncMock(side_effect=lambda _db, key, default=None: default))
+    monkeypatch.setattr(crud, "create_request", AsyncMock(return_value=NS(
+        id=1, request_uuid="req-1", user_id=1, api_key_id=1)))
+    for name in ("apply_reasoning_history_policy", "apply_reasoning_policy", "apply_sampling_policy"):
+        monkeypatch.setattr(inference, name, AsyncMock())
+
+    async def route(self, _job, _user, _modality=None, exclude_backend_ids=None, max_wait=None):
+        backend_id = 1 + len(exclude_backend_ids or ())
+        return NS(id=backend_id, engine=w.engine, url=f"http://server-{backend_id}"), None
+
+    def answer(request):
+        w.asked.append(request.url.host)
+        body = w.answers.pop(0)
+        return httpx.Response(200, json=body) if isinstance(body, dict) else httpx.Response(200, content=body.encode())
+
+    async def complete_stream(self, _ids, _backend, content, _count, _job, **kw):
+        w.completed.append((content, kw["finish_reason"]))
+
+    async def fail(self, _row, message, request_ids=None):
+        w.failed.append(message)
+
+    async def charge(self, backend_id, _charged):
+        w.charged.append(backend_id)
+
+    for name, value in dict(
+        _check_quota=AsyncMock(), enforce_prompt_dlp=AsyncMock(), _release_request_session=AsyncMock(),
+        _route_request=route, _complete_request=AsyncMock(), _complete_streaming_request=complete_stream,
+        _do_fail_db=fail, _charge_live_failure=charge,
+        _make_inference_client=lambda self, **_kw: httpx.AsyncClient(transport=httpx.MockTransport(answer)),
+    ).items():
+        monkeypatch.setattr(inference.InferenceService, name, value)
+    for module in (v1_openai, ollama_api, anthropic_api, responses_api):
+        monkeypatch.setattr(module, "get_registry", lambda: registry)
+        monkeypatch.setattr(module, "model_availability", AsyncMock(return_value=module.AVAILABLE))
+    monkeypatch.setitem(app.dependency_overrides, authenticate_request, lambda: (NS(id=1), NS(id=1)))
+    monkeypatch.setitem(app.dependency_overrides, get_async_db, lambda: AsyncMock())
+
+    async def ask(path, engine, *answers, stream=True):
+        w.engine, w.answers = engine, list(answers)
+        body = {"model": "m", "stream": stream}
+        if path == "/v1/responses":
+            body.update(input="p", store=False)
+        elif path in ("/v1/completions", "/api/generate"):
+            body.update(prompt="p")
+        else:
+            body.update(messages=[{"role": "user", "content": "p"}], max_tokens=50)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+            r = await client.post(path, json=body)
+        assert r.status_code == 200, r.text
+        if not stream:
+            return r.json()
+        lines = [line.removeprefix("data:").strip() for line in r.text.split("\n")
+                 if line.startswith("data:") or path.startswith("/api/")]
+        return [json.loads(line) for line in lines if line and line != "[DONE]"]
+
+    w.ask = ask
+    return w
+
+
+def _text(events):
+    """The text in a stream, in any of the formats."""
+    out = ""
+    for e in events:
+        if e.get("choices"):
+            choice = e["choices"][0]
+            out += choice.get("text") or choice.get("delta", {}).get("content") or ""
+        elif "done" in e:
+            out += e["response"] if "response" in e else e["message"]["content"]
+        elif e.get("type") == "content_block_delta":
+            out += e["delta"]["text"]
+        elif e.get("type") == "response.output_text.delta":
+            out += e["delta"]
+    return out
+
+
+OPENAI_ERROR = {"error": {"message": DIED, "type": "backend_error", "code": 502}}
+LAST_EVENT = {
+    "/v1/chat/completions": OPENAI_ERROR,
+    "/v1/completions": OPENAI_ERROR,
+    "/v1/messages": {"type": "error", "error": {"type": "api_error", "message": DIED}},
+    "/api/chat": {"error": DIED},
+    "/api/generate": {"error": DIED},
+}
+
+
+@pytest.mark.parametrize("engine", [VLLM, OLLAMA])
+@pytest.mark.parametrize("path", [*LAST_EVENT, "/v1/responses"])
+async def test_an_error_during_the_answer_reaches_the_client(world, path, engine):
+    events = await world.ask(path, engine, SAY[engine] + ERROR[engine])
+    assert _text(events) == "The answer"
+    if path == "/v1/responses":
+        assert (events[-1]["type"], events[-1]["response"]["status"]) == ("response.failed", "failed")
+        assert events[-1]["response"]["error"]["message"] == DIED
+    else:
+        assert events[-1] == LAST_EVENT[path]
+    assert (world.completed, world.failed, world.released) == ([], [DIED], [1])
+    assert world.asked == ["server-1"], "an answer that has begun is not started again"
+
+
+@pytest.mark.parametrize("engine", [VLLM, OLLAMA])
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/api/chat"])
+async def test_an_error_before_the_answer_is_tried_on_another_server(world, path, engine):
+    events = await world.ask(path, engine, ERROR[engine], GOOD[engine])
+    assert _text(events) == "fine" and not any("error" in e for e in events)
+    assert world.asked == ["server-1", "server-2"]
+    assert (world.released, world.charged, world.failed) == ([1], [1], [])
+    assert world.completed == [("fine", "stop")]
+
+
+async def test_a_fault_of_the_request_is_not_tried_again(world):
+    refused = _sse({"error": {"message": "too long", "type": "BadRequestError", "code": 400}}, "[DONE]")
+    [event] = await world.ask("/v1/chat/completions", VLLM, refused)
+    assert event["error"]["code"] == 400 and "too long" in event["error"]["message"]
+    assert (world.asked, world.charged, len(world.failed)) == (["server-1"], [], 1)
+
+    *_, event = await world.ask("/v1/messages", VLLM, SAY[VLLM] + refused)
+    assert event["error"] == {"type": "invalid_request_error", "message": "The model server reported an error: too long"}
+
+
+async def test_anthropic_clients_also_see_an_error_before_the_answer(world):
+    """Such a request looked like an empty answer that ended normally."""
+    events = await world.ask("/v1/messages", VLLM, *[ERROR[VLLM]] * 3)
+    assert [e["type"] for e in events] == ["message_start", "error"]
+
+
+async def test_an_empty_error_field_is_not_an_error(world):
+    body = _sse(_chunk({"content": "fine"}, error=None), _chunk({}, "stop", error=None), "[DONE]")
+    assert _text(await world.ask("/v1/chat/completions", VLLM, body)) == "fine"
+    assert (world.completed, world.failed) == ([("fine", "stop")], [])
+
+
+@pytest.mark.parametrize("error,message,code", [
+    ({"message": "bad", "code": 400}, "bad", 400),
+    ({"message": "bad", "code": 500}, "bad", 502),
+    ({"message": "bad", "code": "context_length_exceeded"}, "bad", 502),
+    ({"kind": "odd"}, '{"kind": "odd"}', 502),
+    ("bad", "bad", 502),
+    ("x" * 5000, "x" * 2000, 502),
+])
+def test_what_an_error_becomes(error, message, code):
+    with pytest.raises(BackendStreamError) as e:
+        raise_for_stream_error({"error": error})
+    assert (str(e.value), e.value.status_code) == (f"The model server reported an error: {message}", code)
+
+
+# -- an Ollama server's "length" ----------------------------------------------
+
+@pytest.mark.parametrize("path,stream,read,want", [
+    ("/v1/chat/completions", True, lambda r: r[-1]["choices"][0]["finish_reason"], "length"),
+    ("/v1/chat/completions", False, lambda r: r["choices"][0]["finish_reason"], "length"),
+    ("/v1/completions", True, lambda r: r[-1]["choices"][0]["finish_reason"], "length"),
+    ("/v1/completions", False, lambda r: r["choices"][0]["finish_reason"], "length"),
+    ("/v1/messages", True, lambda r: r[-2]["delta"]["stop_reason"], "max_tokens"),
+    ("/v1/messages", False, lambda r: r["stop_reason"], "max_tokens"),
+    ("/v1/responses", True, lambda r: r[-1]["response"]["incomplete_details"], {"reason": "max_output_tokens"}),
+    ("/v1/responses", False, lambda r: r["incomplete_details"], {"reason": "max_output_tokens"}),
+    ("/api/chat", True, lambda r: r[-1]["done_reason"], "length"),
+    ("/api/generate", False, lambda r: r["done_reason"], "length"),
+])
+async def test_a_cut_off_answer_says_so(world, path, stream, read, want):
+    answer = _lines(_line("The "), _end("length")) if stream else _end("length", "The ")
+    assert read(await world.ask(path, OLLAMA, answer, stream=stream)) == want
+    if stream:
+        assert world.completed == [("The ", "length")]
+
+
+@pytest.mark.parametrize("end,want", [
+    (_end("stop", "a"), "stop"),
+    (_end("load", "a"), "stop"),                        # not a reason OpenAI's clients know
+    ({**_line("a"), "done": True}, "stop"),             # older servers give no reason
+    (_end("stop", tool_calls=[CALL]), "tool_calls"),
+    (_end("length", tool_calls=[CALL]), "length"),      # the call may be incomplete
+])
+@pytest.mark.parametrize("stream", [True, False])
+async def test_the_other_reasons(world, end, want, stream):
+    r = await world.ask("/v1/chat/completions", OLLAMA, _lines(end) if stream else end, stream=stream)
+    assert (r[-1] if stream else r)["choices"][0]["finish_reason"] == want

@@ -48,7 +48,7 @@ from backend.app.core.canonical_schemas import (
 from backend.app.core.scheduler.policy import get_scheduler
 from backend.app.core.scheduler.queue import Job, JobModality
 from backend.app.core.stream_coalesce import StreamCoalescer
-from backend.app.core.text_stream import Utf8StreamDecoder
+from backend.app.core.text_stream import BackendStreamError, Utf8StreamDecoder, raise_for_stream_error
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.core.translators import DiffusionOutTranslator, OllamaOutTranslator, VLLMOutTranslator
 from backend.app.core.translators.text_completion_out import chat_to_text_completion
@@ -2957,17 +2957,37 @@ class InferenceService:
             first_chunk_received = False
 
             try:
-                async for chunk in getattr(self, proxy_fn)(request, backend):
-                    if not first_chunk_received:
-                        first_chunk_received = True
-                        ttft_ms = (time.monotonic() - start_time) * 1000
-                        await self._registry.report_live_success(backend.id)
-                        await self._latency_tracker.record_ttft(backend.id, ttft_ms)
-                        span.set_attribute("mindrouter.backend_id", backend.id)
-                        span.set_attribute("mindrouter.ttft_ms", ttft_ms)
-                        span.set_attribute("mindrouter.attempt", attempt + 1)
+                try:
+                    async for chunk in getattr(self, proxy_fn)(request, backend):
+                        if not first_chunk_received:
+                            first_chunk_received = True
+                            ttft_ms = (time.monotonic() - start_time) * 1000
+                            await self._registry.report_live_success(backend.id)
+                            await self._latency_tracker.record_ttft(backend.id, ttft_ms)
+                            span.set_attribute("mindrouter.backend_id", backend.id)
+                            span.set_attribute("mindrouter.ttft_ms", ttft_ms)
+                            span.set_attribute("mindrouter.attempt", attempt + 1)
 
-                    yield chunk, backend
+                        yield chunk, backend
+                except BackendStreamError as e:
+                    if first_chunk_received:
+                        logger.warning(
+                            "stream_backend_error_event",
+                            backend_id=backend.id,
+                            status=e.status_code,
+                            error=str(e),
+                        )
+                        # The callers end the stream with this error.
+                        raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+                    # Nothing was sent yet: the same as an answer with this
+                    # status, so it is retried or passed on below.
+                    raise httpx.HTTPStatusError(
+                        str(e),
+                        request=httpx.Request("POST", backend.url),
+                        response=httpx.Response(
+                            e.status_code, json={"error": {"message": str(e)}},
+                        ),
+                    ) from e
 
                 # Stream completed successfully — record total latency
                 total_ms = (time.monotonic() - start_time) * 1000
@@ -3637,6 +3657,7 @@ class InferenceService:
                             data = json.loads(data_str)
                         except json.JSONDecodeError:
                             continue
+                        raise_for_stream_error(data)
                         last["model"] = data.get("model") or last["model"]
                         if data.get("usage"):
                             last["prompt_eval_count"] = data["usage"].get("prompt_tokens", 0)
@@ -3651,9 +3672,11 @@ class InferenceService:
                     else:
                         # Native Ollama format
                         try:
-                            yield json.loads(line)
+                            data = json.loads(line)
                         except json.JSONDecodeError:
                             continue
+                        raise_for_stream_error(data)
+                        yield data
 
             # vLLM finished its answer, but the connection closed before [DONE].
             if last["done_reason"]:

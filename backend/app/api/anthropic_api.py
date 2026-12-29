@@ -16,7 +16,7 @@
 
 import json
 import uuid
-from typing import AsyncIterator, Tuple
+from typing import Any, AsyncIterator, Dict, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -175,6 +175,18 @@ def _dlp_blocked(e: DlpBlockedError) -> JSONResponse:
     )
 
 
+def _stream_error(error: Dict[str, Any]) -> Dict[str, Any]:
+    """The error event of our own chat stream, as Anthropic's clients read it."""
+    code = error.get("code") or 502
+    if code == 429:
+        kind = "rate_limit_error"
+    elif code == 503:
+        kind = "overloaded_error"
+    else:
+        kind = "invalid_request_error" if 400 <= code < 500 else "api_error"
+    return {"type": "error", "error": {"type": kind, "message": error.get("message") or "backend error"}}
+
+
 async def _stream_anthropic_events(
     openai_stream: AsyncIterator[bytes],
     request_id: str,
@@ -217,7 +229,7 @@ async def _stream_anthropic_events(
     tool_arg_buffers: dict = {}
 
     async for chunk_bytes in openai_stream:
-        # After emitting message_stop, keep consuming the inner stream
+        # After message_stop or an error, keep consuming the inner stream
         # so that stream_chat_completion() can run its cleanup code
         # (_complete_streaming_request). Without this, the inner generator
         # is abandoned and backend capacity is never released.
@@ -241,6 +253,13 @@ async def _stream_anthropic_events(
                 data = json.loads(data_str)
             except json.JSONDecodeError:
                 continue
+
+            # The request failed, before or during the answer. Anthropic's
+            # streams end with this event then, without a message_stop.
+            if data.get("error"):
+                yield fmt("error", _stream_error(data["error"]))
+                finished = True
+                break
 
             # Extract delta content from OpenAI chunk
             choices = data.get("choices", [])

@@ -694,7 +694,7 @@ docker compose -f docker-compose.prod.yml ps
 
 The schema command exits with status 0 when the database matches the new image, 1 when migrations are still pending (or there is no schema), 5 when a newer release migrated the database, and 6 when it cannot reach the database. The app runs the same check at startup and logs `schema_current`, or an error (`schema_behind`, `schema_missing`, `schema_ahead`) that names the revisions and the fix; `/readyz` reports it as `"schema": false`.
 
-Read the release notes before upgrading, and see [Upgrading an install from before 2.9.141](#upgrading-an-install-from-before-29141), [before 2.9.140](#upgrading-an-install-from-before-29140), [before 2.9.139](#upgrading-an-install-from-before-29139), [before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
+Read the release notes before upgrading, and see [Upgrading an install from before 2.9.142](#upgrading-an-install-from-before-29142), [before 2.9.141](#upgrading-an-install-from-before-29141), [before 2.9.140](#upgrading-an-install-from-before-29140), [before 2.9.139](#upgrading-an-install-from-before-29139), [before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
 
 Going back to a version before 2.9.139 needs a step first: see [Upgrading an install from before 2.9.139](#upgrading-an-install-from-before-29139), or [before 2.9.138](#upgrading-an-install-from-before-29138) when going back that far.
 
@@ -782,6 +782,13 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 ```
 
 **Going back.** MariaDB cannot run an upgraded data directory on an older version, so going back means restoring the backup from step 1 into an empty data directory. Leave the upgraded one where it is: set `MARIADB_IMAGE_TAG` to the old version and `MARIADB_HOST_PATH` (and `ARCHIVE_DB_HOST_PATH`) to new, empty directories in `.env`, start the databases, restore the dumps as in Backup and Restore, then start the app.
+
+## Upgrading an install from before 2.9.142
+
+[Update Application](#update-application) works unchanged; there is no schema change, and nothing to set. Two things that were hidden now show, so programs and the request log can look different:
+
+- **Errors that a model server reports in the middle of a streamed answer** reach the client, and the request is recorded as failed. Before, the answer just ended and the request counted as completed. A rise in failed requests after the update can therefore be errors that were there before. As with other failed requests, the partial answer is not stored or charged.
+- **Answers that an Ollama server cut off at the token limit** have `finish_reason` `length` (`max_tokens` on `/v1/messages`, `incomplete` on `/v1/responses`) instead of a normal stop.
 
 ## Upgrading an install from before 2.9.141
 

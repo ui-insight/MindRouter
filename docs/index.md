@@ -1679,7 +1679,9 @@ MindRouter automatically retries failed inference requests with intelligent back
 - **Backend diversity:** Each retry attempt selects a different backend when one is available, avoiding a backend that just failed.
 - **Streaming constraint:** Streaming requests can only retry **before** the first chunk is sent to the client. Once streaming has begun, a failure is terminal because partial data has already been delivered.
 
-> **Mid-stream errors:** If a backend fails after streaming has begun (first SSE chunk already sent), the connection is terminated immediately. No `[DONE]` signal or error event is sent — the SSE stream simply ends, and the client must handle the incomplete response.
+> **Mid-stream errors:** Once streaming has begun (first chunk already sent), a failed request cannot be retried, and it is recorded as failed. What the client sees depends on the failure:
+> - **The model server reports an error in its stream:** the client gets it as the last event, in the format of its API: `{"error": {...}}` and then `[DONE]` (`/v1/chat/completions`, `/v1/completions`), an `error` event (`/v1/messages`), `response.failed` (`/v1/responses`), or a line `{"error": "..."}` (`/api/chat`, `/api/generate`). Before 2.9.142 the answer just ended as if it were complete.
+> - **The connection to the model server breaks or times out:** the stream simply ends, without `[DONE]` or an error event, and the client must handle the incomplete response.
 
 ### Circuit Breaker
 
@@ -1746,6 +1748,7 @@ The canonical internal representation (`backend/app/core/canonical_schemas.py`) 
 | User ID | `user` | -- | `metadata.user_id` | `user` |
 | Structured output | `response_format` | `format` | `output_config` | `response_format` |
 | Stream format | SSE (`data: {...}`) | NDJSON | SSE (Anthropic events) | `CanonicalStreamChunk` |
+| Answer cut off at the token limit | `finish_reason: "length"` | `done_reason: "length"` | `stop_reason: "max_tokens"` | `finish_reason = "length"` |
 
 ### Translators
 

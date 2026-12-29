@@ -13,7 +13,7 @@
 #
 ############################################################
 
-"""Incremental UTF-8 decoding for streamed responses.
+"""Reading a model server's stream: incremental UTF-8 decoding, and errors.
 
 A backend's stream arrives as arbitrary byte chunks. A character that takes
 more than one byte (an emoji, a dash, any non-Latin text) can be cut in two by
@@ -26,10 +26,43 @@ under a 4,096-byte boundary).
 chunk, so text comes out whole. Bytes that are not valid UTF-8 at all become
 U+FFFD instead of ending the stream: one bad byte from a model is not worth a
 failed request.
+
+``raise_for_stream_error`` finds an error that a server reports inside a
+stream. The status was already sent as 200 by then, so nothing else shows it.
 """
 
 import codecs
-from typing import Union
+import json
+from typing import Any, Dict, Union
+
+
+class BackendStreamError(Exception):
+    """A model server reported an error inside a stream it had answered with 200."""
+
+    def __init__(self, message: str, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def raise_for_stream_error(data: Dict[str, Any]) -> None:
+    """Raise BackendStreamError if this event of a stream is an error.
+
+    vLLM sends ``{"error": {"message": ..., "type": ..., "code": 500}}``,
+    Ollama ``{"error": "..."}``. A 4xx code is kept, because the request is at
+    fault then; anything else becomes 502.
+    """
+    error = data.get("error")
+    if not error:
+        return
+    code = None
+    message = error
+    if isinstance(error, dict):
+        code = error.get("code")
+        message = error.get("message") or json.dumps(error)
+    raise BackendStreamError(
+        f"The model server reported an error: {str(message)[:2000]}",
+        code if isinstance(code, int) and 400 <= code < 500 else 502,
+    )
 
 
 class Utf8StreamDecoder:

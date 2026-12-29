@@ -21,7 +21,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 import orjson
 import structlog
 
-from backend.app.core.text_stream import Utf8StreamDecoder
+from backend.app.core.text_stream import Utf8StreamDecoder, raise_for_stream_error
 from backend.app.core.canonical_schemas import (
     CanonicalChatRequest,
     CanonicalChatResponse,
@@ -490,6 +490,9 @@ class VLLMOutTranslator:
             ``CanonicalStreamChunk.model_dump(exclude_none=True, by_alias=True)``
             (None keys omitted, ``reasoning`` emitted as ``reasoning_content``)
             — the hot path skips per-chunk Pydantic model construction.
+
+        Raises:
+            BackendStreamError: the server reported an error in the stream
         """
         buffer = ""
         # State for extracting <think> tags from streaming content when
@@ -532,6 +535,7 @@ class VLLMOutTranslator:
                             data = orjson.loads(data_str)
                         except orjson.JSONDecodeError:
                             continue
+                        raise_for_stream_error(data)
 
                         choices = []
                         for choice_data in data.get("choices", []):
