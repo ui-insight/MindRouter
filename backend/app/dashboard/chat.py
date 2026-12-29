@@ -29,11 +29,12 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.core.canonical_schemas import CanonicalModelInfo
+from backend.app.core.canonical_schemas import CanonicalModelInfo, MessageRole
 from backend.app.core.latex_normalize import normalize_latex
 from backend.app.core.pathsafe import PathEscapeError, resolve_under
 from backend.app.core.image_formats import DOCUMENT_FORMATS
 from backend.app.core.rpm_limits import enforce_rpm, real_model_name
+from backend.app.core.sanitize import sanitize_html
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.core.translators.openai_in import OpenAIInTranslator
 from backend.app.db import crud
@@ -44,6 +45,7 @@ from backend.app.db.session import get_async_db, get_async_db_context
 from backend.app.dashboard.routes import get_effective_user_id, get_session_user_id, get_masquerade_user_id
 from backend.app.logging_config import get_logger
 from backend.app.services import speech
+from backend.app.services.dlp_enforcement import DlpBlockedError
 from backend.app.services.inference import InferenceService
 from backend.app.core.client_ip import get_client_ip
 from backend.app.services.web_search import brave_web_search, format_search_results
@@ -401,7 +403,7 @@ async def chat_page(
     notice = {
         "enabled": await crud.get_config_json(db, "chat.notice_enabled", False),
         "title": await crud.get_config_json(db, "chat.notice_title", "") or "",
-        "html": await crud.get_config_json(db, "chat.notice_html", "") or "",
+        "html": sanitize_html(await crud.get_config_json(db, "chat.notice_html", "")),
         "link_url": await crud.get_config_json(db, "chat.notice_link_url", "") or "",
         "link_text": await crud.get_config_json(db, "chat.notice_link_text", "") or "",
         "show_once": await crud.get_config_json(db, "chat.notice_show_once", True),
@@ -1086,7 +1088,8 @@ async def chat_completions(
                     return JSONResponse({"error": msg}, status_code=413)
 
     # Auto-title conversation from first user message
-    if conv.title == "New Chat" and content:
+    titled = conv.title == "New Chat" and bool(content)
+    if titled:
         title = content[:60] + ("..." if len(content) > 60 else "")
         conv.title = title
         await db.flush()
@@ -1151,29 +1154,6 @@ async def chat_completions(
                 m["content"] = m["content"] + "\n\n" + system_prompt
                 break
 
-    # Web search: if enabled, search and inject results into system message
-    if body.get("web_search") and content:
-        try:
-            settings = get_settings()
-            from backend.app.db.models import WebSearchSource
-
-            search_results = await brave_web_search(
-                content,
-                num_results=settings.brave_search_max_results,
-                source=WebSearchSource.CHAT_UI.value,
-                user_id=getattr(user, "id", None),
-                api_key_id=getattr(api_key, "id", None),
-                client_ip=get_client_ip(request),
-            )
-            search_context = format_search_results(search_results)
-            if search_context:
-                for m in api_messages:
-                    if m.get("role") == "system":
-                        m["content"] = m["content"] + "\n\n" + search_context
-                        break
-        except Exception:
-            logger.warning("Web search injection failed, proceeding without", exc_info=True)
-
     # Read admin-configured generation parameters
     cfg_max_tokens = await crud.get_config_json(db, "chat.max_tokens", 16384)
     cfg_temperature = await crud.get_config_json(db, "chat.temperature", None)
@@ -1202,6 +1182,50 @@ async def chat_completions(
         canonical = OpenAIInTranslator.translate_chat_request(request_data)
     except Exception as e:
         return JSONResponse({"error": f"Invalid request: {e}"}, status_code=400)
+
+    # Inline DLP prompt gate (no-op unless blocking or redacting is on). Before
+    # the web search, which sends the question to an outside service.
+    try:
+        await service.enforce_prompt_dlp(
+            canonical, user, api_key, request, endpoint="/chat/api/completions"
+        )
+    except DlpBlockedError as e:
+        # Every turn sends the whole conversation, so a blocked message left in
+        # it would block all the later ones.
+        await chat_crud.delete_message(db, user_msg.id)
+        if titled:
+            conv.title = "New Chat"
+        await db.commit()
+        return JSONResponse(
+            {
+                "error": f"{e.client_message()} The message was removed from this "
+                "conversation. If the next one is blocked too, start a new chat."
+            },
+            status_code=422,
+        )
+
+    # Web search: if enabled, search and inject results into system message
+    if body.get("web_search") and content:
+        try:
+            settings = get_settings()
+            from backend.app.db.models import WebSearchSource
+
+            search_results = await brave_web_search(
+                service.redact_for_search(content),
+                num_results=settings.brave_search_max_results,
+                source=WebSearchSource.CHAT_UI.value,
+                user_id=getattr(user, "id", None),
+                api_key_id=getattr(api_key, "id", None),
+                client_ip=get_client_ip(request),
+            )
+            search_context = format_search_results(search_results)
+            if search_context:
+                for m in canonical.messages:
+                    if m.role == MessageRole.SYSTEM:
+                        m.content = f"{m.content}\n\n{search_context}"
+                        break
+        except Exception:
+            logger.warning("Web search injection failed, proceeding without", exc_info=True)
 
     if canonical.stream:
         # We need to capture the full response to save as assistant message
@@ -1298,6 +1322,8 @@ async def chat_completions(
                 await db.commit()
 
             return JSONResponse(result)
+        except DlpBlockedError as e:  # the answer, not the question
+            return JSONResponse({"error": e.client_message()}, status_code=422)
         except HTTPException as e:
             detail = e.detail if isinstance(e.detail, str) else json.dumps(e.detail)
             return JSONResponse({"error": detail}, status_code=e.status_code)

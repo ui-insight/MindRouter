@@ -19,7 +19,7 @@ import uuid
 from typing import AsyncIterator, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.model_availability import (
@@ -35,6 +35,7 @@ from backend.app.core.translators.anthropic_in import AnthropicInTranslator
 from backend.app.db.models import ApiKey, User
 from backend.app.db.session import get_async_db
 from backend.app.logging_config import bind_request_context, get_logger
+from backend.app.services.dlp_enforcement import DlpBlockedError
 from backend.app.services.inference import InferenceService
 
 logger = get_logger(__name__)
@@ -102,8 +103,6 @@ async def messages(
             raw_model=body.get("model"),
             availability=_availability,
         )
-        from fastapi.responses import JSONResponse
-
         _unavailable = _availability == UNAVAILABLE
         return JSONResponse(
             status_code=(
@@ -124,6 +123,16 @@ async def messages(
     # Create inference service
     service = InferenceService(db)
 
+    # Inline DLP prompt gate (before the stream branch so a block returns a
+    # clean 422 rather than a broken SSE stream). No-op unless blocking or
+    # redacting is on.
+    try:
+        await service.enforce_prompt_dlp(
+            canonical, user, api_key, request, endpoint="/v1/messages"
+        )
+    except DlpBlockedError as e:
+        return _dlp_blocked(e)
+
     # Handle streaming vs non-streaming
     if canonical.stream:
         # Check before the 200 goes out: the generator runs too late for a 429.
@@ -142,8 +151,28 @@ async def messages(
             },
         )
     else:
-        response = await service.chat_completion(canonical, user, api_key, request)
+        try:
+            response = await service.chat_completion(canonical, user, api_key, request)
+        except DlpBlockedError as e:
+            return _dlp_blocked(e)
         return AnthropicInTranslator.format_response(response, model)
+
+
+def _dlp_blocked(e: DlpBlockedError) -> JSONResponse:
+    """The answer to a blocked request, in the shape Anthropic's clients read."""
+    return JSONResponse(
+        status_code=422,
+        content={
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": e.client_message(),
+                "code": "dlp_blocked",
+                "severity": e.severity,
+                "categories": e.categories,
+            },
+        },
+    )
 
 
 async def _stream_anthropic_events(

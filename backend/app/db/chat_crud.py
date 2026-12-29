@@ -210,6 +210,19 @@ async def create_message(
     return msg
 
 
+async def delete_message(db: AsyncSession, message_id: int) -> None:
+    """Delete one message, its attachments and their files."""
+    result = await db.execute(
+        select(ChatAttachment).where(ChatAttachment.message_id == message_id)
+    )
+    attachments = list(result.scalars().all())
+    await db.execute(delete(ChatAttachment).where(ChatAttachment.message_id == message_id))
+    await db.execute(delete(ChatMessage).where(ChatMessage.id == message_id))
+    await db.flush()
+    for att in attachments:
+        _remove_attachment_files(att)
+
+
 async def get_conversation_messages(
     db: AsyncSession,
     conversation_id: int,

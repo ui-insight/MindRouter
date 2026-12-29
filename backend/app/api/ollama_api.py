@@ -163,9 +163,7 @@ async def ollama_generate(
 
     service = InferenceService(db)
 
-    # Inline DLP prompt gate (no-op unless blocking is on). Matches /api/chat:
-    # without it, /api/generate dispatches the prompt to the backend with no
-    # block/redact, bypassing the inline DLP enforcement path.
+    # Inline DLP prompt gate (no-op unless blocking or redacting is on).
     await service.enforce_prompt_dlp(
         chat_canonical, user, api_key, request, endpoint="/api/generate"
     )
@@ -296,9 +294,7 @@ async def ollama_embeddings(
 
     service = InferenceService(db)
 
-    # Inline DLP prompt gate (no-op unless blocking is on). Matches /api/chat:
-    # without it, /api/embeddings dispatches the input to the backend with no
-    # block/redact, bypassing the inline DLP enforcement path.
+    # Inline DLP prompt gate (no-op unless blocking or redacting is on).
     await service.enforce_prompt_dlp(
         canonical, user, api_key, request, endpoint="/api/embeddings"
     )

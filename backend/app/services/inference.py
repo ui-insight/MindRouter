@@ -925,10 +925,15 @@ class InferenceService:
                 messages = [m.model_dump() if hasattr(m, "model_dump") else m for m in raw]
             except Exception:
                 messages = None
-        prompt = getattr(request, "prompt", None)
-        if prompt is not None and not isinstance(prompt, str):
-            prompt = str(prompt)
-        return extract_scannable_text(messages=messages, prompt=prompt)
+        texts = []
+        # `input` is the text of an embedding request. Both may be a list.
+        for name in ("prompt", "input"):
+            value = getattr(request, name, None)
+            if value:
+                texts += value if isinstance(value, list) else [value]
+        return extract_scannable_text(
+            messages=messages, prompt="\n".join(str(t) for t in texts) or None
+        )
 
     async def enforce_prompt_dlp(
         self,
@@ -989,20 +994,39 @@ class InferenceService:
                 ),
             )
             await self.db.commit()
-            from backend.app.services.dlp_worker import enqueue_for_dlp
-            await enqueue_for_dlp(db_request.id)
+            from backend.app.services.dlp_worker import enqueue_for_dlp, enqueue_text_for_dlp
+            original = self._unstored_text(request)
+            if original:
+                await enqueue_text_for_dlp(db_request.id, original)
+            else:
+                await enqueue_for_dlp(db_request.id)
         except Exception:
             logger.warning("dlp_block_audit_failed", request_id=getattr(db_request, "id", None))
         raise blocked
+
+    def redact_for_search(self, text: str) -> str:
+        """``text`` without what enforce_prompt_dlp found, for a web search that
+        runs before the request itself is redacted and sent."""
+        from backend.app.services.dlp_enforcement import redact_text
+
+        return redact_text(text, self._pending_prompt_redactions)
+
+    @classmethod
+    def _unstored_text(cls, request: Any) -> Optional[str]:
+        """The text of an embedding request, None for any other. The alert
+        worker reads the stored request, and this text is never stored, so it
+        has to be handed over (it stays in memory)."""
+        return cls._dlp_scan_text(request) if getattr(request, "input", None) else None
 
     @staticmethod
     def _apply_prompt_redactions(request: Any, redactions: list) -> None:
         """Redact offending values in the OUTBOUND canonical request in place.
 
         Walks message contents (str or multimodal text parts), an earlier
-        turn's reasoning (scanned too, and forwarded when the policy keeps it)
-        and the raw prompt. The audit record is built from the original before
-        this runs, so only what is dispatched to the backend is altered.
+        turn's reasoning (scanned too, and forwarded when the policy keeps it),
+        the raw prompt and an embedding's input: everything _dlp_scan_text
+        reads. The audit record is built from the original before this runs, so
+        only what is dispatched to the backend is altered.
         """
         from backend.app.services.dlp_enforcement import redact_text
 
@@ -1018,8 +1042,12 @@ class InferenceService:
                         part["text"] = redact_text(part["text"], redactions)
                     elif getattr(part, "text", None) and isinstance(part.text, str):
                         part.text = redact_text(part.text, redactions)
-        if isinstance(getattr(request, "prompt", None), str):
-            request.prompt = redact_text(request.prompt, redactions)
+        for name in ("prompt", "input"):
+            value = getattr(request, name, None)
+            if isinstance(value, str):
+                setattr(request, name, redact_text(value, redactions))
+            elif isinstance(value, list):
+                setattr(request, name, [redact_text(v, redactions) if isinstance(v, str) else v for v in value])
 
     @staticmethod
     def _apply_response_redactions(response: Any, redactions: list) -> None:
@@ -1909,7 +1937,11 @@ class InferenceService:
         # scans the stored original, so alerting is unaffected.
         if self._pending_prompt_redactions:
             try:
+                original = self._unstored_text(request)
                 self._apply_prompt_redactions(request, self._pending_prompt_redactions)
+                if original:
+                    from backend.app.services.dlp_worker import enqueue_text_for_dlp
+                    await enqueue_text_for_dlp(db_request.id, original)
             except Exception:
                 logger.warning("dlp_prompt_redaction_failed",
                                request_id=getattr(db_request, "id", None))
