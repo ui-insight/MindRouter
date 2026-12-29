@@ -47,6 +47,7 @@ from backend.app.core.rpm_limits import (
     DEFAULT_RPM_KEY,
     aggregate_rpm,
     load_rpm_settings,
+    model_limits_by_name,
     parse_rpm_field,
     reset_rpm_settings_cache,
 )
@@ -942,7 +943,7 @@ async def user_dashboard(
             "tokens_used_display": tokens_used_display,
             "group_budget": group_budget,
             "rpm_limit": rpm_limit,
-            "model_rpm_limits": rpm_settings.models,
+            "model_rpm_limits": model_limits_by_name(rpm_settings),
             "usage_percent": usage_percent,
             "pw_error": pw_error,
             "pw_success": pw_success,
@@ -2255,6 +2256,9 @@ async def set_model_rpm_limit(
         if known.scalar_one_or_none() is None:
             return RedirectResponse(url="/admin/models?error=Model+not+found", status_code=302)
 
+    # End the read transaction: from MariaDB 11.6 the locking read in there would
+    # fail if another admin saved a limit since it began.
+    await db.commit()
     previous = await crud.set_model_rpm_limit(db, model_name, limit)
     await crud.log_admin_action(
         db, user_id=user_id, action="model.set_rpm_limit",

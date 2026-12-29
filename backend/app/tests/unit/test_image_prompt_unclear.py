@@ -132,7 +132,7 @@ def _source(*parts):
 def test_api_path_reports_unclear_as_a_request_error():
     src = _source("api", "v1_openai.py")
     body = src[src.index("if not policy_verdict.passed:"):]
-    body = body[: body.index("# Enforce guardrails")]
+    body = body[: body.index("req_steps = ")]
     assert "is_unclear" in body
     assert '"prompt_unclear"' in body
     # The unclear branch must NOT be labelled a content policy violation.
@@ -258,7 +258,7 @@ def test_api_unclear_branch_has_an_edit_specific_message():
     nonsense advice — the caller wants to change the image they sent."""
     src = _source("api", "v1_openai.py")
     body = src[src.index("if not policy_verdict.passed:"):]
-    body = body[: body.index("# Enforce guardrails")]
+    body = body[: body.index("req_steps = ")]
     # the edit case is decided by the presence of a reference image
     assert "if images_b64:" in body
     assert "Describe the change you would like to make" in body

@@ -234,6 +234,22 @@ def reset_rpm_settings_cache() -> None:
         _settings_cache = (_settings_cache[0], float("-inf"))
 
 
+def model_limits_by_name(settings: RpmSettings) -> dict[str, int]:
+    """The models' own limits under every name a caller can use, to show to
+    people. An alias shares its model's count."""
+    from backend.app.core.telemetry.registry import get_registry
+
+    limits = dict(settings.models)
+    for alias, target in get_registry().get_alias_cache().items():
+        limit = settings.for_model(target)
+        if limit is not None:
+            limits[alias] = limit
+        else:
+            # A retired model's name, now an alias: its old limit is unused.
+            limits.pop(alias, None)
+    return limits
+
+
 # --------------------------------------------------------------------------
 # Enforcement
 # --------------------------------------------------------------------------
@@ -264,8 +280,8 @@ def _limit_exceeded(user: Any, state: list[tuple[RpmRule, int, int]]) -> LimitEx
     retry_after = max(1, *(wait for _, _, wait in full))
 
     limits: dict[str, Any] = {"aggregate": None, "model": None}
-    for r, n, _ in state:
-        entry = {"requests_per_minute": r.limit, "current": n}
+    for r, n, wait in state:
+        entry = {"requests_per_minute": r.limit, "current": n, "resets_in_seconds": wait}
         if r.source == SOURCE_MODEL:
             limits["model"] = {"model": r.model, **entry}
         else:
@@ -279,6 +295,8 @@ def _limit_exceeded(user: Any, state: list[tuple[RpmRule, int, int]]) -> LimitEx
         which = f"This limit applies to the model '{rule.model}'."
     else:
         which = f"This is your aggregate limit, which covers all models together ({_SET_BY[rule.source]})."
+        if len(full) > 1:
+            which += f" The limit for the model '{full[1][0].model}' is reached too."
     return LimitExceeded(
         f"Rate limit exceeded: {rule.limit} requests per minute (current: {count}). "
         f"{which} Try again in {retry_after} seconds.",

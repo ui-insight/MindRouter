@@ -236,6 +236,10 @@ async def test_the_script_against_a_real_redis(monkeypatch):
         assert not allowed and counts[0][1] <= 20 and counts[1][1] > 30
         await rc.check_rpm(both[:1])
         assert await redis.ttl(stored[0]) <= 20
+        # Rounded up: whoever waits that long finds the window over.
+        for left, told in ((2400, 3), (1050, 2), (900, 1)):
+            await redis.pexpire(stored[1], left)
+            assert (await rc.check_rpm(both))[1][1] == (2, told)
         # A counter that lost its expiry gets one, or it would lock its owner out for good.
         await redis.persist(stored[1])
         assert (await rc.check_rpm(both))[1][1] == (2, 60)

@@ -233,6 +233,7 @@ async def test_skip_rpm_check_keeps_the_token_quota_but_skips_the_rpm_counter(mo
     with pytest.raises(HTTPException) as exc:
         await svc._check_quota(user, key, check_rpm=False)
     assert exc.value.detail == "Token quota exceeded"
+    assert exc.value.rate_limit["exceeded"] == "token_budget"
 
 
 @pytest.mark.asyncio
@@ -1353,7 +1354,8 @@ async def test_a_document_over_quota_or_rate_is_refused_before_any_work(api, han
     form = {"model": None, "chunk_size": None, "overlap": None, "dpi": None}
     if handler_name == "ocr":
         form["output_format"] = "markdown"
-    refusal = HTTPException(status_code=429, detail="Rate limit exceeded: 200 requests per minute (current: 200)")
+    refusal = HTTPException(status_code=429, detail="Rate limit exceeded: 200 requests per minute (current: 200)",
+                            headers={"Retry-After": "9"})
     with (
         patch("backend.app.services.ocr.get_ocr_config", AsyncMock(return_value=dict(_CONFIG))),
         patch("backend.app.services.ocr.perform_ocr", perform),
@@ -1371,6 +1373,7 @@ async def test_a_document_over_quota_or_rate_is_refused_before_any_work(api, han
         else:
             resp = await call
             assert resp.status_code == 429 and b"Rate limit exceeded" in resp.body
+            assert resp.headers["Retry-After"] == "9"
     perform.assert_not_awaited()
 
 

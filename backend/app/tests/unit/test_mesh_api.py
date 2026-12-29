@@ -17,6 +17,7 @@ import base64
 import importlib.util
 import io
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -24,6 +25,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import HTTPException
 from PIL import Image
+
+# Real ones, loaded before the stubs below take the package's place.
+from backend.app.core import image_formats, quota_budget, rpm_limits  # noqa: F401
 
 _APP = Path(__file__).resolve().parents[2]
 _MISSING = object()
@@ -272,9 +276,15 @@ def test_storage_cap_is_507(env):
 
 def test_insufficient_quota_is_429_and_nothing_is_written(env):
     env.crud.reserve_mesh_tokens.return_value = False
+    env.crud.get_user_quota.return_value = SimpleNamespace(
+        token_budget_override=12000, tokens_used=9000, budget_period_days=30,
+        budget_period_start=datetime.now(timezone.utc))
     with pytest.raises(HTTPException) as info:
         _submit()
-    assert _code(info) == 429
+    assert _code(info) == 429 and info.value.detail == "Insufficient token quota for this mesh (needs 10,000 tokens)."
+    assert info.value.rate_limit["exceeded"] == "token_budget"
+    budget = info.value.rate_limit["limits"]["token_budget"]
+    assert (budget["tokens"], budget["used"], budget["needed"]) == (12000, 9000, 10000)
     env.crud.create_mesh_job.assert_not_called()
     assert not any(env.root.rglob("*.input.*"))
 

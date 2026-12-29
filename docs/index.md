@@ -238,7 +238,7 @@ Every API response carries an `X-Request-ID` response header. The body `id` fiel
 
 ### Error Responses
 
-Error response format varies by API style. MindRouter registers **no `HTTPException` handler** (the only handler in `main.py` catches bare `Exception`), so on most endpoints FastAPI's default `{"detail": ...}` wrapper is applied to every error.
+Error response format varies by API style. On most endpoints an error body is `{"detail": ...}`. A 429 for a requests-per-minute limit or the token budget also has `rate_limit` next to `detail` (see [The 429 response](#the-429-response)).
 
 **Most OpenAI endpoints** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/score`, `/v1/tokenize`, `/v1/ocr`, `/v1/models`, `/v1/images/*`, `/v1/videos/*`, `/v1/search`) -- errors are wrapped in `detail`, whose value is either a nested OpenAI-style error object or a plain string:
 
@@ -276,7 +276,7 @@ Error response format varies by API style. MindRouter registers **no `HTTPExcept
 {"type": "error", "error": {"type": "not_found_error", "message": "..."}}
 ```
 
-Only an unknown or unavailable model gets this form. Most other errors, including 429, are `{"detail": "..."}`.
+Only an unknown or unavailable model gets this form. Most other errors are `{"detail": "..."}`; a 429 for one of your limits also has `rate_limit`.
 
 Common HTTP status codes:
 
@@ -1414,7 +1414,7 @@ Two requests-per-minute (RPM) limits apply. Both are counted per person, and **e
 
 Example: a group has an aggregate limit of 120, and `Org/Big-Model` has a limit of 20. A member can send 20 requests a minute to `Org/Big-Model` and 100 to other models in the same minute, or 120 to other models.
 
-A request refused by either limit is not counted against either, so running into a model's limit does not use up what is left for other models. The limits are checked once, before a request starts: an answer that is already streaming always completes.
+A request refused by either limit is not counted against either, so running into a model's limit does not use up what is left for other models. A video, 3D or OCR request refused because too many jobs are in progress does count. The limits are checked once, before a request starts: an answer that is already streaming always completes.
 
 Limits are read on each request, never copied, so a change reaches everyone it covers: person and group changes on their next request, model and default changes within 30 seconds. The admin API can set only a group's limit; the model, person and default limits are set on the admin pages.
 
@@ -1424,7 +1424,8 @@ Limits are read on each request, never copied, so a change reaches everyone it c
 
 Special cases:
 
-- **Read-aloud and dictation on the chat page** are not counted. The voice API is.
+- **Read-aloud and dictation on the chat page**, and the policy check the Images page runs before it generates, are not counted. The voice API, `/v1/moderations` and the image itself are.
+- **An image prompt that the content policy refuses** is counted: judging it is a model call too.
 - **The models MindRouter itself uses to moderate image prompts** are exempt from their own limit, because the caller does not choose them. A call to `/v1/moderations` counts toward the aggregate limit.
 - **Decision and extraction servers** (`decisions.upstreams`, `extract.upstreams`) are not on the Models page and cannot have their own limit. They count toward the aggregate limit.
 - **Speech servers set only by URL** (Admin → Voice Config) are not on the Models page either. To give a speech model its own limit, register its server as a backend (see [Backend Management](#backend-management)).
@@ -1441,8 +1442,8 @@ A request that does not fit gets **HTTP 429**. The body says in words (`detail`)
     "model": "Org/Big-Model",
     "retry_after_seconds": 37,
     "limits": {
-      "aggregate": {"requests_per_minute": 120, "current": 45, "source": "group", "group": "staff"},
-      "model": {"model": "Org/Big-Model", "requests_per_minute": 20, "current": 20}
+      "aggregate": {"requests_per_minute": 120, "current": 45, "resets_in_seconds": 21, "source": "group", "group": "staff"},
+      "model": {"model": "Org/Big-Model", "requests_per_minute": 20, "current": 20, "resets_in_seconds": 37}
     }
   }
 }
@@ -1452,13 +1453,13 @@ A request that does not fit gets **HTTP 429**. The body says in words (`detail`)
 |---|---|
 | `exceeded` | `model`: this model's limit is reached, so slow down for this model only. `aggregate`: the limit over all models together is reached, so slow down for all of them. When both are reached it is `aggregate`. `token_budget`: see below |
 | `model` | The model whose limit was reached, by its real name if the request used an alias. `null` when it is not a model's limit |
-| `retry_after_seconds` | When to try again. RPM limits also send it as the `Retry-After` header |
-| `limits.aggregate` | The caller's aggregate limit and the requests counted in the current minute. `source` says where it comes from: `group` (then `group` names it), `user`, `api_key` or `default`. `null` = no aggregate limit |
+| `retry_after_seconds` | When this same request will fit again: the longer wait, if both limits are reached. RPM limits also send it as the `Retry-After` header |
+| `limits.aggregate` | The caller's aggregate limit, the requests counted in the current minute, and when that minute ends (`resets_in_seconds`). `source` says where it comes from: `group` (then `group` names it), `user`, `api_key` or `default`. `null` = no aggregate limit |
 | `limits.model` | The same for the requested model. `null` = the model has no limit of its own |
 
 `rate_limit` is at the top level of the body in every API style. `/v1/responses` has its usual `error` object in place of `detail`; `/v1/ocrmd` answers in plain text, so it sends only the sentence and the header.
 
-A used-up token budget is also a 429, with the detail `Token quota exceeded`. There `exceeded` is `token_budget` and `limits.token_budget` has `tokens`, `used` and `resets_at`. It has no `Retry-After` header, because the wait can be days.
+A used-up token budget is also a 429, with the detail `Token quota exceeded`. There `exceeded` is `token_budget` and `limits.token_budget` has `tokens`, `used` and `resets_at`. It has no `Retry-After` header, because the wait can be days. Video and 3D jobs are charged up front, so they get this 429 when too little is left for the job: `detail` says how much it needs, and so does `limits.token_budget.needed`.
 
 The OpenAI Python library retries a 429 twice by itself and waits as long as `Retry-After` says, so a request over a limit usually just takes up to a minute longer. To react yourself, for example by using another model meanwhile, turn that off:
 
@@ -1469,9 +1470,9 @@ try:
 except openai.RateLimitError as e:
     limit = e.response.json().get("rate_limit", {})
     if limit.get("exceeded") == "model":
-        pause_model(limit["model"], limit["retry_after_seconds"])
+        pause_model(model, limit["retry_after_seconds"])  # limit["model"] is its real name, if this is an alias
     elif limit.get("exceeded") == "aggregate":
-        pause_all_models(limit["retry_after_seconds"])
+        pause_all_models(limit["limits"]["aggregate"]["resets_in_seconds"])
     else:
         raise
 ```

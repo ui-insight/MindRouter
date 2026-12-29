@@ -37,8 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.auth import authenticate_request
 from backend.app.core.quota_budget import effective_token_budget
-from backend.app.core.rpm_limits import aggregate_rpm, get_rpm_settings
-from backend.app.core.telemetry.registry import get_registry
+from backend.app.core.rpm_limits import aggregate_rpm, get_rpm_settings, model_limits_by_name
 from backend.app.db import crud
 from backend.app.db.crud import _ensure_aware
 from backend.app.db.models import ApiKey, User
@@ -86,14 +85,6 @@ async def my_limits(
     budget = effective_token_budget(user, quota)
     rpm_settings = await get_rpm_settings()
     aggregate, _ = aggregate_rpm(user, quota, rpm_settings, api_key)
-    model_limits = dict(rpm_settings.models)
-    for alias, target in get_registry().get_alias_cache().items():
-        limit = rpm_settings.for_model(target)
-        if limit is not None:
-            model_limits[alias] = limit
-        else:
-            # A retired model's name, now an alias: its old limit is unused.
-            model_limits.pop(alias, None)
     tokens_used = int(quota.tokens_used) if quota is not None else 0
     period_days = int(quota.budget_period_days) if quota is not None else 30
     period_start = _ensure_aware(quota.budget_period_start) if quota is not None else None
@@ -104,7 +95,7 @@ async def my_limits(
         username=user.username,
         group=getattr(group, "name", None) if group is not None else None,
         rpm_limit=aggregate,
-        model_rpm_limits=model_limits,
+        model_rpm_limits=model_limits_by_name(rpm_settings),
         token_budget=int(budget),
         tokens_used=tokens_used,
         tokens_remaining=(max(0, int(budget) - tokens_used) if budget > 0 else None),

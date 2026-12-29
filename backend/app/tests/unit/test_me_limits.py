@@ -66,7 +66,7 @@ def _wire(monkeypatch, me_mod, quota, calls=None, models=None, aliases=None):
         return RpmSettings(default=45, models=models or {})
 
     monkeypatch.setattr(me_mod, "get_rpm_settings", _settings)
-    monkeypatch.setattr(me_mod, "get_registry",
+    monkeypatch.setattr("backend.app.core.telemetry.registry.get_registry",
                         lambda: SimpleNamespace(get_alias_cache=lambda: aliases or {}))
 
     async def _reset(db, user_id):

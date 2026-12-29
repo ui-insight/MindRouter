@@ -296,7 +296,7 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                 <p class="text-muted">This section covers <em>API</em> authentication. Interactive sign-in to the web dashboard &mdash; local accounts plus optional Azure AD, SAML, OIDC, or Google single sign-on &mdash; is covered under <a href="#sso">Single Sign-On (SSO)</a>.</p>
 
                 <h3>Error Responses</h3>
-                <p>MindRouter registers <strong>no <code>HTTPException</code> handler</strong> &mdash; the only handler in <code>main.py</code> catches bare <code>Exception</code> &mdash; so on most endpoints FastAPI's default <code>detail</code> wrapper is applied to every error. The value of <code>detail</code> is either a plain string or a nested OpenAI-shaped error object:</p>
+                <p>On most endpoints an error body is <code>{"detail": ...}</code>. A 429 for a requests-per-minute limit or the token budget also has <code>rate_limit</code> next to <code>detail</code> (see <a href="#the-429-response">The 429 Response</a>). The value of <code>detail</code> is either a plain string or a nested OpenAI-shaped error object:</p>
                 <pre><code>// flat string detail (400 / 401 / 429 / 503)
 {"detail": "Invalid JSON body"}
 {"detail": "No healthy backends available for this model"}
@@ -317,7 +317,7 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                         <tr><td>404</td><td>Resource not found</td></tr>
                         <tr><td>409</td><td>Conflict (duplicate name, URL, etc.)</td></tr>
                         <tr><td>413</td><td>Request body exceeds the reverse proxy's <code>client_max_body_size</code> (<code>50m</code> in <code>nginx/nginx.conf</code>), or an uploaded OCR file exceeds <code>ocr.max_file_size_mb</code>. The application itself enforces no global body limit &mdash; see <a href="#configuration-reference"><code>MAX_REQUEST_SIZE</code></a>.</td></tr>
-                        <tr><td>429</td><td>Rate limit exceeded</td></tr>
+                        <tr><td>429</td><td>A requests-per-minute limit or your token budget is reached: <code>rate_limit</code> in the body says which one, what it is and when to retry (see <a href="#the-429-response">The 429 Response</a>). Or too many jobs in progress: <code>detail</code> says how many. When there is a <code>Retry-After</code> header, wait that long</td></tr>
                         <tr><td>500</td><td>Internal server error</td></tr>
                     </tbody>
                 </table>
@@ -328,7 +328,7 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                     <li><strong>OpenAI</strong> (<code>/v1/*</code>) &mdash; Wrapped in <code>detail</code>, as shown above. The <code>detail</code> value is either a plain string or a nested <code>{"error": {...}}</code> object.</li>
                     <li><strong>Responses and Conversations</strong> (<code>/v1/responses*</code>, <code>/v1/conversations*</code>) &mdash; The only endpoints that emit the true bare OpenAI envelope: <code>{"error": {"message": "...", "type": "...", "param": null, "code": "..."}}</code>. These routes build their own <code>JSONResponse</code> and re-shape service <code>HTTPException</code>s into that form.</li>
                     <li><strong>Ollama</strong> (<code>/api/*</code>) &mdash; Returns a plain detail string: <code>{"detail": "..."}</code></li>
-                    <li><strong>Anthropic</strong> (<code>/anthropic/v1/*</code>) &mdash; Returns a typed error object for an unknown or unavailable model: <code>{"type": "error", "error": {"type": "...", "message": "..."}}</code>. Most other errors, including 429, are <code>{"detail": "..."}</code></li>
+                    <li><strong>Anthropic</strong> (<code>/anthropic/v1/*</code>) &mdash; Returns a typed error object for an unknown or unavailable model: <code>{"type": "error", "error": {"type": "...", "message": "..."}}</code>. Most other errors are <code>{"detail": "..."}</code>; a 429 for one of your limits also has <code>rate_limit</code></li>
                 </ul>
                 <p><strong>Parse errors by HTTP status code, not by body shape.</strong> Outside <code>/v1/responses</code> and <code>/v1/conversations</code>, <code>detail</code> may hold either a string or an <code>{"error": {...}}</code> object, so an OpenAI SDK that expects <code>error.message</code> at the top level will not find it and may surface the failure as an opaque unknown-format error.</p>
 
@@ -726,8 +726,8 @@ with open("idaho.png", "wb") as f:
                 <h5>Server-Side Guardrails</h5>
                 <p>Administrators configure defaults and limits that are applied to every request (values above a cap are clamped, not rejected, except for <code>size</code>): default model, default/maximum inference steps, default guidance scale, maximum image count per request, allowed sizes, and maximum dimensions.</p>
 
-                <p><strong>Error summary:</strong> <code>400</code> missing prompt / disallowed size / dimensions over limit / policy denial (<code>policy_violation</code>) / unusable prompt (<code>prompt_unclear</code>) &middot; <code>403</code> image generation not enabled for your account &middot; <code>404</code> unknown model &middot; <code>429</code> rate limit &middot; <code>503</code> image generation disabled or no healthy diffusion backend.</p>
-                <p><strong>Notes:</strong> generation is slow relative to chat (tens of seconds for high step counts &mdash; the gateway allows up to 5 minutes per attempt); request IDs use the <code>img-*</code> prefix; standard RPM rate limits apply.</p>
+                <p><strong>Error summary:</strong> <code>400</code> missing prompt / disallowed size / dimensions over limit / policy denial (<code>policy_violation</code>) / unusable prompt (<code>prompt_unclear</code>) &middot; <code>403</code> image generation not enabled for your account &middot; <code>404</code> unknown model &middot; <code>429</code> token quota or an <a href="#the-429-response">RPM limit</a> (yours or the model's) &middot; <code>503</code> image generation disabled or no healthy diffusion backend.</p>
+                <p><strong>Notes:</strong> generation is slow relative to chat (tens of seconds for high step counts &mdash; the gateway allows up to 5 minutes per attempt); request IDs use the <code>img-*</code> prefix.</p>
 
                 <h5 id="image-transparent">Transparent Backgrounds</h5>
                 <p>Add <code>"background": "transparent"</code> (the field OpenAI's Images API uses) to get a PNG whose background is transparent &mdash; an icon, emblem or cut-out subject that can sit on a coloured slide without a square round it. It works on <code>/v1/images/generations</code> and on <code>/v1/images/edits</code> (where it cuts out the edited result, not your upload).</p>
@@ -2048,7 +2048,7 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                     <li><strong>A model's RPM limit</strong> covers what you send to that one model. It is usually set on large models that cannot take many requests, and applies to everyone, admins included. It comes on top of your aggregate limit, so it can only restrict.</li>
                 </ul>
                 <p>Example: your group has an aggregate limit of 120, and <code>Org/Big-Model</code> has a limit of 20. You can send 20 requests a minute to <code>Org/Big-Model</code> and 100 to other models in the same minute, or 120 to other models.</p>
-                <p>A refused request is not counted, so running into a model's limit does not use up what is left for other models. Limits are checked before a request starts, so an answer that is already streaming always completes. Video and 3D jobs count as one request per submit; web searches do not count.</p>
+                <p>A request refused by either limit is not counted, so running into a model's limit does not use up what is left for other models. A video, 3D or OCR request refused because too many jobs are in progress does count, and so does an image prompt that the content policy refuses. Limits are checked before a request starts, so an answer that is already streaming always completes. Video and 3D jobs count as one request per submit; web searches do not count.</p>
                 <p>Your limits are on your dashboard, and clients can read them from <code>GET /v1/me/limits</code>: <code>rpm_limit</code> is your aggregate limit (<code>0</code> = no limit) and <code>model_rpm_limits</code> lists the models that have a limit of their own.</p>
 
                 <h3 id="the-429-response">The 429 Response</h3>
@@ -2060,8 +2060,8 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
     "model": "Org/Big-Model",
     "retry_after_seconds": 37,
     "limits": {
-      "aggregate": {"requests_per_minute": 120, "current": 45, "source": "group", "group": "staff"},
-      "model": {"model": "Org/Big-Model", "requests_per_minute": 20, "current": 20}
+      "aggregate": {"requests_per_minute": 120, "current": 45, "resets_in_seconds": 21, "source": "group", "group": "staff"},
+      "model": {"model": "Org/Big-Model", "requests_per_minute": 20, "current": 20, "resets_in_seconds": 37}
     }
   }
 }</code></pre>
@@ -2072,10 +2072,10 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                     <tbody>
                         <tr><td><code>exceeded</code></td><td><code>model</code>: slow down for this model only. <code>aggregate</code>: slow down for all models (also when both limits are reached). <code>token_budget</code>: your token budget is used up; waiting a minute does not help</td></tr>
                         <tr><td><code>model</code></td><td>The model whose limit you reached, by its real name if you used an alias. <code>null</code> when it is not a model's limit</td></tr>
-                        <tr><td><code>retry_after_seconds</code></td><td>When to try again. RPM limits also send it as the <code>Retry-After</code> header</td></tr>
-                        <tr><td><code>limits.aggregate</code></td><td>Your aggregate limit and the requests counted in the current minute. <code>source</code> says where it comes from: <code>group</code>, <code>user</code> (set for you), <code>api_key</code> or <code>default</code>. <code>null</code> = no aggregate limit</td></tr>
+                        <tr><td><code>retry_after_seconds</code></td><td>When this same request will fit again: the longer wait, if both limits are reached. RPM limits also send it as the <code>Retry-After</code> header</td></tr>
+                        <tr><td><code>limits.aggregate</code></td><td>Your aggregate limit, the requests counted in the current minute, and when that minute ends (<code>resets_in_seconds</code>). <code>source</code> says where it comes from: <code>group</code>, <code>user</code> (set for you), <code>api_key</code> or <code>default</code>. <code>null</code> = no aggregate limit</td></tr>
                         <tr><td><code>limits.model</code></td><td>The same for the model you asked for. <code>null</code> = it has no limit of its own</td></tr>
-                        <tr><td><code>limits.token_budget</code></td><td>Only for <code>token_budget</code>: <code>tokens</code>, <code>used</code> and <code>resets_at</code></td></tr>
+                        <tr><td><code>limits.token_budget</code></td><td>Only for <code>token_budget</code>: <code>tokens</code>, <code>used</code> and <code>resets_at</code>. Video and 3D jobs are charged up front, so there it can also mean that too little is left for the job; <code>needed</code> is what the job costs</td></tr>
                     </tbody>
                 </table>
                 <p><code>rate_limit</code> is at the top level of the body in every API style. <code>/v1/responses</code> has its usual <code>error</code> object in place of <code>detail</code>; <code>/v1/ocrmd</code> answers in plain text, so it sends only the sentence and the header.</p>
@@ -2086,9 +2086,9 @@ try:
 except openai.RateLimitError as e:
     limit = e.response.json().get("rate_limit", {})
     if limit.get("exceeded") == "model":
-        pause_model(limit["model"], limit["retry_after_seconds"])
+        pause_model(model, limit["retry_after_seconds"])  # limit["model"] is its real name, if this is an alias
     elif limit.get("exceeded") == "aggregate":
-        pause_all_models(limit["retry_after_seconds"])
+        pause_all_models(limit["limits"]["aggregate"]["resets_in_seconds"])
     else:
         raise</code></pre>
 

@@ -836,6 +836,43 @@ async def _prepare_image_canonical(
 
     model = params.get("model") or default_model
 
+    # Enforce guardrails. Use `or default` (not .get(k, default)) because the
+    # multipart edits endpoint passes these as explicit None when omitted — a
+    # present-but-None key would otherwise slip past .get()'s default.
+    req_n = min(params.get("n") or 1, max_n)
+    req_size = params.get("size") or default_size
+    if allowed_sizes and req_size not in allowed_sizes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Size '{req_size}' is not allowed. Allowed sizes: {', '.join(allowed_sizes)}",
+        )
+
+    # Enforce max dimensions
+    max_width = await crud.get_config_json(db, "img.max_width", 1024)
+    max_height = await crud.get_config_json(db, "img.max_height", 1024)
+    try:
+        w, h = req_size.split("x")
+        w, h = int(w), int(h)
+        if w > max_width or h > max_height:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Image dimensions {req_size} exceed maximum allowed ({max_width}x{max_height})",
+            )
+    except ValueError:
+        pass  # Non-standard size format — let the backend handle it
+
+    # Early model validation
+    registry = get_registry()
+    model, _ = registry.resolve_alias(model)
+    _availability = await model_availability(registry, model)
+    if _availability != AVAILABLE:
+        _code, _detail, _headers = openai_error(model, _availability)
+        raise HTTPException(status_code=_code, detail=_detail, headers=_headers)
+
+    # The request counts from here, before the judge: that is a model call too,
+    # and nothing else limits it. The callers skip the check in InferenceService.
+    await InferenceService(db)._check_quota(user, api_key, model=model)
+
     # ── LLM-as-judge policy check ────────────────────────────────
     policy_verdict = None
     policy_text = await crud.get_config_json(db, "img.policy", "")
@@ -940,31 +977,6 @@ async def _prepare_image_canonical(
                 },
             )
 
-    # Enforce guardrails. Use `or default` (not .get(k, default)) because the
-    # multipart edits endpoint passes these as explicit None when omitted — a
-    # present-but-None key would otherwise slip past .get()'s default.
-    req_n = min(params.get("n") or 1, max_n)
-    req_size = params.get("size") or default_size
-    if allowed_sizes and req_size not in allowed_sizes:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Size '{req_size}' is not allowed. Allowed sizes: {', '.join(allowed_sizes)}",
-        )
-
-    # Enforce max dimensions
-    max_width = await crud.get_config_json(db, "img.max_width", 1024)
-    max_height = await crud.get_config_json(db, "img.max_height", 1024)
-    try:
-        w, h = req_size.split("x")
-        w, h = int(w), int(h)
-        if w > max_width or h > max_height:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Image dimensions {req_size} exceed maximum allowed ({max_width}x{max_height})",
-            )
-    except ValueError:
-        pass  # Non-standard size format — let the backend handle it
-
     req_steps = params.get("num_inference_steps") or default_steps
     if req_steps > max_steps:
         req_steps = max_steps
@@ -998,14 +1010,6 @@ async def _prepare_image_canonical(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid request format: {str(e)}",
         )
-
-    # Early model validation
-    registry = get_registry()
-    canonical.model, _ = registry.resolve_alias(canonical.model)
-    _availability = await model_availability(registry, canonical.model)
-    if _availability != AVAILABLE:
-        _code, _detail, _headers = openai_error(canonical.model, _availability)
-        raise HTTPException(status_code=_code, detail=_detail, headers=_headers)
 
     return canonical
 
@@ -1074,7 +1078,7 @@ async def image_generations(
     )
 
     service = InferenceService(db)
-    response = await service.image_generation(canonical, user, api_key, request)
+    response = await service.image_generation(canonical, user, api_key, request, skip_quota_check=True)
     return response
 
 
@@ -1156,7 +1160,7 @@ async def image_edits(
     )
 
     service = InferenceService(db)
-    response = await service.image_generation(canonical, user, api_key, request)
+    response = await service.image_generation(canonical, user, api_key, request, skip_quota_check=True)
     return response
 
 

@@ -220,8 +220,9 @@ async def test_the_429_for_a_models_limit(limits):
         "model": "Big",
         "retry_after_seconds": wait,
         "limits": {
-            "aggregate": {"requests_per_minute": 10, "current": 3, "source": "group", "group": "staff"},
-            "model": {"model": "Big", "requests_per_minute": 2, "current": 2},
+            "aggregate": {"requests_per_minute": 10, "current": 3, "resets_in_seconds": wait,
+                          "source": "group", "group": "staff"},
+            "model": {"model": "Big", "requests_per_minute": 2, "current": 2, "resets_in_seconds": wait},
         },
     }
 
@@ -242,7 +243,7 @@ async def test_the_429_for_the_aggregate_limit(limits, key, person, group, sourc
         "Rate limit exceeded: 3 requests per minute (current: 3). This is your aggregate limit, "
         f"which covers all models together ({words}). Try again in {wait} seconds."
     )
-    aggregate = {"requests_per_minute": 3, "current": 3, "source": source}
+    aggregate = {"requests_per_minute": 3, "current": 3, "resets_in_seconds": wait, "source": source}
     if source == "group":
         aggregate["group"] = "staff"
     assert e.rate_limit == {
@@ -258,7 +259,8 @@ async def test_with_both_limits_full_the_429_names_the_aggregate_one(limits):
     assert await _allowed(2, user, "big") == 2
     e = await _refusal(user, "big")
     assert (e.rate_limit["exceeded"], e.rate_limit["model"]) == ("aggregate", None)
-    assert e.rate_limit["limits"]["model"] == {"model": "big", "requests_per_minute": 2, "current": 2}
+    assert e.rate_limit["limits"]["model"]["current"] == 2
+    assert "(set by your group). The limit for the model 'big' is reached too. Try again in" in e.detail
 
 
 async def test_the_429_waits_for_every_full_limit(limits, monkeypatch):
@@ -267,7 +269,10 @@ async def test_the_429_waits_for_every_full_limit(limits, monkeypatch):
 
     limits(models={"big": 2})
     monkeypatch.setattr(redis_client, "check_rpm", AsyncMock(return_value=(False, [(60, 5), (2, 41)])))
-    assert (await _refusal(_user(60), "big")).rate_limit["retry_after_seconds"] == 41
+    refused = (await _refusal(_user(60), "big")).rate_limit
+    assert refused["retry_after_seconds"] == 41
+    # Each limit's own wait, so a client can go on with other models after 5 s.
+    assert [refused["limits"][k]["resets_in_seconds"] for k in ("aggregate", "model")] == [5, 41]
     # A limit that is not full does not hold the request up.
     monkeypatch.setattr(redis_client, "check_rpm", AsyncMock(return_value=(False, [(60, 5), (1, 41)])))
     assert (await _refusal(_user(60), "big")).rate_limit["retry_after_seconds"] == 5
@@ -316,6 +321,10 @@ def test_the_429_for_a_used_up_token_budget():
             "limits": {"token_budget": {
                 "tokens": 100, "used": 120, "resets_at": (start + timedelta(days=30)).isoformat()}},
         }
+    # Without a quota row there is no period, only the group's budget.
+    e = token_quota_exceeded(None, 100, detail="Too big", needed=500)
+    assert (e.detail, e.rate_limit["retry_after_seconds"]) == ("Too big", None)
+    assert e.rate_limit["limits"]["token_budget"] == {"tokens": 100, "used": 0, "resets_at": None, "needed": 500}
     # Reset is due: the next request does it, so never report a wait of 0 or less.
     old = NS(budget_period_start=start - timedelta(days=90), budget_period_days=30, tokens_used=1)
     assert token_quota_exceeded(old, 1).rate_limit["retry_after_seconds"] == 1
@@ -332,7 +341,7 @@ def client(limits, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    from backend.app.api import anthropic_api, ollama_api, v1_openai
+    from backend.app.api import anthropic_api, ollama_api, responses_api, v1_openai
     from backend.app.api.auth import authenticate_request
     from backend.app.core.telemetry import registry
     from backend.app.db.session import get_async_db
@@ -353,12 +362,15 @@ def client(limits, monkeypatch):
     monkeypatch.setattr(service, "stream_ollama_chat", answer)
     app = FastAPI()
     app.add_exception_handler(LimitExceeded, limit_exceeded_handler)
-    for module in (v1_openai, anthropic_api, ollama_api):
+    monkeypatch.setattr(v1_openai.crud, "get_config_json",
+                        AsyncMock(side_effect=lambda db, key, default=None: default))
+    monkeypatch.setattr("backend.app.services.feature_access.image_generation_allowed", AsyncMock(return_value=True))
+    for module in (v1_openai, anthropic_api, ollama_api, responses_api):
         monkeypatch.setattr(module, "get_registry", registry.get_registry)
         monkeypatch.setattr(module, "model_availability", AsyncMock(return_value=module.AVAILABLE))
         app.include_router(module.router)
     app.dependency_overrides[authenticate_request] = lambda: (_user(), NS(id=1, rpm_limit=None))
-    app.dependency_overrides[get_async_db] = lambda: None
+    app.dependency_overrides[get_async_db] = lambda: NS(commit=AsyncMock())
     return TestClient(app)
 
 
@@ -386,11 +398,112 @@ def test_a_streamed_request_over_the_limit_gets_a_429(client, path, body):
     assert second.headers["Retry-After"] == str(body["rate_limit"]["retry_after_seconds"])
 
 
-def test_the_app_registers_the_429_handler():
-    """Without it FastAPI answers with the sentence alone, and nothing fails."""
-    from backend.app.main import create_app
+# Every other endpoint that asks for a model, by an alias of "big".
+_BY_MODEL = [
+    ("/v1/responses", {"input": "hi"}),
+    ("/v1/responses", {"input": "hi", "stream": True}),
+    ("/v1/embeddings", {"input": "hi"}),
+    ("/v1/rerank", {"query": "a", "documents": ["b"]}),
+    ("/v1/score", {"text_1": "a", "text_2": "b"}),
+    ("/v1/images/generations", {"prompt": "a hedgehog"}),
+    ("/v1/tokenize", {"prompt": "hi"}),
+]
 
-    assert create_app().exception_handlers[LimitExceeded] is limit_exceeded_handler
+
+@pytest.mark.parametrize("path,body", _BY_MODEL, ids=lambda v: v if isinstance(v, str) else "-".join(v))
+def test_every_endpoint_applies_the_models_limit_under_its_real_name(client, monkeypatch, path, body):
+    """An endpoint that passes no model, or the alias, still works and just
+    ignores the limit."""
+    asyncio.run(rl.enforce_rpm(_user(), None, None, "big"))  # its one request this minute
+    r = client.post(path, json={"model": "best", **body})
+    assert r.status_code == 429, r.text
+    assert r.json()["rate_limit"]["model"] == "big"
+
+
+def test_an_image_request_is_counted_before_the_prompt_judge(client, monkeypatch):
+    """The judge is a model call too. Before, a client over its limit, or one
+    sending refused prompts in a loop, could keep the judges busy for free."""
+    from backend.app.api import v1_openai
+
+    judged = []
+
+    async def judge(**kw):
+        judged.append(kw["prompt"])
+        return NS(passed=kw["prompt"] == "good", reason="no", is_unclear=False, to_dict=dict)
+
+    async def image(self, *args, skip_quota_check=False):
+        assert skip_quota_check, "the request would be counted twice"
+        return {"data": []}
+
+    monkeypatch.setattr("backend.app.services.image_policy.evaluate_prompt", judge)
+    monkeypatch.setattr(v1_openai.crud, "get_config_json",
+                        AsyncMock(side_effect=lambda db, key, default=None: "a policy" if key == "img.policy" else default))
+    monkeypatch.setattr(v1_openai.crud, "create_request", AsyncMock(return_value=NS()))
+    monkeypatch.setattr(v1_openai.InferenceService, "image_generation", image)
+    send = lambda **kw: client.post("/v1/images/generations", json={"model": "best", "prompt": "x", **kw})  # noqa: E731
+    assert send(model="other", prompt="good").status_code == 200
+    assert send(size="1x9999999").status_code == 400  # not a valid request: neither judged nor counted
+    assert send().status_code == 400  # refused by the judge, and counted
+    assert send().status_code == 429
+    assert judged == ["good", "x"]
+
+
+async def test_the_chat_page_checks_before_it_pays_for_a_web_search(limits, monkeypatch):
+    from backend.app.dashboard import chat
+
+    limits(models={"big": 1})
+    search, model_call = AsyncMock(return_value=[]), AsyncMock(return_value={"choices": []})
+    user, key, db = _user(), NS(id=1, rpm_limit=None), NS(commit=AsyncMock(), flush=AsyncMock())
+    monkeypatch.setattr(chat, "_get_chat_user", AsyncMock(return_value=(user, key)))
+    monkeypatch.setattr(chat, "brave_web_search", search)
+    monkeypatch.setattr(chat, "get_registry", lambda: NS(get_healthy_backends=AsyncMock(return_value=[])))
+    monkeypatch.setattr(chat, "get_client_ip", lambda request: None)
+    monkeypatch.setattr(chat.crud, "get_config_json", AsyncMock(side_effect=lambda db, key, default=None: default))
+    monkeypatch.setattr(chat.crud, "reset_quota_if_needed", AsyncMock())
+    monkeypatch.setattr(chat.crud, "get_user_quota", AsyncMock(return_value=None))
+    conversation = NS(id=5, user_id=user.id, title="t")
+    monkeypatch.setattr(chat, "chat_crud", NS(
+        get_conversation=AsyncMock(return_value=conversation), create_message=AsyncMock(return_value=NS(id=1)),
+        get_conversation_messages=AsyncMock(return_value=[NS(role="user", content="hi", attachments=[])])))
+    monkeypatch.setattr(chat.InferenceService, "__init__", lambda self, db: setattr(self, "db", db))
+    monkeypatch.setattr(chat.InferenceService, "chat_completion", model_call)
+    body = {"conversation_id": 5, "content": "hi", "model": "big", "stream": False, "web_search": True}
+    request = NS(json=AsyncMock(return_value=body))
+    assert (await chat.chat_completions(request, db)).status_code == 200
+    assert model_call.await_args.kwargs == {"skip_quota_check": True}  # counted once
+    refused = await chat.chat_completions(request, db)
+    assert refused.status_code == 429 and "the model 'big'" in json.loads(refused.body)["error"]
+    assert (search.await_count, model_call.await_count) == (1, 1)
+
+
+@pytest.mark.parametrize("module,check,args", [
+    ("backend.app.api.voice_api", "_check_quota", ()),
+    ("backend.app.api.search_api", "_check_search_quota", ({},)),
+])
+async def test_voice_and_search_say_so_when_the_token_budget_is_used_up(monkeypatch, module, check, args):
+    from datetime import datetime
+
+    module = importlib.import_module(module)
+    quota = NS(token_budget_override=10, tokens_used=10, budget_period_start=datetime(2026, 1, 1), budget_period_days=30)
+    monkeypatch.setattr(module.crud, "reset_quota_if_needed", AsyncMock())
+    monkeypatch.setattr(module.crud, "get_user_quota", AsyncMock(return_value=quota))
+    with pytest.raises(LimitExceeded) as exc:
+        await getattr(module, check)(None, _user(), *args)
+    assert exc.value.rate_limit["exceeded"] == "token_budget"
+
+
+def test_the_app_registers_the_429_handler(monkeypatch):
+    """Without it FastAPI answers with the sentence alone, and nothing fails."""
+    from backend.app.settings import get_settings
+
+    monkeypatch.setenv("SECRET_KEY", "x" * 40)  # the app refuses to start without one
+    get_settings.cache_clear()
+    try:
+        from backend.app.main import create_app
+
+        assert create_app().exception_handlers[LimitExceeded] is limit_exceeded_handler
+    finally:
+        get_settings.cache_clear()
 
 
 def test_the_responses_api_puts_the_limits_next_to_its_error_object():
@@ -639,7 +752,8 @@ async def test_default_group_and_person_limits_apply_at_once(world):
     assert await _limit_for(w, w.member) == 120
     assert await group("90") == "/admin/groups?success=updated"
     assert await _limit_for(w, w.member) == 90
-    assert (await _audit(w.db)).after_value["rpm_limit"] == 90
+    audit = await _audit(w.db)
+    assert (audit.before_value["rpm_limit"], audit.after_value["rpm_limit"]) == (120, 90)
 
     await group("")  # the group follows the MindRouter default
     assert await _limit_for(w, w.member) == 60
@@ -647,7 +761,8 @@ async def test_default_group_and_person_limits_apply_at_once(world):
     assert r.headers["location"] == "/admin/groups?success=default_rpm"
     assert await _limit_for(w, w.member) == 75
     assert await _limit_for(w, w.admin) == 1000  # a group with its own limit is untouched
-    assert (await _audit(w.db)).after_value == {"default_rpm": 75}
+    audit = await _audit(w.db)
+    assert (audit.before_value, audit.after_value) == ({"default_rpm": 60}, {"default_rpm": 75})
 
     assert "success" in await person("300", w.staff.id)
     audit = await _audit(w.db)
@@ -689,8 +804,14 @@ async def test_a_new_group_starts_on_the_default(world):
 
 async def test_only_admins_can_change_limits(world):
     world.who.id = world.member.id
-    await world.routes.set_model_rpm_limit(NS(), model_name="Org/Big-Model", rpm_limit="1", db=world.db)
-    await world.routes.set_default_rpm(NS(), default_rpm="1", db=world.db)
+    for auditor in (False, True):  # an auditor may look at the admin pages, not change them
+        world.staff.is_auditor = auditor
+        await world.db.commit()
+        for r in (
+            await world.routes.set_model_rpm_limit(NS(), model_name="Org/Big-Model", rpm_limit="1", db=world.db),
+            await world.routes.set_default_rpm(NS(), default_rpm="1", db=world.db),
+        ):
+            assert r.headers["location"] == "/dashboard"
     world.who.id = None
     r = await world.routes.set_model_rpm_limit(NS(), model_name="Org/Big-Model", rpm_limit="1", db=world.db)
     assert r.headers["location"] == "/login"
@@ -795,7 +916,7 @@ def _sources():
 def test_every_admission_check_passes_the_model():
     """A call without it silently ignores the model's limit. The one exception
     is moderations, where the gateway picks the model, not the caller."""
-    calls, missing = 0, []
+    calls, missing, enforced = 0, [], []
     for path in _sources():
         for node in ast.walk(ast.parse(path.read_text())):
             if not isinstance(node, ast.Call):
@@ -803,10 +924,38 @@ def test_every_admission_check_passes_the_model():
             name = getattr(node.func, "attr", getattr(node.func, "id", ""))
             if name in ("_check_quota", "_shared_quota_check"):
                 calls += 1
-                if not any(k.arg == "model" for k in node.keywords):
+                model = next((k.value for k in node.keywords if k.arg == "model"), None)
+                if model is None:
                     missing.append((path.name, name))
+                elif path.name == "voice_api.py":  # it does not resolve aliases for routing
+                    assert ast.unparse(model).startswith("real_model_name("), ast.unparse(model)
+            elif name == "enforce_rpm":
+                enforced.append((path.name, len(node.args)))
     assert calls >= 18
     assert missing == [("v1_openai.py", "_shared_quota_check")]
+    assert len(enforced) == 5 and all(args == 4 for _, args in enforced), enforced
+
+
+def test_a_scanned_pdf_uploaded_in_chat_counts_as_a_request():
+    src = (_APP / "dashboard" / "chat.py").read_text()
+    call = src[src.index("await enforce_rpm("):]
+    assert src.count("await enforce_rpm(") == 1
+    assert 'real_model_name(ocr_config["model"])' in call[:call.index("ocr_result = await perform_ocr(")]
+
+
+def test_the_admin_forms_send_what_the_routes_read():
+    """A renamed field reads as blank, which removes the limit; so does a
+    stored 0 ("no limit") that the form shows as blank."""
+    pages = _APP / "dashboard" / "templates" / "admin"
+    user, groups, models = ((pages / f).read_text() for f in ("user_detail.html", "groups.html", "models.html"))
+    assert 'name="rpm_limit_override"' in user
+    assert "stats.quota.rpm_limit_override is not none else ''" in user
+    assert groups.count('name="rpm_limit"') == 2 and 'name="default_rpm"' in groups
+    assert "group.rpm_limit if group.rpm_limit is not none else ''" in groups
+    form = models[models.index('action="/admin/models/set-rpm-limit"'):]
+    assert 'name="rpm_limit"' in form[:form.index("</form>")] and 'name="model_name"' in form[:form.index("</form>")]
+    for source in ("user", "group", "default"):  # where the person's limit comes from
+        assert f'"{source}": "' in user
 
 
 @pytest.mark.parametrize("rel", ["api/video_api.py", "api/mesh_api.py"])
@@ -834,6 +983,11 @@ def test_migration_keeps_every_effective_limit():
     up, down = mig[mig.index("def upgrade"):mig.index("def downgrade")], mig[mig.index("def downgrade"):]
     # Someone on their group's number inherits it; anyone else keeps theirs.
     assert "SET q.rpm_limit_override = q.rpm_limit" in up and "WHERE q.rpm_limit <> g.rpm_limit" in up
+    # A group can be put on the default, and going back gives it a number again
+    # before the column stops accepting none.
+    assert "MODIFY COLUMN rpm_limit INT NULL" in up
+    assert (down.index("WHERE rpm_limit IS NULL") < down.index("MODIFY COLUMN rpm_limit INT NOT NULL")
+            < down.index("COALESCE(q.rpm_limit_override, g.rpm_limit)"))
     # Safe to run again after a failure part-way.
     assert "ADD COLUMN IF NOT EXISTS rpm_limit_override" in up
     # The previous release reads the old column on every request.

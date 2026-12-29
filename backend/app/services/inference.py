@@ -1498,10 +1498,13 @@ class InferenceService:
         user: User,
         api_key: ApiKey,
         http_request: Request,
+        skip_quota_check: bool = False,
     ) -> Dict[str, Any]:
-        """Handle image generation request."""
+        """Handle image generation request. ``skip_quota_check`` as in
+        stream_chat_completion: the image routes check before the policy judge."""
         started = time.monotonic()
-        await self._check_quota(user, api_key, model=request.model)
+        if not skip_quota_check:
+            await self._check_quota(user, api_key, model=request.model)
 
         db_request = await self._create_request_record(
             request, user, api_key, http_request, "/v1/images/generations",

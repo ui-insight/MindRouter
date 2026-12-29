@@ -93,21 +93,28 @@ def is_over_budget(user: Any, quota: Optional[Any], additional_cost: int = 0) ->
     return used + int(additional_cost) > budget
 
 
-def token_quota_exceeded(quota: Any, budget: int) -> LimitExceeded:
-    """The 429 for a used-up token budget."""
-    start = quota.budget_period_start
-    if start.tzinfo is None:  # MariaDB hands it back without one; it is UTC
-        start = start.replace(tzinfo=timezone.utc)
-    resets_at = start + timedelta(days=int(quota.budget_period_days))
-    seconds = max(1, int((resets_at - datetime.now(timezone.utc)).total_seconds()))
+def token_quota_exceeded(
+    quota: Optional[Any], budget: int, detail: str = "Token quota exceeded", needed: Optional[int] = None
+) -> LimitExceeded:
+    """The 429 for a used-up token budget or, with ``needed``, for one with too
+    little left for a job that is charged up front."""
+    token_budget: dict[str, Any] = {"tokens": budget, "used": 0, "resets_at": None}
+    seconds = None
+    if quota is not None:
+        start = quota.budget_period_start
+        if start.tzinfo is None:  # MariaDB hands it back without one; it is UTC
+            start = start.replace(tzinfo=timezone.utc)
+        resets_at = start + timedelta(days=int(quota.budget_period_days))
+        seconds = max(1, int((resets_at - datetime.now(timezone.utc)).total_seconds()))
+        token_budget.update(used=int(quota.tokens_used), resets_at=resets_at.isoformat())
+    if needed is not None:
+        token_budget["needed"] = needed
     # No Retry-After header: this can be weeks, and some clients would sleep.
-    return LimitExceeded("Token quota exceeded", {
+    return LimitExceeded(detail, {
         "exceeded": "token_budget",
         "model": None,
         "retry_after_seconds": seconds,
-        "limits": {"token_budget": {
-            "tokens": budget, "used": int(quota.tokens_used), "resets_at": resets_at.isoformat(),
-        }},
+        "limits": {"token_budget": token_budget},
     })
 
 

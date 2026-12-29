@@ -19,12 +19,16 @@ Covers:
 
 import importlib
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
+
+# Real, loaded before the stubs below take the package's place.
+from backend.app.core import quota_budget  # noqa: F401
 
 _api_dir = Path(__file__).resolve().parents[2] / "api"
 _core_dir = Path(__file__).resolve().parents[2] / "core"
@@ -330,9 +334,15 @@ async def test_create_video_over_concurrency_returns_429(monkeypatch):
 async def test_create_video_over_quota_returns_429(monkeypatch):
     _patch_crud(monkeypatch, config={"vid.enabled": True}, reserve_ok=False)
     _patch_registry(monkeypatch)
+    monkeypatch.setattr(_mod.crud, "get_user_quota", AsyncMock(return_value=SimpleNamespace(
+        token_budget_override=12000, tokens_used=9000, budget_period_days=30,
+        budget_period_start=datetime.now(timezone.utc))))
     with pytest.raises(HTTPException) as e:
         await create_video(_request({"prompt": "x"}), db=_db(), auth=_auth())
     assert e.value.status_code == 429
+    assert e.value.detail == "Insufficient token quota for this video (needs ~10,000 tokens)."
+    budget = e.value.rate_limit["limits"]["token_budget"]
+    assert (budget["tokens"], budget["used"], budget["needed"]) == (12000, 9000, 10000)
     # nothing persisted when the reservation is rejected
     _mod.crud.create_video_job.assert_not_awaited()
 

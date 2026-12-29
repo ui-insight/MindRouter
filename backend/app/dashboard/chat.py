@@ -1093,6 +1093,14 @@ async def chat_completions(
     # Commit user message + attachment links before streaming
     await db.commit()
 
+    # Before the web search below, which costs money. The message stays saved:
+    # the page has already emptied its input box.
+    service = InferenceService(db)
+    try:
+        await service._check_quota(user, api_key, model=model)
+    except HTTPException as e:
+        return JSONResponse({"error": e.detail}, status_code=e.status_code)
+
     # Load full conversation history from DB
     messages = await chat_crud.get_conversation_messages(db, conversation_id)
 
@@ -1194,8 +1202,6 @@ async def chat_completions(
     except Exception as e:
         return JSONResponse({"error": f"Invalid request: {e}"}, status_code=400)
 
-    service = InferenceService(db)
-
     if canonical.stream:
         # We need to capture the full response to save as assistant message
         async def generate():
@@ -1203,7 +1209,7 @@ async def chat_completions(
             normalized = ""
             try:
                 async for chunk in service.stream_chat_completion(
-                    canonical, user, api_key, request
+                    canonical, user, api_key, request, skip_quota_check=True
                 ):
                     # Parse chunk to capture content
                     if isinstance(chunk, bytes):
@@ -1272,7 +1278,7 @@ async def chat_completions(
     else:
         try:
             result = await service.chat_completion(
-                canonical, user, api_key, request
+                canonical, user, api_key, request, skip_quota_check=True
             )
             # Save assistant message
             assistant_content = ""

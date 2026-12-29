@@ -812,7 +812,8 @@ _RPM_WINDOW_SECONDS = 60
 # KEYS: the counters. ARGV: each counter's limit, then the window in seconds.
 # Returns {allowed, count, seconds left, count, seconds left, ...}. The expiry
 # is set only when a window starts: renewing it on every request would keep a
-# busy counter alive forever.
+# busy counter alive forever. Seconds are rounded up, so that whoever waits that
+# long finds the window over.
 _RPM_LUA = """
 local n, allowed, counts = #KEYS, 1, {}
 for i = 1, n do
@@ -822,13 +823,13 @@ end
 local out = {allowed}
 for i = 1, n do
   if allowed == 1 then counts[i] = redis.call('incr', KEYS[i]) end
-  local ttl = redis.call('ttl', KEYS[i])
+  local ttl = redis.call('pttl', KEYS[i])
   if ttl == -1 then
-    ttl = tonumber(ARGV[n + 1])
-    redis.call('expire', KEYS[i], ttl)
+    redis.call('expire', KEYS[i], ARGV[n + 1])
+    ttl = tonumber(ARGV[n + 1]) * 1000
   end
   out[#out + 1] = counts[i]
-  out[#out + 1] = math.max(ttl, 0)
+  out[#out + 1] = math.ceil(math.max(ttl, 0) / 1000)
 end
 return out
 """
