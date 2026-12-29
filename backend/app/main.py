@@ -350,6 +350,7 @@ _trend_warm_task: Optional[asyncio.Task] = None
 _dlp_task: Optional[asyncio.Task] = None
 _dlp_digest_task: Optional[asyncio.Task] = None
 _key_usage_task: Optional[asyncio.Task] = None
+_billing_task: Optional[asyncio.Task] = None
 
 
 async def _run_migrations() -> None:
@@ -417,7 +418,7 @@ async def _run_migrations() -> None:
 async def lifespan(app: FastAPI) -> AsyncGenerator:
     """Application lifespan manager."""
     global _cleanup_task, _redis_sync_task, _dlp_task, _dlp_digest_task, _cache_warm_task, _trend_warm_task
-    global _key_usage_task
+    global _key_usage_task, _billing_task
     logger.info("Starting MindRouter...")
 
     # OCR reads Office documents only when the image has LibreOffice
@@ -514,6 +515,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
     # API key usage counters are written in batches (services/key_usage.py)
     from backend.app.services import key_usage
     _key_usage_task = asyncio.create_task(key_usage.flush_loop())
+
+    # Monthly paid-model billing report (services/billing_report.py). Sleeps
+    # hourly and sends when the configured report day arrives; the CAS
+    # watermark on billing.last_sent_period is the dedup.
+    from backend.app.services.billing_report import billing_report_loop
+    _billing_task = asyncio.create_task(billing_report_loop())
 
     # DLP scans STORED audit content — with capture disabled it has
     # nothing to scan, which an operator should hear about once.
@@ -618,6 +625,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator:
             await key_usage.flush()
         except Exception:
             logger.exception("key_usage_final_flush_failed")
+    if _billing_task:
+        _billing_task.cancel()
+        try:
+            await _billing_task
+        except asyncio.CancelledError:
+            pass
     if _video_task:
         _video_task.cancel()
         try:

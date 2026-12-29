@@ -413,6 +413,7 @@ def env(inf, monkeypatch):
     monkeypatch.setattr(inf, "crud", e.crud)
     monkeypatch.setattr(inf, "_record_key_use", e.key_uses.append)
     monkeypatch.setattr(inf, "logger", e.logger)
+    monkeypatch.setattr(inf, "check_paid_model_access", AsyncMock(return_value=None))  # a free model
     monkeypatch.setattr(inf, "incr_inflight_tokens", AsyncMock())
     monkeypatch.setattr(inf, "decr_inflight_tokens", AsyncMock())
     return e
@@ -1535,6 +1536,9 @@ def lock_invariant_violations(inference_src, crud_src):
     reachable = streaming_reachable_methods(methods)
     uses = request_session_uses(methods, reachable)
     allowed = {f"arg:crud.{fn}" for fn in _ALLOWED_REQUEST_SESSION_READS}
+    # The paid-model gate is a plain SELECT, and it runs before the request
+    # row is created (asserted in TestLockInvariant).
+    allowed.add("arg:check_paid_model_access")
     problems = [
         f"{name}: self.db {use} on the streaming path after the request row commit"
         for name, use in uses
@@ -1644,7 +1648,14 @@ class TestLockInvariant:
                 if "self._create_request_record" in ast.unparse(stmt)
             )
             # Captured by the very next statement: no await in between.
-            assert ast.unparse(body[created_at + 1]) == "request_ids = _RequestIds.of(db_request)"
+            assert ast.unparse(body[created_at + 1]) == (
+                "request_ids = _RequestIds.of(db_request, paid_model=paid_model)"
+            )
+            gate = next(
+                i for i, stmt in enumerate(body)
+                if "check_paid_model_access" in ast.unparse(stmt)
+            )
+            assert gate < created_at
 
             (complete,) = _calls_named(fn, "self._complete_streaming_request")
             assert ast.unparse(complete.args[0]) == "request_ids"

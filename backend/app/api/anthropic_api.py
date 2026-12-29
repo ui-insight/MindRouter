@@ -35,7 +35,7 @@ from backend.app.core.translators.anthropic_in import AnthropicInTranslator
 from backend.app.db.models import ApiKey, User
 from backend.app.db.session import get_async_db
 from backend.app.logging_config import bind_request_context, get_logger
-from backend.app.services.inference import InferenceService
+from backend.app.services.inference import InferenceService, check_paid_model_access
 
 logger = get_logger(__name__)
 router = APIRouter(tags=["anthropic"])
@@ -123,6 +123,21 @@ async def messages(
 
     # Create inference service
     service = InferenceService(db)
+
+    # Refuse a paid model before any response starts: once a stream's 200 is
+    # out, the service's own check can only break the connection.
+    try:
+        await check_paid_model_access(db, canonical.model, api_key)
+    except HTTPException as e:
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse(
+            status_code=e.status_code,
+            content={
+                "type": "error",
+                "error": {"type": "permission_error", "message": str(e.detail)},
+            },
+        )
 
     # Handle streaming vs non-streaming
     if canonical.stream:

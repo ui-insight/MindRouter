@@ -14,6 +14,7 @@
 
 """SQLAlchemy database models for MindRouter."""
 
+import decimal
 from datetime import datetime
 from enum import Enum as PyEnum
 from typing import List, Optional
@@ -29,6 +30,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -136,6 +138,13 @@ class QuotaRequestStatus(str, PyEnum):
 
 class ServiceKeyRequestStatus(str, PyEnum):
     """Service key request status."""
+    PENDING = "pending"
+    APPROVED = "approved"
+    DENIED = "denied"
+
+
+class PaidKeyRequestStatus(str, PyEnum):
+    """Paid-key request status (billing account verification)."""
     PENDING = "pending"
     APPROVED = "approved"
     DENIED = "denied"
@@ -405,6 +414,14 @@ class ApiKey(Base, TimestampMixin):
     # and cannot meaningfully rotate it — the app does that for them.
     hidden: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("0"))
 
+    # --- Paid-key entitlement (migration 096) ------------------------------
+    # Set when an admin approves this key's paid-key request (billing account
+    # code verified). The inference gate reads is_paid from the key alone, with
+    # no join to the request table. billing_account_code is recorded for the
+    # audit trail and the monthly billing report.
+    is_paid: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("0"))
+    billing_account_code: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+
     # Relationships
     user: Mapped["User"] = relationship("User", back_populates="api_keys", foreign_keys=[user_id])
     promoted_by_user: Mapped[Optional["User"]] = relationship("User", foreign_keys=[promoted_by])
@@ -415,6 +432,7 @@ class ApiKey(Base, TimestampMixin):
         Index("ix_api_keys_status_user", "status", "user_id"),
         Index("ix_api_keys_is_service", "is_service"),
         Index("ix_api_keys_app_id", "app_id"),
+        Index("ix_api_keys_is_paid", "is_paid"),
     )
 
 
@@ -561,6 +579,99 @@ class ServiceKeyRequest(Base, TimestampMixin):
 
     __table_args__ = (
         Index("ix_service_key_requests_status", "status"),
+    )
+
+
+class PaidKeyRequest(Base, TimestampMixin):
+    """Request to make an API key a paid key (billing account verification).
+
+    Mirrors ServiceKeyRequest: the user designates one of their existing keys
+    and supplies an institutional billing account code; an admin verifies the
+    code exists and approves or denies. On approval the designated key gets
+    ``is_paid=True`` and the code recorded, in the same transaction.
+    """
+
+    __tablename__ = "paid_key_requests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    api_key_id: Mapped[int] = mapped_column(Integer, ForeignKey("api_keys.id"), nullable=False)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
+    billing_account_code: Mapped[str] = mapped_column(String(100), nullable=False)
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    status: Mapped[PaidKeyRequestStatus] = mapped_column(
+        Enum(PaidKeyRequestStatus, values_callable=_enum_values),
+        nullable=False,
+        default=PaidKeyRequestStatus.PENDING,
+    )
+
+    # Admin review
+    reviewed_by: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    review_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    # Relationships
+    api_key: Mapped["ApiKey"] = relationship("ApiKey", foreign_keys=[api_key_id])
+    user: Mapped["User"] = relationship("User", foreign_keys=[user_id])
+    reviewer: Mapped[Optional["User"]] = relationship("User", foreign_keys=[reviewed_by])
+
+    __table_args__ = (
+        Index("ix_paid_key_requests_status", "status"),
+    )
+
+
+class PaidUsage(Base):
+    """Durable ledger of paid-model usage, for billing.
+
+    One row per paid-model completion, written in the same transaction as the
+    request's completion accounting. This table is the source of truth for the
+    monthly billing report and is deliberately NOT touched by retention: the
+    requests table's archived_* offsets are per-user / per-key / per-model
+    only, with no user x model cross, so they cannot reconstruct a per-user
+    per-model bill once the request rows are deleted. The price in force at
+    completion is snapshotted here (price_per_million_*) along with the
+    computed cost, so a later price change never distorts a bill already
+    incurred. request_uuid is unique, making the write idempotent against the
+    completion path's retries.
+    """
+
+    __tablename__ = "paid_usage"
+
+    # SQLite (unit tests) only autoincrements an INTEGER primary key.
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
+    )
+    # NULL once the account is deleted: the charge outlives the user, and
+    # billed_to keeps who it belongs to (migration 102).
+    user_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
+    api_key_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("api_keys.id"), nullable=True)
+    billed_to: Mapped[Optional[str]] = mapped_column(String(600), nullable=True)
+    model: Mapped[str] = mapped_column(String(200), nullable=False)
+
+    prompt_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    completion_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    total_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+
+    # Price snapshot (USD per 1M tokens) + the computed cost, both fixed at
+    # write time.
+    price_per_million_prompt: Mapped[decimal.Decimal] = mapped_column(Numeric(12, 6), nullable=False)
+    price_per_million_completion: Mapped[decimal.Decimal] = mapped_column(Numeric(12, 6), nullable=False)
+    cost_usd: Mapped[decimal.Decimal] = mapped_column(Numeric(12, 6), nullable=False)
+
+    # Idempotency: the completion path retries; a retried write must not bill
+    # twice. One ledger row per request.
+    request_uuid: Mapped[str] = mapped_column(String(36), unique=True, nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    # Relationships
+    user: Mapped[Optional["User"]] = relationship("User", foreign_keys=[user_id])
+    api_key: Mapped[Optional["ApiKey"]] = relationship("ApiKey", foreign_keys=[api_key_id])
+
+    __table_args__ = (
+        Index("ix_paid_usage_user_created", "user_id", "created_at"),
+        Index("ix_paid_usage_created", "created_at"),
     )
 
 
@@ -789,6 +900,28 @@ class Model(Base, TimestampMixin):
     # State
     is_loaded: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     last_used: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Pricing (migration 095). A model is billable only when is_paid AND both
+    # prices are set; otherwise it behaves exactly as a free model. Prices are
+    # USD per 1,000,000 tokens. The price in force at completion is snapshotted
+    # onto each paid_usage ledger row, so a later price change never distorts a
+    # bill already incurred.
+    is_paid: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, server_default=text("0"))
+    price_per_million_prompt: Mapped[Optional[decimal.Decimal]] = mapped_column(
+        Numeric(12, 6), nullable=True
+    )
+    price_per_million_completion: Mapped[Optional[decimal.Decimal]] = mapped_column(
+        Numeric(12, 6), nullable=True
+    )
+
+    @property
+    def is_billable(self) -> bool:
+        """True when this model charges money: flagged paid AND both prices set."""
+        return bool(
+            self.is_paid
+            and self.price_per_million_prompt is not None
+            and self.price_per_million_completion is not None
+        )
 
     # Relationships
     backend: Mapped["Backend"] = relationship("Backend", back_populates="models")

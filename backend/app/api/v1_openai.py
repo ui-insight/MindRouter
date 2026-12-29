@@ -47,6 +47,7 @@ from backend.app.db.session import get_async_db
 from backend.app.logging_config import bind_request_context, get_logger
 from backend.app.services.image_policy import CATEGORY_OK
 from backend.app.services.inference import (
+    check_paid_model_access,
     InferenceService,
     apply_reasoning_history_policy,
     count_request_text_chars,
@@ -120,6 +121,9 @@ async def chat_completions(
 
     # Handle streaming vs non-streaming
     if canonical.stream:
+        # Refuse a paid model before the 200 goes out: the generator's own
+        # check only runs once streaming has begun.
+        await check_paid_model_access(db, canonical.model, api_key)
         return StreamingResponse(
             service.stream_chat_completion(canonical, user, api_key, request),
             media_type="text/event-stream",
@@ -189,6 +193,9 @@ async def completions(
     )
 
     if canonical.stream:
+        # Refuse a paid model before the 200 goes out: the generator's own
+        # check only runs once streaming has begun.
+        await check_paid_model_access(db, canonical.model, api_key)
         return StreamingResponse(
             service.stream_chat_completion(canonical, user, api_key, request),
             media_type="text/event-stream",
@@ -576,7 +583,11 @@ async def ocr(
     # One document = one request against the per-minute limit, and the token
     # quota is checked up front, before any page is converted. (Its chunks
     # skip the per-minute check; admission bounds them instead.)
-    await InferenceService(db)._check_quota(user, api_key)
+    # A paid model is refused here too, and is exempt from the token budget.
+    paid_model = await check_paid_model_access(db, model, api_key)
+    await InferenceService(db)._check_quota(
+        user, api_key, skip_budget=paid_model is not None
+    )
 
     # A document can take minutes. End this request's transaction now so it
     # does not hold a pooled connection the whole time (each chunk opens its
@@ -725,7 +736,10 @@ async def ocrmd(
     # See /v1/ocr: one request against the per-minute limit, quota checked
     # up front, and no pooled connection held for the whole document.
     try:
-        await InferenceService(db)._check_quota(user, api_key)
+        paid_model = await check_paid_model_access(db, model, api_key)
+        await InferenceService(db)._check_quota(
+            user, api_key, skip_budget=paid_model is not None
+        )
     except HTTPException as e:
         return PlainTextResponse(str(e.detail), status_code=e.status_code)
     await db.commit()

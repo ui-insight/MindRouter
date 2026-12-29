@@ -979,6 +979,8 @@ def _service(monkeypatch, stored, backend_reply=None):
     monkeypatch.setattr(session_mod, "get_async_db_context", lambda: _Db())
     monkeypatch.setattr(image_watermark, "apply_watermark_b64", marked)
     svc = InferenceService.__new__(InferenceService)
+    svc.db = MagicMock()
+    monkeypatch.setattr(inference_mod, "check_paid_model_access", AsyncMock(return_value=None))  # a free model
     svc._settings = MagicMock(backend_image_request_timeout=600)
     svc._make_inference_client = lambda read_timeout=None: httpx.AsyncClient(transport=httpx.MockTransport(handler))
     svc._registry = _registry()

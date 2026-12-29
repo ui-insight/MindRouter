@@ -464,6 +464,40 @@
                                                 {% endif %}
                                                 {% endif %}
                                             </div>
+
+                                            <h6>Pricing</h6>
+                                            <p class="small text-muted mb-1">USD per 1,000,000 tokens. A model is billable only when paid AND both prices are set; otherwise it is free. Only admin-approved paid keys may call a billable model.</p>
+                                            {% if not is_read_only %}
+                                            <form method="POST" action="/admin/models/set-pricing" class="mb-2">
+                                                <input type="hidden" name="model_name" value="{{ model_name }}">
+                                                <div class="form-check form-switch mb-2">
+                                                    <input class="form-check-input" type="checkbox" role="switch" id="is_paid_{{ loop.index }}" name="is_paid" value="1" {% if first.is_paid %}checked{% endif %}>
+                                                    <label class="form-check-label small" for="is_paid_{{ loop.index }}">Paid model</label>
+                                                </div>
+                                                <div class="row g-2 mb-2">
+                                                    <div class="col-6">
+                                                        <label class="form-label small mb-0" for="price_prompt_{{ loop.index }}">Prompt $/1M</label>
+                                                        <input type="text" class="form-control form-control-sm" id="price_prompt_{{ loop.index }}" name="price_per_million_prompt" value="{{ first.price_per_million_prompt if first.price_per_million_prompt is not none else '' }}" placeholder="e.g. 2.50">
+                                                    </div>
+                                                    <div class="col-6">
+                                                        <label class="form-label small mb-0" for="price_completion_{{ loop.index }}">Completion $/1M</label>
+                                                        <input type="text" class="form-control form-control-sm" id="price_completion_{{ loop.index }}" name="price_per_million_completion" value="{{ first.price_per_million_completion if first.price_per_million_completion is not none else '' }}" placeholder="e.g. 10.00">
+                                                    </div>
+                                                </div>
+                                                <button type="submit" class="btn btn-sm btn-outline-primary"><i class="bi bi-save"></i> Save pricing</button>
+                                            </form>
+                                            {% else %}
+                                            <p class="small mb-0">
+                                                {% if first.is_paid %}
+                                                <span class="badge bg-warning text-dark">Paid</span>
+                                                {% else %}
+                                                <span class="badge bg-secondary">Free</span>
+                                                {% endif %}
+                                                {% if first.price_per_million_prompt is not none %}
+                                                <span class="text-muted ms-1">${{ first.price_per_million_prompt }} / ${{ first.price_per_million_completion }} per 1M tokens</span>
+                                                {% endif %}
+                                            </p>
+                                            {% endif %}
                                         </div>
                                     </div>
 
