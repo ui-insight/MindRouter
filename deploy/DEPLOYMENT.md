@@ -694,7 +694,9 @@ docker compose -f docker-compose.prod.yml ps
 
 The schema command exits with status 0 when the database matches the new image, 1 when migrations are still pending (or there is no schema), 5 when a newer release migrated the database, and 6 when it cannot reach the database. The app runs the same check at startup and logs `schema_current`, or an error (`schema_behind`, `schema_missing`, `schema_ahead`) that names the revisions and the fix; `/readyz` reports it as `"schema": false`.
 
-Read the release notes before upgrading, and see [Upgrading an install from before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
+Read the release notes before upgrading, and see [Upgrading an install from before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
+
+Going back to a version before 2.9.138 needs a step first: see [Upgrading an install from before 2.9.138](#upgrading-an-install-from-before-29138).
 
 To roll back, check out the previous commit and run the previous image: `git checkout "$(cat ../mindrouter-rollback-commit)"`, `docker tag mindrouter-app:rollback <project>-app` (the image name `docker compose -f docker-compose.prod.yml images app` shows), then `docker compose -f docker-compose.prod.yml up -d`. A rollback does not undo migrations; if the new release changed the schema in a way the old code cannot use, restore the backup from step 4.
 
@@ -780,6 +782,34 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 ```
 
 **Going back.** MariaDB cannot run an upgraded data directory on an older version, so going back means restoring the backup from step 1 into an empty data directory. Leave the upgraded one where it is: set `MARIADB_IMAGE_TAG` to the old version and `MARIADB_HOST_PATH` (and `ARCHIVE_DB_HOST_PATH`) to new, empty directories in `.env`, start the databases, restore the dumps as in Backup and Restore, then start the app.
+
+## Upgrading an install from before 2.9.138
+
+From 2.9.138, a group's requests-per-minute (RPM) limit is read when a request arrives. Before, each account held a copy of it. [Update Application](#update-application) works unchanged, and everyone keeps the limit they had.
+
+People may notice a few things. Video jobs, 3D jobs and scanned PDFs uploaded in chat now count toward the limit, one request each. So does an image prompt sent to the API that the content policy refuses. A streamed request over the limit now gets a 429 instead of an empty answer. And a 429 now has a `Retry-After` header, so clients that honor it, such as the OpenAI Python library, wait and retry by themselves.
+
+**Check who has a limit of their own.** An account whose limit differed from its group's keeps that number as its own, so changes to the group's limit do not reach it. Some may be leftovers from an old group move. This lists them:
+
+```bash
+docker compose -f docker-compose.prod.yml exec -T mariadb sh -c \
+  'exec mariadb -uroot -p"$MYSQL_ROOT_PASSWORD" mindrouter' <<'SQL'
+SELECT u.username, g.name AS user_group, g.rpm_limit AS group_limit, q.rpm_limit_override AS own_limit
+FROM quotas q JOIN users u ON u.id = q.user_id JOIN `groups` g ON g.id = u.group_id
+WHERE q.rpm_limit_override IS NOT NULL AND u.deleted_at IS NULL ORDER BY g.name, u.username;
+SQL
+```
+
+To put someone back on the group's limit, clear *Aggregate RPM Limit Override* on their admin page.
+
+**Going back to a version before 2.9.138 needs one more step, before the others.** The old version starts on the new schema, but reads the old copies, which nothing has updated since the upgrade: accounts created since then get 30, and later changes to groups and people are ignored. While the new image is still in place, stop the app and undo the schema change, which writes the current limits back to the accounts:
+
+```bash
+docker compose -f docker-compose.prod.yml stop app
+docker compose -f docker-compose.prod.yml run --rm app alembic downgrade 092
+```
+
+Then roll back: with the commands the installer printed if `./install.sh` did the upgrade, otherwise as described in [Update Application](#update-application). No restore is needed, unless the upgrade also moved MariaDB to a new version (going back to a version before 2.9.127): then follow *Going back* under [Upgrading MariaDB](#upgrading-mariadb) instead, which restores the backup from before the upgrade. Limits set on models do not apply in the old version.
 
 ## Upgrading an install from before 2.9.127
 

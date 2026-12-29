@@ -33,6 +33,7 @@ tracked, evicting the least-recently-used key when full, so a flood of
 distinct identities cannot grow it without limit.
 """
 
+import math
 import threading
 import time
 from collections import OrderedDict
@@ -81,49 +82,38 @@ class InMemoryRateLimiter:
         while len(self._buckets) > self._max_keys:
             self._buckets.popitem(last=False)
 
-    def check(self, key: str, limit: int, now: float | None = None) -> tuple[bool, int]:
-        """Register a request and report whether it is allowed.
-
-        Mirrors :func:`check_rpm`'s contract: returns
-        ``(allowed, current_count)`` where *current_count* includes this
-        request when allowed, and excludes it (the pre-existing count in
-        the window) when denied.
-        """
-        if limit <= 0:
-            return True, 0
+    def check(
+        self, limits: list[tuple[str, int]], now: float | None = None
+    ) -> tuple[bool, list[tuple[int, int]]]:
+        """Count one request against every limit, or against none when one of
+        them is full. Same contract as :func:`check_rpm`: ``(allowed,
+        [(count, seconds until the window resets), ...])``."""
         if now is None:
             now = time.monotonic()
         with self._lock:
-            entry = self._buckets.get(key)
-            if entry is None or now - entry[1] >= self._window:
-                # New key or expired window: start a fresh window at 1.
-                self._buckets[key] = (1, now)
-                self._buckets.move_to_end(key)
-                self._prune(now)
-                return True, 1
-            count, start = entry
-            if count >= limit:
-                # Over the limit — do not count this request (matches the
-                # Redis path, which decrements back after detecting the
-                # overflow and returns the pre-request count).
-                self._buckets.move_to_end(key)
-                return False, count
-            count += 1
-            self._buckets[key] = (count, start)
-            self._buckets.move_to_end(key)
-            return True, count
+            windows = []
+            for key, _ in limits:
+                count, start = self._buckets.get(key, (0, now))
+                windows.append((0, now) if now - start >= self._window else (count, start))
+            allowed = all(count < limit for (count, _), (_, limit) in zip(windows, limits))
+            if allowed:
+                windows = [(count + 1, start) for count, start in windows]
+                for (key, _), window in zip(limits, windows):
+                    self._buckets[key] = window
+            for key, _ in limits:
+                if key in self._buckets:
+                    self._buckets.move_to_end(key)
+            self._prune(now)
+            return allowed, [(count, math.ceil(start + self._window - now)) for count, start in windows]
 
 
 # Process-wide singleton used by the Redis client's fallback path.
 _limiter = InMemoryRateLimiter()
 
 
-def check_rpm_local(key: str, rpm_limit: int) -> tuple[bool, int]:
-    """In-process fallback for :func:`check_rpm` when Redis is down.
-
-    Same ``(allowed, current_count)`` contract as the Redis limiter.
-    """
-    return _limiter.check(key, rpm_limit)
+def check_rpm_local(limits: list[tuple[str, int]]) -> tuple[bool, list[tuple[int, int]]]:
+    """In-process fallback for :func:`check_rpm` when Redis is down."""
+    return _limiter.check(limits)
 
 
 def reset_local_limiter() -> None:

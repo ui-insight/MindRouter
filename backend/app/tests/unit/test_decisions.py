@@ -1179,7 +1179,7 @@ def _crud():
 
 
 async def _call(body, cfg=None, availability="available", outcome=None, registry=None, path="/v1/systemone",
-                crud=None, db=None, decide=None, upstream_backend=None):
+                crud=None, db=None, decide=None, upstream_backend=None, quota=None):
     backend = MagicMock(name="vllm_logprobs")
     backend.name = "vllm_logprobs"
     if decide is not None:
@@ -1190,7 +1190,7 @@ async def _call(body, cfg=None, availability="available", outcome=None, registry
         backend.decide = AsyncMock(return_value=outcome or _outcome())
     crud = crud or _crud()
     db = db or MagicMock(commit=AsyncMock(), rollback=AsyncMock())
-    quota = AsyncMock()
+    quota = quota or AsyncMock()
     response = MagicMock(headers={})
     with (
         patch.object(api, "get_decisions_config", AsyncMock(return_value={**_CFG, **(cfg or {})})),
@@ -1218,6 +1218,7 @@ class TestRoute:
         assert result["usage"] == {"input_tokens": 56, "output_tokens": 1}
         assert result["id"].startswith("dec-") and response.headers["x-typesafe-request-id"] == result["id"]
         quota.assert_awaited_once()
+        assert quota.await_args.kwargs == {"model": "qwen3.8-27b"}  # the real name, for its own RPM limit
         backend.decide.assert_awaited_once()
         assert backend.decide.call_args.kwargs == {"fanout": 4, "backend_concurrency": 4}
         kw = crud.update_request_completed.call_args.kwargs
@@ -2379,6 +2380,33 @@ class TestFallback:
         second = crud.create_request.call_args_list[1].kwargs["parameters"]
         assert second["fallback_from"] == "clef" and "fallback_from" not in crud.create_request.call_args_list[0].kwargs["parameters"]
         quota.assert_awaited_once()                                    # one request, one quota check
+
+    async def test_the_alternatives_own_rpm_limit_still_applies(self, monkeypatch):
+        """Else a busy model's fallback is a way around the limit of the model
+        that answers. The caller gets the first model's error, as when the
+        alternative cannot take the request for any other reason."""
+        enforce = AsyncMock(side_effect=HTTPException(429, "Rate limit exceeded"))
+        monkeypatch.setattr(api, "enforce_model_rpm", enforce)
+        ub = _clef_backend(DecisionBackendError("decision upstream unreachable", 503))
+        with pytest.raises(HTTPException) as exc:
+            await _call(_BODY, cfg=_FB_CFG, upstream_backend=ub)
+        assert exc.value.status_code == 503
+        exc.value.mocks[0].decide.assert_not_awaited()
+        assert enforce.await_args.args[1:] == ("qwen3.8-27b",)
+
+    @pytest.mark.parametrize("exceeded,status_code", [("model", 503), ("aggregate", 429), ("token_budget", 429)])
+    async def test_a_full_alternative_to_a_model_known_to_be_down(self, exceeded, status_code):
+        """A 429 naming a model the caller never asked for would tell it to slow
+        down the wrong one. Its own limits are its own business."""
+        from backend.app.core.limit_errors import LimitExceeded
+
+        refused = AsyncMock(side_effect=LimitExceeded("Rate limit exceeded", {"exceeded": exceeded}, 9))
+        ub = _clef_backend()
+        with pytest.raises(HTTPException) as exc:
+            await _call(_BODY, cfg=_FB_CFG, upstream_backend=ub, registry=_monitored((42, "unhealthy")), quota=refused)
+        assert exc.value.status_code == status_code
+        assert refused.await_args.kwargs == {"model": "qwen3.8-27b"}
+        exc.value.mocks[0].decide.assert_not_awaited()
 
     async def test_the_callers_own_mistake_is_not_retried_elsewhere(self):
         refused = so.SystemOneValidationError([{"loc": ["body", "questions"], "msg": "no", "type": "value_error"}], "refused")

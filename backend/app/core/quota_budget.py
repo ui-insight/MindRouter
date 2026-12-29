@@ -49,7 +49,10 @@ The rule
 there is one rule rather than two), and a user with no group has no budget.
 """
 
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
+
+from backend.app.core.limit_errors import LimitExceeded
 
 # A budget of 0 means "no limit" — the semantics groups.token_budget has
 # always had. Exported so callers express intent instead of comparing to 0.
@@ -90,6 +93,33 @@ def is_over_budget(user: Any, quota: Optional[Any], additional_cost: int = 0) ->
     return used + int(additional_cost) > budget
 
 
+def token_quota_exceeded(
+    quota: Optional[Any], budget: int, detail: str = "Token quota exceeded", needed: Optional[int] = None
+) -> LimitExceeded:
+    """The 429 for a used-up token budget or, with ``needed``, for one with too
+    little left for a job that is charged up front."""
+    token_budget: dict[str, Any] = {"tokens": budget, "used": 0, "resets_at": None}
+    seconds = None
+    if quota is not None:
+        start = quota.budget_period_start
+        if start.tzinfo is None:  # MariaDB hands it back without one; it is UTC
+            start = start.replace(tzinfo=timezone.utc)
+        resets_at = start + timedelta(days=int(quota.budget_period_days))
+        seconds = max(1, int((resets_at - datetime.now(timezone.utc)).total_seconds()))
+        token_budget.update(used=int(quota.tokens_used), resets_at=resets_at.isoformat())
+    if needed is not None:
+        token_budget["needed"] = needed
+        if needed > budget:  # it will not fit in the next period either
+            seconds = None
+    # No Retry-After header: this can be weeks, and some clients would sleep.
+    return LimitExceeded(detail, {
+        "exceeded": "token_budget",
+        "model": None,
+        "retry_after_seconds": seconds,
+        "limits": {"token_budget": token_budget},
+    })
+
+
 def budget_source(user: Any, quota: Optional[Any] = None) -> str:
     """Where the budget came from — for admin UI and audit clarity."""
     override = getattr(quota, "token_budget_override", None) if quota is not None else None
@@ -124,43 +154,3 @@ def parse_budget_override(raw: Optional[str]) -> Optional[int]:
     if value < 0:
         raise ValueError("Token budget override cannot be negative (0 means unlimited)")
     return value
-
-
-
-def rpm_after_admin_edit(
-    *,
-    current_rpm: Optional[int],
-    previous_group_id: Optional[int],
-    new_group_id: Optional[int],
-    new_group_rpm: Optional[int],
-    submitted_rpm: Optional[int] = None,
-) -> Optional[int]:
-    """The RPM a user's quota row should hold after an admin edits the user.
-
-    Unlike the token budget, RPM is not resolved from the group at request
-    time: it is copied into ``quotas.rpm_limit`` when the account is created,
-    and changing a group's RPM pushes the new value to its members. Moving a
-    user to another group never copied anything, so the user kept the old
-    group's RPM. On 2026-09-15 an account was moved into power-users
-    (1500 RPM) through the Edit User page, whose RPM field is pre-filled with
-    the current value, and it stayed at 200 for three months.
-
-    The rule:
-      * an RPM the admin typed (``submitted_rpm`` differs from
-        ``current_rpm``) always wins;
-      * otherwise, when the group changed, the new group's RPM applies;
-      * otherwise nothing changes.
-
-    An admin who changes the group and wants to keep the old RPM exactly has
-    to set it again afterwards: the pre-filled value cannot be told apart
-    from a deliberate one. Following the group is the safer default.
-    """
-    if submitted_rpm is not None and submitted_rpm != current_rpm:
-        return submitted_rpm
-    if (
-        new_group_id is not None
-        and new_group_id != previous_group_id
-        and new_group_rpm is not None
-    ):
-        return new_group_rpm
-    return current_rpm

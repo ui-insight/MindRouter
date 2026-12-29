@@ -297,7 +297,7 @@ async def _call(api, handler_name, upload, *, libreoffice, perform=None):
         def __init__(self, db):
             pass
 
-        async def _check_quota(self, user, api_key, check_rpm=True):
+        async def _check_quota(self, user, api_key, check_rpm=True, model=None):
             record["quota"] += 1
 
     perform = perform or AsyncMock(return_value=dict(_RESULT))

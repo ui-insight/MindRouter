@@ -234,7 +234,9 @@ class Group(Base, TimestampMixin):
     display_name: Mapped[str] = mapped_column(String(100), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     token_budget: Mapped[int] = mapped_column(BigInteger, nullable=False, default=100000)
-    rpm_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
+    # Aggregate requests per minute for each member, all models together. NULL =
+    # the MindRouter-wide default, 0 = no limit. Read only in core/rpm_limits.py.
+    rpm_limit: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     scheduler_weight: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     is_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     is_auditor: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -366,7 +368,8 @@ class ApiKey(Base, TimestampMixin):
     last_used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     usage_count: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
 
-    # Rate limiting overrides (null = use quota defaults)
+    # Aggregate requests per minute for this key, in place of the person's; NULL
+    # or 0 = not set. Read only in core/rpm_limits.py.
     rpm_limit: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
     # Service key fields
@@ -469,7 +472,11 @@ class Quota(Base, TimestampMixin):
     )
     budget_period_days: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
 
-    # Rate limits
+    # Aggregate requests per minute for this person. NULL inherits the group's
+    # limit (the norm), 0 = no limit. Read only in core/rpm_limits.py.
+    rpm_limit_override: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # Not read since 2.9.138: the copy of the group's limit the previous
+    # release enforced, kept so the code can be rolled back. To be dropped.
     rpm_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
 
     # Scheduler weight override (null = use role default)

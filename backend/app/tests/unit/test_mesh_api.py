@@ -17,6 +17,7 @@ import base64
 import importlib.util
 import io
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -24,6 +25,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import HTTPException
 from PIL import Image
+
+# Real ones, loaded before the stubs below take the package's place.
+from backend.app.core import image_formats, quota_budget, rpm_limits  # noqa: F401
 
 _APP = Path(__file__).resolve().parents[2]
 _MISSING = object()
@@ -127,6 +131,7 @@ def env(monkeypatch, tmp_path):
     crud.compute_mesh_token_cost = AsyncMock(return_value=10000)
     crud.reserve_mesh_tokens = AsyncMock(return_value=True)
     crud.incr_quota_redis = AsyncMock()
+    crud.get_user_quota = AsyncMock(return_value="the quota row")
     crud.create_request = AsyncMock(return_value=SimpleNamespace(id=100))
     crud.create_mesh_job = AsyncMock(side_effect=lambda db, **kw: _job(**{k: v for k, v in kw.items() if k in (
         "seed", "texture", "texture_size", "target_faces", "remove_background", "model_options")}))
@@ -135,6 +140,7 @@ def env(monkeypatch, tmp_path):
     crud.delete_mesh_job = AsyncMock()
     crud.request_cancel_mesh_job = AsyncMock()
     monkeypatch.setattr(api, "crud", crud)
+    monkeypatch.setattr(api, "enforce_rpm", AsyncMock())
 
     reg = MagicMock()
     reg.resolve_alias = MagicMock(side_effect=lambda m: ({"default-mesh": MODEL}.get(m, m), None))
@@ -270,9 +276,15 @@ def test_storage_cap_is_507(env):
 
 def test_insufficient_quota_is_429_and_nothing_is_written(env):
     env.crud.reserve_mesh_tokens.return_value = False
+    env.crud.get_user_quota.return_value = SimpleNamespace(
+        token_budget_override=12000, tokens_used=9000, budget_period_days=30,
+        budget_period_start=datetime.now(timezone.utc))
     with pytest.raises(HTTPException) as info:
         _submit()
-    assert _code(info) == 429
+    assert _code(info) == 429 and info.value.detail == "Insufficient token quota for this mesh (needs 10,000 tokens)."
+    assert info.value.rate_limit["exceeded"] == "token_budget"
+    budget = info.value.rate_limit["limits"]["token_budget"]
+    assert (budget["tokens"], budget["used"], budget["needed"]) == (12000, 9000, 10000)
     env.crud.create_mesh_job.assert_not_called()
     assert not any(env.root.rglob("*.input.*"))
 
@@ -295,6 +307,9 @@ def test_submit_stores_the_input_and_queues_the_job(env):
     env.crud.compute_mesh_token_cost.assert_awaited_with(api.crud.compute_mesh_token_cost.call_args.args[0], texture=False)
     env.crud.incr_quota_redis.assert_awaited_once_with(7, 10000)
     assert env.crud.create_request.call_args.kwargs["modality"] == "mesh_generation"
+    # One request toward the person's aggregate limit, and the model's own if it has one.
+    api.enforce_rpm.assert_awaited_once()
+    assert api.enforce_rpm.await_args.args[1] == "the quota row" and api.enforce_rpm.await_args.args[3] == MODEL
 
 
 def test_seed_is_random_when_omitted(env):

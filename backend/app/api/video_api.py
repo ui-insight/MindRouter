@@ -33,10 +33,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.model_availability import (
     AVAILABLE,
+    UNKNOWN,
     model_availability,
     openai_error,
 )
 from backend.app.api.auth import authenticate_request
+from backend.app.core.quota_budget import effective_token_budget, token_quota_exceeded
+from backend.app.core.rpm_limits import enforce_rpm
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.db import crud
 from backend.app.db.models import (
@@ -293,6 +296,16 @@ async def submit_video_job(
     if _availability != AVAILABLE:
         _code, _detail, _headers = openai_error(model, _availability)
         raise HTTPException(status_code=_code, detail=_detail, headers=_headers)
+    # The check above compares names in the database, where "ltx " and "ltx" are
+    # equal. Go on with the served name, so its limit and its record apply.
+    served = {n.casefold(): n for n in await _video_model_names(registry)}
+    if model.strip().casefold() not in served:
+        _code, _detail, _headers = openai_error(model, UNKNOWN)
+        raise HTTPException(status_code=_code, detail=_detail, headers=_headers)
+    model = served[model.strip().casefold()]
+
+    # A submit is one request, like any other.
+    await enforce_rpm(user, await crud.get_user_quota(db, user.id), api_key, model)
 
     # ── Per-user concurrency (fairness on a one-render-at-a-time GPU) ──
     active = await crud.count_active_video_jobs_for_user(db, user.id)
@@ -328,8 +341,9 @@ async def submit_video_job(
     # actually bounds spend across concurrent submissions.
     cost = await crud.compute_video_token_cost(db, seconds=float(seconds), quality=quality, size=size)
     if not await crud.reserve_video_tokens(db, user, cost):
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        quota = await crud.get_user_quota(db, user.id)  # the reservation may have started a new period
+        raise token_quota_exceeded(
+            quota, effective_token_budget(user, quota), needed=cost,
             detail=f"Insufficient token quota for this video (needs ~{cost:,} tokens).",
         )
 

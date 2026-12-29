@@ -126,7 +126,8 @@ Rules: one hop only (the alternative's own fallback is not followed). A
 request error (422) is never retried elsewhere, and neither is an unexpected
 failure in MindRouter itself. The alternative is not used when the request
 does not fit it (more than 20 choice options on a letter-scoring model, images
-to a model that cannot see): the original error is returned instead. When a
+to a model that cannot see), or when the caller has reached the alternative's
+own requests-per-minute limit: the original error is returned instead. When a
 fallback answers after a failed attempt there are two audit rows, the failed
 one and the answer, each under its own model; quota is charged once, for the
 answer. `mindrouter_decisions_fallbacks_total{requested,answered_by}` counts
@@ -259,7 +260,7 @@ its SDK parses.
 | `401` | Missing or invalid MindRouter API key |
 | `404` | The decisions API is disabled on this server |
 | `422` | Invalid request. `detail` is a list of `{loc, msg, type}` with `loc` starting at `body`, e.g. `["body", "questions", "urgency", "score", "criteria"]`. Also: `model` not offered here, state over the server's limit, an invalid image or images sent to a model that cannot see, more than 20 choice options on a vLLM model, text that is not valid Unicode (an unpaired surrogate) or a non-finite number anywhere in the body, or the upstream model rejecting the content. |
-| `429` | Token quota or requests-per-minute limit |
+| `429` | Token quota or requests-per-minute limit; the body says which ([The 429 response](index.md#the-429-response)) |
 | `500` | Unexpected failure (the request is still recorded as failed) |
 | `502` | The model's server failed or returned an invalid reply, and no fallback could answer. Nothing is charged. |
 | `503` | Model unavailable, no healthy replica, or the upstream is busy or known to be down, and no fallback could answer. `Retry-After` is set where known. |

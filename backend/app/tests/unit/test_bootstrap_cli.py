@@ -382,7 +382,7 @@ async def test_creates_the_admin_with_quota_key_and_audit_entry(db):
     assert verify_password("a-long-password-123", user.password_hash)
     assert user.last_direct_login_at is not None
     quota = (await db.execute(select(Quota))).scalar_one()
-    assert (quota.user_id, quota.rpm_limit) == (user.id, 1000)
+    assert (quota.user_id, quota.rpm_limit_override) == (user.id, None)  # follows the group
     key = (await db.execute(select(ApiKey))).scalar_one()
     assert created.api_key.startswith(API_KEY_PREFIX)
     assert key.key_sha256 == hashlib.sha256(created.api_key.encode()).hexdigest()

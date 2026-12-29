@@ -1089,6 +1089,10 @@ summary() {  # mode
 
 rollback_note() {  # from-version backup-dir old-commit
   say ""
+  ver_ge "$1" 2.9.138 || {
+    say "Before these commands, follow deploy/DEPLOYMENT.md, \"Upgrading an install from"
+    say "before 2.9.138\": going back past that version needs a step first."
+  }
   say "To go back to $1:"
   say "  git checkout $3"
   say "  cp $2/env .env"

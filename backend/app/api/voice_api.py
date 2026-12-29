@@ -19,13 +19,14 @@ import time
 from typing import List, Optional, Tuple
 
 import httpx
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.auth import authenticate_request
-from backend.app.core.quota_budget import effective_token_budget
+from backend.app.core.quota_budget import effective_token_budget, token_quota_exceeded
+from backend.app.core.rpm_limits import enforce_rpm, real_model_name
 from backend.app.db import crud
 from backend.app.db.models import ApiKey, Modality, RequestStatus, User
 from backend.app.db.session import get_async_db
@@ -68,31 +69,18 @@ class TTSRequest(BaseModel):
 # Helpers
 # ---------------------------------------------------------------------------
 
-async def _check_quota(db: AsyncSession, user: User, api_key: ApiKey = None):
-    """Check if user has sufficient quota."""
+async def _check_quota(
+    db: AsyncSession, user: User, api_key: ApiKey = None, model: Optional[str] = None
+):
+    """Check that the user has quota left and is under their aggregate
+    requests-per-minute limit and, when the request has one, ``model``'s own."""
     await crud.reset_quota_if_needed(db, user.id)
     quota = await crud.get_user_quota(db, user.id)
     budget = effective_token_budget(user, quota)
     if quota and budget > 0 and quota.tokens_used >= budget:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Token quota exceeded",
-        )
+        raise token_quota_exceeded(quota, budget)
 
-    # RPM rate limit (Redis-backed, shared across all workers)
-    rpm_limit = 0
-    if api_key and api_key.rpm_limit:
-        rpm_limit = api_key.rpm_limit
-    elif quota:
-        rpm_limit = quota.rpm_limit
-    if rpm_limit > 0:
-        from backend.app.core.redis_client import check_rpm
-        allowed, current = await check_rpm(f"user:{user.id}", rpm_limit)
-        if not allowed:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Rate limit exceeded: {rpm_limit} requests per minute (current: {current})",
-            )
+    await enforce_rpm(user, quota, api_key, model)
 
 
 async def _record_and_complete(
@@ -168,7 +156,7 @@ async def tts_speech(
     """
     user, api_key = auth
 
-    await _check_quota(db, user, api_key)
+    await _check_quota(db, user, api_key, model=real_model_name(body.model))
 
     _validate_model_format(body.model)
 
@@ -390,7 +378,14 @@ async def stt_transcriptions(
     """
     user, api_key = auth
 
-    await _check_quota(db, user, api_key)
+    stt_default = await crud.get_config_json(db, "voice.stt_model", "whisper-large-v3-turbo")
+    requested_model = (model or "").strip()
+    if not requested_model or requested_model.lower() in _STT_MODEL_ALIASES:
+        stt_model = stt_default
+    else:
+        stt_model = requested_model
+
+    await _check_quota(db, user, api_key, model=real_model_name(stt_model))
 
     if model is not None and model.strip():
         _validate_model_format(model.strip())
@@ -417,13 +412,6 @@ async def stt_transcriptions(
     if target is None:
         raise HTTPException(status_code=500, detail="STT service URL not configured")
     stt_url = target.url
-
-    stt_default = await crud.get_config_json(db, "voice.stt_model", "whisper-large-v3-turbo")
-    requested_model = (model or "").strip()
-    if not requested_model or requested_model.lower() in _STT_MODEL_ALIASES:
-        stt_model = stt_default
-    else:
-        stt_model = requested_model
 
     headers = {}
     if target.api_key:

@@ -47,6 +47,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.api.auth import authenticate_request
 from backend.app.api.model_availability import AVAILABLE, model_availability, openai_error
 from backend.app.api.voice_api import _check_quota
+from backend.app.core.limit_errors import LimitExceeded
+from backend.app.core.rpm_limits import enforce_model_rpm
 from backend.app.core.scheduler.queue import JobModality
 from backend.app.core.scheduler.upstream_dispatch import (
     NoReplica,
@@ -343,13 +345,21 @@ async def systemone(
     except _Unavailable as unavailable:
         # Known to be down before any work is done: go straight to the alternative.
         target = await _prepare_fallback(name, **ctx)
+        down = HTTPException(unavailable.status_code, detail=unavailable.detail, headers=unavailable.headers)
         if target is None:
-            raise HTTPException(unavailable.status_code, detail=unavailable.detail, headers=unavailable.headers) from None
+            raise down from None
         fallback = {"requested": name, "reason": unavailable.reason}
 
     # Quota + RPM BEFORE any GPU work, like every endpoint that dispatches
     # outside InferenceService (voice, moderations).
-    await _check_quota(db, user, api_key)
+    try:
+        await _check_quota(db, user, api_key, model=target.model)
+    except LimitExceeded as e:
+        if fallback and e.rate_limit["exceeded"] == "model":
+            # Only the alternative is full. Report what is wrong with the model
+            # that was asked for, as when it fails while answering (below).
+            raise down from None
+        raise
 
     async def attempt(target: _Target, fallback: dict | None):
         """One model's try at the request: its audit row, the call, and the
@@ -506,6 +516,11 @@ async def systemone(
         # failed one, so each model's record stays true.
         alternative = await _prepare_fallback(name, **ctx) if failed.retryable and fallback is None else None
         if alternative is None:
+            raise failed.error from None
+        try:
+            # Already counted, but the alternative may have a limit of its own.
+            await enforce_model_rpm(user, alternative.model)
+        except HTTPException:
             raise failed.error from None
         fallback = {"requested": name, "reason": failed.reason}
         target = alternative

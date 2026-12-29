@@ -540,7 +540,7 @@ def _answer(**over):
 
 
 async def _call(body, cfg=None, answer=None, extract=None, registry=None, path="/v1/systemone/extract",
-                screen=None, crud=None, dlp_on=True):
+                screen=None, crud=None, dlp_on=True, quota=None):
     backend = MagicMock()
     backend.name = "systemone_extract_upstream"
     if extract is not None:
@@ -549,7 +549,7 @@ async def _call(body, cfg=None, answer=None, extract=None, registry=None, path="
         backend.extract = AsyncMock(return_value=answer or _answer())
     crud = crud or _crud()
     db = MagicMock(commit=AsyncMock(), rollback=AsyncMock())
-    quota = AsyncMock()
+    quota = quota or AsyncMock()
     response = MagicMock(headers={})
     screen_mock = AsyncMock(side_effect=screen) if callable(screen) else AsyncMock(return_value=screen)
     alert = AsyncMock()
@@ -590,6 +590,7 @@ class TestRoute:
     async def test_it_is_metered_input_plus_output_with_the_state_charged_once(self):
         m = await _call(BODY)
         m.quota.assert_awaited_once()
+        assert m.quota.await_args.kwargs == {"model": "clairic"}  # its own RPM limit applies
         # The row records all 2,008 input tokens processed; quota is charged the
         # state and schema once (37 + 0 + 1,601) plus 31 output, as decisions do
         # not charge prefix-cached tokens twice.
@@ -702,6 +703,29 @@ class TestRoute:
         m = await _call(BODY, cfg={"fallbacks": {"clairic": "flash"}}, registry=reg)
         assert m.backend.extract.await_count == 1 and m.result["model"] == "flash"
         assert m.result["metadata"]["fallback"] == {"requested": "clairic", "reason": "unhealthy"}
+
+    async def test_the_alternatives_own_rpm_limit_still_applies(self, monkeypatch):
+        """As on /v1/systemone: a failing model's fallback is not a way around
+        the limit of the model that answers."""
+        enforce = AsyncMock(side_effect=HTTPException(429, "Rate limit exceeded"))
+        monkeypatch.setattr(api, "enforce_model_rpm", enforce)
+        with pytest.raises(HTTPException) as e:
+            await _call(BODY, cfg={"fallbacks": {"clairic": "flash"}}, extract=ExtractBackendError("busy", 503))
+        assert e.value.status_code == 503 and e.value.mocks.backend.extract.await_count == 1
+        assert enforce.await_args.args[1:] == ("flash",)
+
+    @pytest.mark.parametrize("exceeded,status_code", [("model", 503), ("aggregate", 429), ("token_budget", 429)])
+    async def test_a_full_alternative_to_a_server_known_to_be_down(self, exceeded, status_code):
+        """A 429 must not name a model the caller never asked for."""
+        from backend.app.core.limit_errors import LimitExceeded
+
+        refused = AsyncMock(side_effect=LimitExceeded("Rate limit exceeded", {"exceeded": exceeded}, 9))
+        reg = _registry(lambda url: (9, "unhealthy") if url == "https://m:8001" else (None, None))
+        with pytest.raises(HTTPException) as e:
+            await _call(BODY, cfg={"fallbacks": {"clairic": "flash"}}, registry=reg, quota=refused)
+        assert e.value.status_code == status_code
+        assert refused.await_args.kwargs == {"model": "flash"}
+        e.value.mocks.backend.extract.assert_not_awaited()
 
     async def test_a_known_down_server_without_a_fallback_is_503(self):
         with pytest.raises(HTTPException) as e:

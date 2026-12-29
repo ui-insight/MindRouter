@@ -808,7 +808,37 @@ _RPM_KEY_PREFIX = "rpm:"
 _RPM_WINDOW_SECONDS = 60
 
 
-def _rpm_fallback(key: str, rpm_limit: int) -> tuple[bool, int]:
+# Count a request against every key, or against none when one of them is full.
+# KEYS: the counters. ARGV: each counter's limit, then the window in seconds.
+# Returns {allowed, count, seconds left, count, seconds left, ...}. The expiry
+# is set only when a window starts: renewing it on every request would keep a
+# busy counter alive forever. Seconds are rounded up, so that whoever waits that
+# long finds the window over.
+_RPM_LUA = """
+local n, allowed, counts = #KEYS, 1, {}
+for i = 1, n do
+  counts[i] = tonumber(redis.call('get', KEYS[i]) or '0')
+  if counts[i] >= tonumber(ARGV[i]) then allowed = 0 end
+end
+local out = {allowed}
+for i = 1, n do
+  if allowed == 1 then counts[i] = redis.call('incr', KEYS[i]) end
+  local ttl = redis.call('pttl', KEYS[i])
+  if ttl == -1 then
+    redis.call('expire', KEYS[i], ARGV[n + 1])
+    ttl = tonumber(ARGV[n + 1]) * 1000
+  end
+  out[#out + 1] = counts[i]
+  out[#out + 1] = math.ceil(math.max(ttl, 0) / 1000)
+end
+return out
+"""
+
+# (allowed, [(requests counted in this window, seconds until it resets), ...])
+RpmCheck = tuple[bool, list[tuple[int, int]]]
+
+
+def _rpm_fallback(limits: list[tuple[str, int]]) -> RpmCheck:
     """Consult the bounded in-process limiter when Redis is unavailable.
 
     Gated by ``settings.rate_limit_local_fallback`` (default True). When
@@ -817,55 +847,40 @@ def _rpm_fallback(key: str, rpm_limit: int) -> tuple[bool, int]:
     so callers are unaffected.
     """
     if not getattr(get_settings(), "rate_limit_local_fallback", True):
-        return True, 0
+        return True, [(0, 0)] * len(limits)
     try:
         from backend.app.security.rate_limits import check_rpm_local
 
-        return check_rpm_local(key, rpm_limit)
+        return check_rpm_local(limits)
     except Exception:
-        logger.exception("rpm_local_fallback_failed", key=key)
-        return True, 0  # never let the limiter itself break the request path
+        logger.exception("rpm_local_fallback_failed")
+        return True, [(0, 0)] * len(limits)  # never let the limiter itself break the request path
 
 
-async def check_rpm(key: str, rpm_limit: int) -> tuple[bool, int]:
-    """Check whether a request is allowed under the RPM limit.
+async def check_rpm(limits: list[tuple[str, int]]) -> RpmCheck:
+    """Count one request against several requests-per-minute limits at once.
 
-    Uses INCR + EXPIRE for a fixed 60-second sliding window.
-    When Redis is unavailable, falls back to a bounded in-process limiter
-    (``settings.rate_limit_local_fallback``, default True) instead of
-    admitting everything.
+    ``limits`` is ``[(key, requests allowed per 60-second window), ...]``, each
+    limit above 0. The request is counted against all of them or, when one is
+    already full, against none, so a refusal by one limit does not use up
+    another. When Redis is unavailable, a bounded in-process limiter does the
+    same per worker (``settings.rate_limit_local_fallback``, default True).
 
-    Args:
-        key: Rate limit key (e.g., ``"user:123"``).
-        rpm_limit: Maximum requests allowed per 60-second window.
-
-    Returns:
-        ``(allowed, current_count)``  — *current_count* includes this
-        request if allowed.
+    Returns ``(allowed, [(count, seconds until the window resets), ...])`` in
+    the order given. The counts include this request when it is allowed; when
+    it is not, the full limits are those whose count has reached them.
     """
-    if rpm_limit <= 0:
-        return True, 0
+    if not limits:
+        return True, []
     if not _available or not _redis:
-        return _rpm_fallback(key, rpm_limit)
+        return _rpm_fallback(limits)
     try:
-        redis_key = f"{_RPM_KEY_PREFIX}{key}"
-        pipe = _redis.pipeline(transaction=True)
-        pipe.incr(redis_key)
-        pipe.ttl(redis_key)
-        results = await pipe.execute()
-        current = int(results[0])
-        ttl = int(results[1])
-        # Only set EXPIRE when the key is new (first request in window).
-        # Setting it on every request would reset the TTL and prevent the
-        # counter from ever expiring while requests keep arriving — even
-        # rejected ones — permanently locking out the user.
-        if ttl < 0:
-            await _redis.expire(redis_key, _RPM_WINDOW_SECONDS)
-        if current > rpm_limit:
-            # Over limit — decrement back so the window stays accurate
-            await _redis.decr(redis_key)
-            return False, current - 1
-        return True, current
+        reply = [int(v) for v in await _redis.eval(
+            _RPM_LUA, len(limits),
+            *(f"{_RPM_KEY_PREFIX}{key}" for key, _ in limits),
+            *(limit for _, limit in limits), _RPM_WINDOW_SECONDS,
+        )]
+        return bool(reply[0]), list(zip(reply[1::2], reply[2::2]))
     except Exception:
-        logger.exception("redis_check_rpm_failed", key=key)
-        return _rpm_fallback(key, rpm_limit)
+        logger.exception("redis_check_rpm_failed")
+        return _rpm_fallback(limits)

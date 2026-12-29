@@ -103,7 +103,7 @@ The following are known security limitations in the current version of MindRoute
 
 | Limitation | Details | Mitigation |
 |---|---|---|
-| **Rate limiting not enforced** | RPM (requests per minute) and concurrent request limits are defined in the configuration and database but are not yet enforced at runtime. Only token-based quota enforcement is active. | Monitor usage manually; enforce rate limits at the reverse proxy layer if needed. |
+| **No limit on simultaneous requests** | Token quotas and requests-per-minute limits are enforced (see [Rate Limiting](docs/index.md#rate-limiting)), but nothing limits how many chat requests one person has running at once. | Set requests-per-minute limits under Admin → Groups and Admin → Models; limit connections at the reverse proxy if needed. |
 | **No CSRF token protection** | Dashboard forms do not include CSRF tokens. | Mitigated by `SameSite` cookie policy, which prevents cross-origin form submissions in modern browsers. |
 | **No application-level security headers** | Headers such as HSTS, X-Frame-Options, and CSP are not set by the application itself. | Add these headers at the reverse proxy layer (see deployment best practices above). |
 | **Static salt per token type** | Session cookies use a static salt derived from the token type rather than a per-session random salt. | The HMAC signing with `SECRET_KEY` still provides integrity protection. Ensure `SECRET_KEY` is strong and kept secret. |

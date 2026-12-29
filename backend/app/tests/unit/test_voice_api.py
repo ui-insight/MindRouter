@@ -172,7 +172,9 @@ def _pin_call_time_imports():
     # resolves via getattr on the parent, and another test once rebound it.
     _db_stub.crud = _crud
     try:
-        yield
+        # The RPM check looks up aliases in the registry stubbed out above.
+        with patch.object(_voice_mod, "real_model_name", lambda m: {"tts-1": "kokoro"}.get(m, m)):
+            yield
     finally:
         for k, v in saved.items():
             if v is None:
@@ -296,7 +298,7 @@ class TestCheckQuota:
         # real column is nullable; a bare MagicMock reads as an override
         quota.token_budget_override = None
         quota.tokens_used = 500
-        quota.rpm_limit = 0  # real column is an int; bare MagicMock breaks `> 0`
+        quota.rpm_limit_override = 0  # no limit
 
         with patch.object(_crud, "reset_quota_if_needed", new_callable=AsyncMock), \
              patch.object(_crud, "get_user_quota", new_callable=AsyncMock, return_value=quota):
@@ -329,7 +331,7 @@ class TestCheckQuota:
         # real column is nullable; a bare MagicMock reads as an override
         quota.token_budget_override = None
         quota.tokens_used = 99999
-        quota.rpm_limit = 0  # real column is an int; bare MagicMock breaks `> 0`
+        quota.rpm_limit_override = 0  # no limit
 
         with patch.object(_crud, "reset_quota_if_needed", new_callable=AsyncMock), \
              patch.object(_crud, "get_user_quota", new_callable=AsyncMock, return_value=quota):
@@ -340,10 +342,23 @@ class TestCheckQuota:
         """No exception when user has no quota record yet."""
         db = _make_mock_db()
         user = _make_mock_user()
+        user.group.rpm_limit = 0  # no limit
 
         with patch.object(_crud, "reset_quota_if_needed", new_callable=AsyncMock), \
              patch.object(_crud, "get_user_quota", new_callable=AsyncMock, return_value=None):
             await _check_quota(db, user)  # Should not raise
+
+    @pytest.mark.asyncio
+    async def test_the_model_reaches_the_rpm_check(self):
+        """A speech model's own RPM limit applies only if its name is passed on."""
+        db, user, key = _make_mock_db(), _make_mock_user(), _make_mock_api_key()
+        quota = MagicMock(token_budget_override=None, tokens_used=0)
+        enforce = AsyncMock()
+        with patch.object(_crud, "reset_quota_if_needed", new_callable=AsyncMock), \
+             patch.object(_crud, "get_user_quota", new_callable=AsyncMock, return_value=quota), \
+             patch.object(_voice_mod, "enforce_rpm", enforce):
+            await _check_quota(db, user, key, model="kokoro")
+        enforce.assert_awaited_once_with(user, quota, key, "kokoro")
 
 
 # ================================================================
@@ -521,6 +536,16 @@ class TestTTSSpeechEndpoint:
             # the audio actually flows through
             got = b"".join([c async for c in result.body_iterator])
             assert got == b"ID3AUDIO"
+
+    @pytest.mark.asyncio
+    async def test_an_alias_counts_as_the_model_it_points_to(self):
+        """Else an alias of a speech model is a way around its RPM limit."""
+        client, _ = _make_tts_upstream(status=200)
+        p1, p2, p3, p4 = _tts_patches(client)
+        with p1 as quota, p2, p3, p4:
+            await tts_speech(_make_mock_request(), TTSRequest(input="Hi", model="tts-1"), db=_make_mock_db(),
+                             auth=(_make_mock_user(), _make_mock_api_key()))
+        assert quota.await_args.kwargs == {"model": "kokoro"}
 
     @pytest.mark.asyncio
     async def test_tts_empty_text_rejected(self):

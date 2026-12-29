@@ -1204,6 +1204,7 @@ class TestEndpoints:
         monkeypatch.setattr("backend.app.services.image_policy.evaluate_prompt", judge)
         monkeypatch.setattr(api, "get_registry", lambda: registry)
         monkeypatch.setattr(api, "model_availability", AsyncMock(return_value=api.AVAILABLE))
+        monkeypatch.setattr(api.InferenceService, "_check_quota", AsyncMock())
         canonical = await api._prepare_image_canonical(
             db=object(), request=MagicMock(), user=MagicMock(id=1), api_key=MagicMock(id=2),
             request_id="img-1", endpoint="/v1/images/generations", params=params)

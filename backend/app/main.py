@@ -785,7 +785,10 @@ def create_app() -> FastAPI:
     instrument_app(app)
 
     # Exception handlers
+    from backend.app.core.limit_errors import LimitExceeded, limit_exceeded_handler
     from backend.app.services.dlp_enforcement import DlpBlockedError
+
+    app.add_exception_handler(LimitExceeded, limit_exceeded_handler)
 
     @app.exception_handler(DlpBlockedError)
     async def dlp_blocked_handler(request: Request, exc: DlpBlockedError):

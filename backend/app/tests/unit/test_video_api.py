@@ -19,12 +19,16 @@ Covers:
 
 import importlib
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
+
+# Real, loaded before the stubs below take the package's place.
+from backend.app.core import quota_budget  # noqa: F401
 
 _api_dir = Path(__file__).resolve().parents[2] / "api"
 _core_dir = Path(__file__).resolve().parents[2] / "core"
@@ -83,6 +87,7 @@ _STUBS = {
     "backend.app.api.auth": MagicMock(),
     "backend.app.core": MagicMock(),
     "backend.app.core.pathsafe": _pathsafe,
+    "backend.app.core.rpm_limits": MagicMock(enforce_rpm=AsyncMock()),
     "backend.app.core.telemetry": MagicMock(),
     "backend.app.core.telemetry.registry": MagicMock(),
     "backend.app.db": MagicMock(),
@@ -166,6 +171,7 @@ def _patch_crud(monkeypatch, config=None, active_jobs=0, reserve_ok=True, cost=1
     monkeypatch.setattr(_mod.crud, "compute_video_token_cost", AsyncMock(return_value=cost))
     monkeypatch.setattr(_mod.crud, "reserve_video_tokens", AsyncMock(return_value=reserve_ok))
     monkeypatch.setattr(_mod.crud, "incr_quota_redis", AsyncMock())
+    monkeypatch.setattr(_mod.crud, "get_user_quota", AsyncMock(return_value="the quota row"))
     monkeypatch.setattr(
         _mod.crud, "create_request", AsyncMock(return_value=SimpleNamespace(id=100))
     )
@@ -194,6 +200,8 @@ def _patch_registry(monkeypatch, exists=True):
     # Unknown-model fixtures: configured mirrors exists (503 is the
     # configured-but-no-healthy-backend case, covered separately).
     reg.model_is_configured = AsyncMock(return_value=exists)
+    reg.get_all_backends = AsyncMock(return_value=[SimpleNamespace(id=1, engine="video")])
+    reg.get_backend_models = AsyncMock(return_value=[SimpleNamespace(name="lightricks/ltx-2.3-distilled")])
     monkeypatch.setattr(_mod, "get_registry", lambda: reg)
 
 
@@ -296,6 +304,23 @@ async def test_create_video_model_not_found_returns_404(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_the_served_name_is_used_for_the_limit_and_the_job(monkeypatch):
+    """The availability check compares in the database, where trailing spaces and
+    accents do not count: such a spelling would get past the model's RPM limit."""
+    _patch_crud(monkeypatch, config={"vid.enabled": True})
+    _patch_registry(monkeypatch)
+    enforce = AsyncMock()
+    monkeypatch.setattr(_mod, "enforce_rpm", enforce)
+    await create_video(_request({"prompt": "x", "model": "Lightricks/LTX-2.3-distilled "}), db=_db(), auth=_auth())
+    assert enforce.await_args.args[1] == "the quota row"  # a submit counts toward the aggregate limit too
+    assert enforce.await_args.args[3] == "lightricks/ltx-2.3-distilled"
+    assert _mod.crud.create_request.await_args.kwargs["model"] == "lightricks/ltx-2.3-distilled"
+    with pytest.raises(HTTPException) as e:
+        await create_video(_request({"prompt": "x", "model": "lightricks/ltx-2.3-distilléd"}), db=_db(), auth=_auth())
+    assert e.value.status_code == 404
+
+
+@pytest.mark.asyncio
 async def test_create_video_over_concurrency_returns_429(monkeypatch):
     _patch_crud(monkeypatch, config={"vid.enabled": True, "vid.max_concurrent_jobs_per_user": 1},
                 active_jobs=1)
@@ -309,9 +334,15 @@ async def test_create_video_over_concurrency_returns_429(monkeypatch):
 async def test_create_video_over_quota_returns_429(monkeypatch):
     _patch_crud(monkeypatch, config={"vid.enabled": True}, reserve_ok=False)
     _patch_registry(monkeypatch)
+    monkeypatch.setattr(_mod.crud, "get_user_quota", AsyncMock(return_value=SimpleNamespace(
+        token_budget_override=12000, tokens_used=9000, budget_period_days=30,
+        budget_period_start=datetime.now(timezone.utc))))
     with pytest.raises(HTTPException) as e:
         await create_video(_request({"prompt": "x"}), db=_db(), auth=_auth())
     assert e.value.status_code == 429
+    assert e.value.detail == "Insufficient token quota for this video (needs ~10,000 tokens)."
+    budget = e.value.rate_limit["limits"]["token_budget"]
+    assert (budget["tokens"], budget["used"], budget["needed"]) == (12000, 9000, 10000)
     # nothing persisted when the reservation is rejected
     _mod.crud.create_video_job.assert_not_awaited()
 

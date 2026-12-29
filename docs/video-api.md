@@ -91,8 +91,8 @@ accepted and harmlessly ignored.
 | `400` | missing/empty `prompt`; off-menu `size`; non-integer or out-of-range `seconds`; bad `quality`; invalid `start_image_asset_id`/`end_image_asset_id` (not found or not owned by you); invalid JSON body |
 | `401` | missing/invalid/inactive/expired API key |
 | `403` | your account does not have video generation enabled |
-| `404` | `model` does not exist |
-| `429` | over the [per-user concurrency cap](#limits-quotas--costs), or insufficient token quota for this render |
+| `404` | `model` does not exist or is not a video model |
+| `429` | over the [per-user concurrency cap](#limits-quotas--costs) or a [requests-per-minute limit](index.md#rate-limiting) (yours or the model's; each submit counts as one request), or insufficient token quota for this render |
 | `503` | video generation is disabled service-wide |
 | `507` | you are at/over your [storage cap](#limits-quotas--costs) |
 

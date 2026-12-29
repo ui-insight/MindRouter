@@ -307,17 +307,10 @@ async def find_or_create_azure_user(db: AsyncSession, profile: dict, direct: boo
                 user.group_id = mapped.id
                 user.role = _map_group_to_role(mapped_name)
                 user.group_classified = True
-                # RPM is the one limit that is NOT read from the group at
-                # request time — it is copied into the user's quota row when
-                # the account is created. Without this the reclassification is
-                # two-thirds applied and the remaining third is invisible.
-                quota = await crud.get_user_quota(db, user.id)
-                if quota is not None and mapped.rpm_limit is not None:
-                    quota.rpm_limit = mapped.rpm_limit
                 logger.info(
                     "user_group_classified user_id=%s from_group=%s to_group=%s"
-                    " job_title=%s rpm_limit=%s",
-                    user.id, previous, mapped_name, job_title, mapped.rpm_limit,
+                    " job_title=%s",
+                    user.id, previous, mapped_name, job_title,
                 )
         elif not getattr(user, "group_classified", True) and privileged:
             # Settle the flag so this never fires later, and record why.
@@ -381,11 +374,6 @@ async def find_or_create_azure_user(db: AsyncSession, profile: dict, direct: boo
         user.last_direct_login_at = user.last_login_at
     await db.flush()
 
-    # Create quota from group defaults
-    await crud.create_quota(
-        db=db,
-        user_id=user.id,
-        rpm_limit=group.rpm_limit,
-    )
+    await crud.create_quota(db=db, user_id=user.id)
 
     return user
