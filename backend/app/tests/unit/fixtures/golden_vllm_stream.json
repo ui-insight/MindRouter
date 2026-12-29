@@ -481,14 +481,16 @@
           "choices": [
             {
               "index": 0,
-              "delta": {},
+              "delta": {
+                "content": "<th"
+              },
               "finish_reason": "stop"
             }
           ]
         },
         "[DONE]"
       ],
-      "expected_full_content": "a < b and x <thumb> done tail ",
+      "expected_full_content": "a < b and x <thumb> done tail <th",
       "expected_finish_reason": "stop",
       "expected_real_usage": null
     },

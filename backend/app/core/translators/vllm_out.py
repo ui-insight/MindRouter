@@ -16,12 +16,12 @@
 
 import re
 import time
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import orjson
 import structlog
 
-from backend.app.core.text_stream import Utf8StreamDecoder
+from backend.app.core.text_stream import Utf8StreamDecoder, end_last_line, incomplete_stream, raise_for_stream_error
 from backend.app.core.canonical_schemas import (
     CanonicalChatRequest,
     CanonicalChatResponse,
@@ -490,6 +490,10 @@ class VLLMOutTranslator:
             ``CanonicalStreamChunk.model_dump(exclude_none=True, by_alias=True)``
             (None keys omitted, ``reasoning`` emitted as ``reasoning_content``)
             — the hot path skips per-chunk Pydantic model construction.
+
+        Raises:
+            BackendStreamError: the server reported an error in the stream, or
+                ended it without a finish_reason or [DONE]
         """
         buffer = ""
         # State for extracting <think> tags from streaming content when
@@ -498,14 +502,15 @@ class VLLMOutTranslator:
         # seen, each chunk only pays for a substring probe, with a
         # partial-prefix hold-back across chunk boundaries so a split
         # tag can't slip past.
-        think_seen = False
-        in_think = False
-        think_tag_buf = ""  # buffer for partial tag matching
+        # Each answer (choice) of a request with n > 1 has its own:
+        # think_seen, in_think, think_tag_buf (buffer for partial tag matching)
+        think_state: Dict[int, Tuple[bool, bool, str]] = {}
+        finished = False
 
         # A character split across two network chunks must not fail the stream.
         decoder = Utf8StreamDecoder()
 
-        async for chunk_bytes in openai_stream:
+        async for chunk_bytes in end_last_line(openai_stream):
             buffer += decoder.feed(chunk_bytes)
 
             # Process complete SSE messages
@@ -532,10 +537,13 @@ class VLLMOutTranslator:
                             data = orjson.loads(data_str)
                         except orjson.JSONDecodeError:
                             continue
+                        raise_for_stream_error(data)
 
                         choices = []
                         for choice_data in data.get("choices", []):
                             delta_data = choice_data.get("delta", {})
+                            choice_index = choice_data.get("index", 0)
+                            think_seen, in_think, think_tag_buf = think_state.get(choice_index, (False, False, ""))
 
                             # Parse tool_calls deltas (omit None keys to
                             # match the old exclude_none serialization)
@@ -646,6 +654,16 @@ class VLLMOutTranslator:
                                     content_delta = emit_content if emit_content else None
                                     reasoning_delta = emit_reasoning if emit_reasoning else None
 
+                            # No tag comes any more: what looked like the
+                            # start of one is text.
+                            if think_tag_buf and (tc_deltas or choice_data.get("finish_reason")):
+                                if in_think:
+                                    reasoning_delta = (reasoning_delta or "") + think_tag_buf
+                                else:
+                                    content_delta = (content_delta or "") + think_tag_buf
+                                think_tag_buf = ""
+                            think_state[choice_index] = (think_seen, in_think, think_tag_buf)
+
                             delta: Dict[str, Any] = {}
                             if delta_data.get("role") is not None:
                                 delta["role"] = delta_data["role"]
@@ -657,11 +675,12 @@ class VLLMOutTranslator:
                                 delta["tool_calls"] = tc_deltas
 
                             choice: Dict[str, Any] = {
-                                "index": choice_data.get("index", 0),
+                                "index": choice_index,
                                 "delta": delta,
                             }
                             if choice_data.get("finish_reason") is not None:
                                 choice["finish_reason"] = choice_data["finish_reason"]
+                                finished = True
                             choices.append(choice)
 
                         chunk: Dict[str, Any] = {
@@ -685,6 +704,9 @@ class VLLMOutTranslator:
                             }
 
                         yield chunk
+
+        if not finished:
+            raise incomplete_stream()
 
     @staticmethod
     def translate_rerank_request(

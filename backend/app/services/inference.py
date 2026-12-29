@@ -48,7 +48,14 @@ from backend.app.core.canonical_schemas import (
 from backend.app.core.scheduler.policy import get_scheduler
 from backend.app.core.scheduler.queue import Job, JobModality
 from backend.app.core.stream_coalesce import StreamCoalescer
-from backend.app.core.text_stream import Utf8StreamDecoder
+from backend.app.core.text_stream import (
+    BackendStreamError,
+    Utf8StreamDecoder,
+    end_last_line,
+    incomplete_stream,
+    raise_for_stream_error,
+    whole_tool_calls,
+)
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.core.translators import DiffusionOutTranslator, OllamaOutTranslator, VLLMOutTranslator
 from backend.app.core.translators.text_completion_out import chat_to_text_completion
@@ -562,6 +569,32 @@ class _RequestIds(NamedTuple):
     @classmethod
     def of(cls, db_request) -> "_RequestIds":
         return cls(db_request.id, db_request.user_id, db_request.api_key_id)
+
+
+def _error_message(detail: Any) -> str:
+    """The text of an HTTPException's detail for the last event of a stream.
+
+    The detail can be a model server's error body: the message in it, then.
+    """
+    error = detail.get("error") if isinstance(detail, dict) else None
+    message = error.get("message") if isinstance(error, dict) else error
+    return message if message and isinstance(message, str) else str(detail)
+
+
+async def _scan_unfinished(request_ids: _RequestIds, error: HTTPException) -> None:
+    """Queue the DLP scan of a request whose answer the model server broke off.
+
+    It is recorded as failed, but its text was processed and part of the answer
+    was delivered, so it is scanned like a completed one. Never fails.
+    """
+    if not isinstance(error.__cause__, BackendStreamError):
+        return
+    try:
+        from backend.app.services.dlp_worker import enqueue_for_dlp
+
+        await enqueue_for_dlp(request_ids.id)
+    except Exception:
+        pass
 
 
 def _record_key_use(api_key_id) -> None:
@@ -1356,11 +1389,14 @@ class InferenceService:
                 ))
             except BaseException:
                 pass
+            await _scan_unfinished(request_ids, e)
             # Drain coalesced events so they precede the error event
             pending = coalescer.flush()
             if pending is not None:
                 yield pending
-            error_body = json.dumps({"error": {"message": str(e.detail), "type": "backend_error", "code": e.status_code}})
+            error_body = json.dumps({"error": {
+                "message": _error_message(e.detail), "type": "backend_error", "code": e.status_code,
+            }})
             yield f"data: {error_body}\n\ndata: [DONE]\n\n".encode()
         except BaseException as e:
             # BaseException catches CancelledError (not a subclass of Exception
@@ -1733,11 +1769,12 @@ class InferenceService:
                 ))
             except BaseException:
                 pass
+            await _scan_unfinished(request_ids, e)
             # Drain coalesced events so they precede the error line
             pending = coalescer.flush()
             if pending is not None:
                 yield pending
-            error_body = json.dumps({"error": str(e.detail)})
+            error_body = json.dumps({"error": _error_message(e.detail)})
             yield (error_body + "\n").encode()
         except BaseException as e:
             # BaseException catches CancelledError and GeneratorExit from
@@ -2957,17 +2994,38 @@ class InferenceService:
             first_chunk_received = False
 
             try:
-                async for chunk in getattr(self, proxy_fn)(request, backend):
-                    if not first_chunk_received:
-                        first_chunk_received = True
-                        ttft_ms = (time.monotonic() - start_time) * 1000
-                        await self._registry.report_live_success(backend.id)
-                        await self._latency_tracker.record_ttft(backend.id, ttft_ms)
-                        span.set_attribute("mindrouter.backend_id", backend.id)
-                        span.set_attribute("mindrouter.ttft_ms", ttft_ms)
-                        span.set_attribute("mindrouter.attempt", attempt + 1)
+                try:
+                    async for chunk in getattr(self, proxy_fn)(request, backend):
+                        if not first_chunk_received:
+                            first_chunk_received = True
+                            ttft_ms = (time.monotonic() - start_time) * 1000
+                            await self._registry.report_live_success(backend.id)
+                            await self._latency_tracker.record_ttft(backend.id, ttft_ms)
+                            span.set_attribute("mindrouter.backend_id", backend.id)
+                            span.set_attribute("mindrouter.ttft_ms", ttft_ms)
+                            span.set_attribute("mindrouter.attempt", attempt + 1)
 
-                    yield chunk, backend
+                        yield chunk, backend
+                    if not first_chunk_received:
+                        raise incomplete_stream()   # an end mark and nothing else
+                except BackendStreamError as e:
+                    if first_chunk_received:
+                        logger.warning(
+                            "stream_backend_error_event",
+                            backend_id=backend.id,
+                            status=e.status_code,
+                            error=str(e),
+                        )
+                        # The callers end the stream with this error.
+                        raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+                    # Nothing was sent yet: the same as an answer with this
+                    # status, so it is retried or passed on below.
+                    raise httpx.HTTPStatusError(
+                        str(e),
+                        request=httpx.Request("POST", backend.url),
+                        # Not json=: that refuses NaN and lone surrogates.
+                        response=httpx.Response(e.status_code, content=json.dumps(e.body)),
+                    ) from e
 
                 # Stream completed successfully — record total latency
                 total_ms = (time.monotonic() - start_time) * 1000
@@ -3262,10 +3320,10 @@ class InferenceService:
                     yield chunk
             else:
                 thinking_enabled = request.think if request.think is not None else True
-                async for chunk in VLLMOutTranslator.translate_chat_stream(
+                async for chunk in whole_tool_calls(VLLMOutTranslator.translate_chat_stream(
                     body, request.request_id, request.model,
                     thinking_enabled=thinking_enabled,
-                ):
+                )):
                     yield chunk
 
     async def _proxy_embedding_request(
@@ -3589,6 +3647,39 @@ class InferenceService:
             "eval_count": usage.get("completion_tokens", 0),
         }
 
+    @staticmethod
+    def _ollama_stream_end(last: Dict[str, Any], functions: list) -> list:
+        """The last lines of a stream from vLLM: its tool calls, if any, and
+        the ``done`` line.
+
+        vLLM gives the reason "tool_calls" also when the token limit cut a call
+        off. So a call whose arguments are not a complete object is left out,
+        so that nobody runs it without them, and the reason becomes "length".
+        A call that vLLM closed itself after the cut looks like any other.
+        """
+        reason = last["done_reason"] or "stop"
+        calls = []
+        for func in functions:
+            text = func["arguments"]
+            if not text and (last["done_reason"] != "length" or func is not functions[-1]):
+                text = "{}"   # a tool without arguments: only the last call can be cut off
+            try:
+                args = json.loads(text, strict=False)   # a raw line break in a string is fine
+            except json.JSONDecodeError:
+                args = text
+            if args is None:
+                args = {}
+            if isinstance(args, dict):
+                calls.append({"function": {"name": func["name"], "arguments": args}})
+            else:
+                reason = "length"
+        lines = []
+        if calls:
+            message = {"role": "assistant", "content": "", "tool_calls": calls}
+            lines.append({"model": last["model"], "message": message, "done": False})
+        lines.append({**last, "done_reason": reason})
+        return lines
+
     async def _proxy_ollama_stream(
         self,
         request: CanonicalChatRequest,
@@ -3599,6 +3690,7 @@ class InferenceService:
         Ollama ends a stream with exactly one ``done`` line, which has the
         reason and the token counts. vLLM sends the reason with the last piece
         of text and the counts after it, so for vLLM that line is made here.
+        Ollama also sends each tool call whole; vLLM's pieces are put together.
         """
         if backend.engine == BackendEngine.OLLAMA:
             payload = OllamaOutTranslator.translate_chat_request(request)
@@ -3615,10 +3707,12 @@ class InferenceService:
             "done": True,
             "done_reason": None,
         }
+        functions: Dict[int, Dict[str, str]] = {}   # vLLM's tool calls by index
+        finished = False
         async with self._backend_stream(url, payload) as body:
             buffer = ""
             decoder = Utf8StreamDecoder()   # a character split across chunks must not fail the stream
-            async for chunk_bytes in body:
+            async for chunk_bytes in end_last_line(body):
                 buffer += decoder.feed(chunk_bytes)
 
                 while "\n" in buffer:
@@ -3631,12 +3725,14 @@ class InferenceService:
                     if line.startswith("data:"):
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
-                            yield {**last, "done_reason": last["done_reason"] or "stop"}
+                            for end in self._ollama_stream_end(last, list(functions.values())):
+                                yield end
                             return
                         try:
                             data = json.loads(data_str)
                         except json.JSONDecodeError:
                             continue
+                        raise_for_stream_error(data)
                         last["model"] = data.get("model") or last["model"]
                         if data.get("usage"):
                             last["prompt_eval_count"] = data["usage"].get("prompt_tokens", 0)
@@ -3644,33 +3740,49 @@ class InferenceService:
                         if not data.get("choices"):
                             continue
                         last["done_reason"] = data["choices"][0].get("finish_reason") or last["done_reason"]
+                        pieces = (data["choices"][0].get("delta") or {}).get("tool_calls") or []
+                        for piece in pieces:
+                            func = piece.get("function") or {}
+                            whole = functions.setdefault(piece.get("index", 0), {"name": "", "arguments": ""})
+                            whole["name"] = whole["name"] or func.get("name") or ""
+                            whole["arguments"] += func.get("arguments") or ""
                         # Convert OpenAI chunk to Ollama format
                         thinking_enabled = request.think if request.think is not None else True
                         ollama_chunk = self._openai_chunk_to_ollama(data, thinking_enabled=thinking_enabled)
+                        message = ollama_chunk["message"]
+                        if pieces and not message["content"] and not message.get("thinking"):
+                            continue
                         yield {**ollama_chunk, "done": False}
                     else:
                         # Native Ollama format
                         try:
-                            yield json.loads(line)
+                            data = json.loads(line)
                         except json.JSONDecodeError:
                             continue
+                        raise_for_stream_error(data)
+                        finished = finished or bool(data.get("done"))
+                        yield data
 
             # vLLM finished its answer, but the connection closed before [DONE].
             if last["done_reason"]:
-                yield last
+                for end in self._ollama_stream_end(last, list(functions.values())):
+                    yield end
+            elif not finished:
+                raise incomplete_stream()
 
     def _openai_chunk_to_ollama(
         self, openai_chunk: Dict, thinking_enabled: bool = True,
     ) -> Dict:
-        """Convert OpenAI streaming chunk to Ollama format."""
+        """Convert OpenAI streaming chunk to Ollama format, without its pieces
+        of tool calls (see _proxy_ollama_stream)."""
         choices = openai_chunk.get("choices", [])
         if not choices:
             return {"done": True}
 
-        delta = choices[0].get("delta", {})
+        delta = choices[0].get("delta") or {}
         finish = choices[0].get("finish_reason")
 
-        content = delta.get("content", "")
+        content = delta.get("content") or ""
         reasoning = delta.get("reasoning_content") or delta.get("reasoning")
 
         # vLLM/Qwen3.5 bug: when thinking is disabled the model may
@@ -3694,25 +3806,6 @@ class InferenceService:
         # Pass through thinking/reasoning content
         if reasoning:
             message["thinking"] = reasoning
-
-        # Pass through tool_calls, converting arguments string → dict
-        if "tool_calls" in delta and delta["tool_calls"]:
-            ollama_tool_calls = []
-            for tc in delta["tool_calls"]:
-                func = tc.get("function", {})
-                args = func.get("arguments", "")
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except (json.JSONDecodeError, TypeError):
-                        args = {}
-                ollama_tool_calls.append({
-                    "function": {
-                        "name": func.get("name", ""),
-                        "arguments": args,
-                    },
-                })
-            message["tool_calls"] = ollama_tool_calls
 
         return {
             "model": openai_chunk.get("model", ""),

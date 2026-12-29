@@ -59,6 +59,7 @@ from backend.app.core.translators.responses_in import (
     ResponsesRequestContext,
     _gen_id,
     split_namespaced_call,
+    tool_call_status,
 )
 
 
@@ -278,7 +279,7 @@ class _StreamState:
         item = {
             "id": self.item_id,
             "type": "function_call",
-            "status": "completed",
+            "status": tool_call_status(self.fc_args),
             "call_id": self.fc_call_id,
             **name_fields,
             "arguments": self.fc_args or "{}",
@@ -405,7 +406,7 @@ async def stream_round(
             except json.JSONDecodeError:
                 continue
 
-            # Inner error frame (backend 4xx before first chunk).
+            # Inner error frame (before the first chunk, or during the answer).
             if "error" in data and "choices" not in data:
                 err = data.get("error") or {}
                 st.pending_error = {

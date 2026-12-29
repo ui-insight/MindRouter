@@ -18,7 +18,7 @@ import json
 import time
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
-from backend.app.core.text_stream import Utf8StreamDecoder
+from backend.app.core.text_stream import Utf8StreamDecoder, end_last_line, incomplete_stream, raise_for_stream_error
 from backend.app.core.canonical_schemas import (
     CanonicalChatRequest,
     CanonicalChatResponse,
@@ -169,6 +169,19 @@ class OllamaOutTranslator:
         }
 
     @staticmethod
+    def _finish_reason(data: Dict[str, Any], called_tool: bool) -> Optional[str]:
+        """OpenAI's reason for the end of an Ollama answer; None if it goes on.
+
+        As in Ollama's own OpenAI endpoint, "length" comes before "tool_calls":
+        an answer that ran into its limit may have an incomplete call.
+        """
+        if data.get("done_reason") == "length":
+            return "length"
+        if called_tool:
+            return "tool_calls"
+        return "stop" if data.get("done") else None
+
+    @staticmethod
     def translate_chat_response(
         ollama_response: Dict[str, Any],
         request_id: str,
@@ -219,10 +232,6 @@ class OllamaOutTranslator:
                     )
                 )
 
-        finish_reason = "stop" if ollama_response.get("done") else None
-        if tool_calls:
-            finish_reason = "tool_calls"
-
         choice = CanonicalChoice(
             index=0,
             message=CanonicalMessage(
@@ -231,7 +240,7 @@ class OllamaOutTranslator:
                 reasoning=message.get("thinking") or None,
                 tool_calls=tool_calls,
             ),
-            finish_reason=finish_reason,
+            finish_reason=OllamaOutTranslator._finish_reason(ollama_response, bool(tool_calls)),
         )
 
         # Extract usage info
@@ -272,11 +281,19 @@ class OllamaOutTranslator:
 
         Yields:
             CanonicalStreamChunk objects
+
+        Raises:
+            BackendStreamError: the server reported an error in the stream, or
+                ended it without a "done" line
         """
         buffer = ""
         decoder = Utf8StreamDecoder()   # a character split across chunks must not fail the stream
+        # Ollama sends each call whole, mostly in a line of its own before the
+        # "done" line. Clients put calls together by index, so it runs on.
+        tool_calls_sent = 0
+        finished = False
 
-        async for chunk_bytes in ollama_stream:
+        async for chunk_bytes in end_last_line(ollama_stream):
             buffer += decoder.feed(chunk_bytes)
 
             # Process complete lines
@@ -289,6 +306,7 @@ class OllamaOutTranslator:
 
                 try:
                     data = json.loads(line)
+                    raise_for_stream_error(data)
 
                     message = data.get("message", {})
                     content = message.get("content", "")
@@ -299,15 +317,15 @@ class OllamaOutTranslator:
                     if "tool_calls" in message and message["tool_calls"]:
                         from backend.app.core.canonical_schemas import CanonicalStreamToolCallDelta
                         tc_deltas = []
-                        for i, tc in enumerate(message["tool_calls"]):
+                        for tc in message["tool_calls"]:
                             func = tc.get("function", {})
                             args = func.get("arguments", {})
                             if isinstance(args, dict):
                                 args = json.dumps(args)
                             tc_deltas.append(
                                 CanonicalStreamToolCallDelta(
-                                    index=i,
-                                    id=tc.get("id", f"call_{i}"),
+                                    index=tool_calls_sent,
+                                    id=tc.get("id", f"call_{tool_calls_sent}"),
                                     type="function",
                                     function={
                                         "name": func.get("name", ""),
@@ -315,10 +333,12 @@ class OllamaOutTranslator:
                                     },
                                 )
                             )
+                            tool_calls_sent += 1
 
                     finish_reason = None
                     if is_done:
-                        finish_reason = "tool_calls" if tc_deltas else "stop"
+                        finished = True
+                        finish_reason = OllamaOutTranslator._finish_reason(data, tool_calls_sent > 0)
 
                     thinking = message.get("thinking", "")
 
@@ -357,6 +377,9 @@ class OllamaOutTranslator:
 
                 except json.JSONDecodeError:
                     continue
+
+        if not finished:
+            raise incomplete_stream()
 
     @staticmethod
     def translate_embedding_response(

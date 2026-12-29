@@ -36,6 +36,7 @@ flattened to ``<namespace>__<tool>`` for the backend and the call is
 split back into ``namespace`` + ``name`` on the way out.
 """
 
+import json
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -129,6 +130,16 @@ def split_namespaced_call(name: str, ns_map: Optional[Dict[str, Tuple[str, str]]
     if hit is None:
         return {"name": name}
     return {"namespace": hit[0], "name": hit[1]}
+
+
+def tool_call_status(arguments: Optional[str]) -> str:
+    """The status of an outbound ``function_call`` item: "incomplete" when its
+    arguments are not valid JSON, usually because the token limit cut them off."""
+    try:
+        json.loads(arguments or "{}", strict=False)
+        return "completed"
+    except (ValueError, RecursionError):
+        return "incomplete"
 
 
 @dataclass
@@ -376,6 +387,18 @@ class ResponsesInTranslator:
                     prev = messages[-1]
                     prev.tool_calls = (prev.tool_calls or []) + msg.tool_calls
                     target = prev
+                # The same for text after a call. As a message of its own it
+                # would stand between the calls and their results, and chat
+                # templates such as Gemma 4's then leave the results out.
+                elif (
+                    msg.role == MessageRole.ASSISTANT
+                    and not msg.tool_calls
+                    and messages
+                    and messages[-1].role == MessageRole.ASSISTANT
+                    and messages[-1].tool_calls
+                ):
+                    target = messages[-1]
+                    target.content = ((target.content or "") + (msg.content or "")) or None
                 else:
                     messages.append(msg)
                     target = msg
@@ -776,7 +799,7 @@ class ResponsesInTranslator:
                 {
                     "id": _gen_id("fc"),
                     "type": "function_call",
-                    "status": "completed",
+                    "status": tool_call_status(function.get("arguments")),
                     "call_id": tc.get("id") or _gen_id("call"),
                     **split_namespaced_call(function.get("name") or "", ns_map),
                     "arguments": function.get("arguments") or "{}",

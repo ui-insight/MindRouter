@@ -559,7 +559,7 @@ MindRouter supports OpenAI-style tool/function calling across all API formats (O
 - **Tool definitions** use `type: "function"` with a `function` object containing `name`, `description`, and `parameters` (JSON Schema).
 - **`tool_choice`** controls tool selection: `"auto"` (model decides), `"none"` (no tools), or `{"type": "function", "function": {"name": "..."}}` (force a specific tool). `tool_choice` is only forwarded to the backend when `tools` is non-empty: vLLM rejects the field without tools (and rejects `tools: []`), while OpenAI tolerates both, and agent clients such as Codex send `tools: []` with `tool_choice: "auto"` on context compaction. MindRouter drops the pair so those requests succeed as they do against OpenAI.
 - **Tool results** are submitted as follow-up messages with `role: "tool"`, including the `tool_call_id` from the model's response.
-- **Streaming** -- tool call data arrives as `tool_calls` deltas within SSE chunks, with each delta containing the function name and argument fragments.
+- **Streaming** -- tool call data arrives as `tool_calls` deltas within SSE chunks, with each delta containing the function name and argument fragments. On `/api/chat`, each call arrives whole.
 - **Finish reason** is set to `"tool_calls"` when the model invokes one or more tools.
 - **Backend requirement** -- the backend must support tool calling. For vLLM, this requires the `--enable-auto-tool-choice` and `--tool-call-parser <parser>` flags at serve time.
 
@@ -1327,7 +1327,7 @@ Admins can create a local account directly from the user list with the **Create 
 The chat interface supports:
 - Collapsible conversation sidebar
 - Model and backend selection
-- Real-time streaming responses
+- Real-time streaming responses, which go on while another conversation is open
 - File upload via button or **drag-and-drop** anywhere in the chat window (images, PDFs, DOCX, XLSX, CSV, JSON, Markdown, etc.)
 - Vision model support with automatic image handling
 - **Web search toggle** -- when enabled, queries are sent to the Brave Search API and results are injected into the system message as context before the LLM generates its response (requires `BRAVE_SEARCH_API_KEY` configuration)
@@ -1679,7 +1679,9 @@ MindRouter automatically retries failed inference requests with intelligent back
 - **Backend diversity:** Each retry attempt selects a different backend when one is available, avoiding a backend that just failed.
 - **Streaming constraint:** Streaming requests can only retry **before** the first chunk is sent to the client. Once streaming has begun, a failure is terminal because partial data has already been delivered.
 
-> **Mid-stream errors:** If a backend fails after streaming has begun (first SSE chunk already sent), the connection is terminated immediately. No `[DONE]` signal or error event is sent — the SSE stream simply ends, and the client must handle the incomplete response.
+> **Mid-stream errors:** Once streaming has begun (first chunk already sent), a failed request cannot be retried, and it is recorded as failed. What the client sees depends on the failure:
+> - **The model server reports an error in its stream, or ends it without the mark that the answer is complete** (Ollama's `done: true`; `finish_reason` or `[DONE]` from the others): the client gets it as the last event, in the format of its API: `{"error": {...}}` and then `[DONE]` (`/v1/chat/completions`, `/v1/completions`), an `error` event (`/v1/messages`), `response.failed` (`/v1/responses`), or a line `{"error": "..."}` (`/api/chat`, `/api/generate`). Before 2.9.142 the answer just ended on most of these addresses, and the request was recorded as completed.
+> - **The connection to the model server breaks or times out:** the stream simply ends, without `[DONE]` or an error event (`/v1/responses` ends with `response.failed`), and the client must handle the incomplete response.
 
 ### Circuit Breaker
 
@@ -1746,6 +1748,7 @@ The canonical internal representation (`backend/app/core/canonical_schemas.py`) 
 | User ID | `user` | -- | `metadata.user_id` | `user` |
 | Structured output | `response_format` | `format` | `output_config` | `response_format` |
 | Stream format | SSE (`data: {...}`) | NDJSON | SSE (Anthropic events) | `CanonicalStreamChunk` |
+| Answer cut off at the token limit | `finish_reason: "length"` | `done_reason: "length"` | `stop_reason: "max_tokens"` | `finish_reason = "length"` |
 
 ### Translators
 
