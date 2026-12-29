@@ -49,7 +49,10 @@ The rule
 there is one rule rather than two), and a user with no group has no budget.
 """
 
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
+
+from backend.app.core.limit_errors import LimitExceeded
 
 # A budget of 0 means "no limit" — the semantics groups.token_budget has
 # always had. Exported so callers express intent instead of comparing to 0.
@@ -88,6 +91,24 @@ def is_over_budget(user: Any, quota: Optional[Any], additional_cost: int = 0) ->
         return False
     used = int(getattr(quota, "tokens_used", 0) or 0) if quota is not None else 0
     return used + int(additional_cost) > budget
+
+
+def token_quota_exceeded(quota: Any, budget: int) -> LimitExceeded:
+    """The 429 for a used-up token budget."""
+    start = quota.budget_period_start
+    if start.tzinfo is None:  # MariaDB hands it back without one; it is UTC
+        start = start.replace(tzinfo=timezone.utc)
+    resets_at = start + timedelta(days=int(quota.budget_period_days))
+    seconds = max(1, int((resets_at - datetime.now(timezone.utc)).total_seconds()))
+    # No Retry-After header: this can be weeks, and some clients would sleep.
+    return LimitExceeded("Token quota exceeded", {
+        "exceeded": "token_budget",
+        "model": None,
+        "retry_after_seconds": seconds,
+        "limits": {"token_budget": {
+            "tokens": budget, "used": int(quota.tokens_used), "resets_at": resets_at.isoformat(),
+        }},
+    })
 
 
 def budget_source(user: Any, quota: Optional[Any] = None) -> str:

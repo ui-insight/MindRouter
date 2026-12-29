@@ -696,7 +696,7 @@ The schema command exits with status 0 when the database matches the new image, 
 
 Read the release notes before upgrading, and see [Upgrading an install from before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
 
-Going back from 2.9.138 or later to an earlier version needs a step first: see [Upgrading an install from before 2.9.138](#upgrading-an-install-from-before-29138).
+Going back to a version before 2.9.138 needs a step first: see [Upgrading an install from before 2.9.138](#upgrading-an-install-from-before-29138).
 
 To roll back, check out the previous commit and run the previous image: `git checkout "$(cat ../mindrouter-rollback-commit)"`, `docker tag mindrouter-app:rollback <project>-app` (the image name `docker compose -f docker-compose.prod.yml images app` shows), then `docker compose -f docker-compose.prod.yml up -d`. A rollback does not undo migrations; if the new release changed the schema in a way the old code cannot use, restore the backup from step 4.
 
@@ -785,7 +785,7 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 
 ## Upgrading an install from before 2.9.138
 
-From 2.9.138, requests-per-minute (RPM) limits are read when a request arrives. Before, each account held a copy of its group's limit. [Update Application](#update-application) works unchanged, and everyone keeps the limit they had.
+From 2.9.138, a group's requests-per-minute (RPM) limit is read when a request arrives. Before, each account held a copy of it. [Update Application](#update-application) works unchanged, and everyone keeps the limit they had.
 
 **Check who has a limit of their own.** An account whose limit differed from its group's keeps that number as its own, so changes to the group's limit do not reach it. Some may be leftovers from an old group move. This lists them:
 
@@ -798,16 +798,16 @@ WHERE q.rpm_limit_override IS NOT NULL AND u.deleted_at IS NULL ORDER BY g.name,
 SQL
 ```
 
-To put someone back on the group's limit, clear *RPM Limit Override* on their admin page.
+To put someone back on the group's limit, clear *Aggregate RPM Limit Override* on their admin page.
 
-**Going back needs one more step, before the others.** The old version starts on the new schema, but reads the old copies, which nothing has updated since the upgrade: accounts created since then get 30, and later changes to groups and people are ignored. While the new image is still in place, stop the app and undo the schema change, which writes the current limits back to the accounts:
+**Going back to a version before 2.9.138 needs one more step, before the others.** The old version starts on the new schema, but reads the old copies, which nothing has updated since the upgrade: accounts created since then get 30, and later changes to groups and people are ignored. While the new image is still in place, stop the app and undo the schema change, which writes the current limits back to the accounts:
 
 ```bash
 docker compose -f docker-compose.prod.yml stop app
 docker compose -f docker-compose.prod.yml run --rm app alembic downgrade 092
 ```
 
-Then roll back as described in [Update Application](#update-application). No restore is needed. Limits set on models do not apply in the old version.
+Then roll back: with the commands the installer printed if `./install.sh` did the upgrade, otherwise as described in [Update Application](#update-application). No restore is needed, unless the upgrade also moved MariaDB to a new version (going back to a version before 2.9.127): then follow *Going back* under [Upgrading MariaDB](#upgrading-mariadb) instead, which restores the backup from before the upgrade. Limits set on models do not apply in the old version.
 
 ## Upgrading an install from before 2.9.127
 

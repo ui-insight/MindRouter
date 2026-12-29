@@ -88,8 +88,8 @@ async def _call(me_mod, user, key):
 
 
 # --------------------------------------------------------------------------
-# RPM: key, then person, then group, then the MindRouter default; models with
-# a limit of their own are listed apart. test_rpm_limits.py covers the rule.
+# rpm_limit is the aggregate limit: key, then person, then group, then the
+# MindRouter default. Models with a limit of their own are listed as well. test_rpm_limits.py covers the rule.
 # --------------------------------------------------------------------------
 
 
@@ -120,10 +120,11 @@ async def test_models_with_their_own_limit_are_listed_with_their_aliases(me_mod,
 
 
 @pytest.mark.asyncio
-async def test_a_keys_own_limit_covers_every_model(me_mod, monkeypatch):
-    _wire(monkeypatch, me_mod, _quota(), models={"small": 600})
+async def test_a_key_with_its_own_limit_still_sees_the_models(me_mod, monkeypatch):
+    """They apply to it too."""
+    _wire(monkeypatch, me_mod, _quota(), models={"big": 5})
     out = await _call(me_mod, _user(), _key(rpm=10))
-    assert (out.rpm_limit, out.model_rpm_limits) == (10, {})
+    assert (out.rpm_limit, out.model_rpm_limits) == (10, {"big": 5})
 
 
 @pytest.mark.asyncio

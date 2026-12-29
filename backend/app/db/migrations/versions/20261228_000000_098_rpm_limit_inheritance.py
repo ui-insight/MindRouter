@@ -3,7 +3,7 @@
 # mindrouter - LLM Inference Translator and Load Balancer
 #
 # 098_rpm_limit_inheritance.py: Let a group, and a person,
-#     inherit their requests-per-minute limit instead of
+#     inherit their aggregate requests-per-minute limit instead of
 #     carrying a copy of it.
 #
 # Luke Sheneman
@@ -33,8 +33,8 @@ MariaDB / OPS NOTES (DDL here is NON-TRANSACTIONAL):
   3. `quotas.rpm_limit` STAYS, unread. The previous release reads it on every
      request, so this migration can run before the restart. Drop it in a later
      release.
-  4. TO ROLL BACK (deploy/DEPLOYMENT.md has the commands), stop the app, run `alembic downgrade 092` with THIS release's
-     image, then start the old one. The old code also runs without the
+  4. TO ROLL BACK (deploy/DEPLOYMENT.md has the commands), stop the app, run
+     `alembic downgrade 092` with THIS release's image, then start the old one. The old code also runs without the
      downgrade, but on limits nobody has updated since: accounts created
      meanwhile get 30 and later changes are ignored. In a group left on the
      default (NULL), new members get 30 and people moved in keep their old

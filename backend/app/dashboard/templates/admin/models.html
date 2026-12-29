@@ -22,7 +22,7 @@
                 {% elif success == 'alias_updated' %}Model alias updated.
                 {% elif success == 'alias_deleted' %}Model alias deleted.
                 {% elif success == 'rpm_limit_set' %}RPM limit saved. It applies everywhere within 30 seconds.
-                {% elif success == 'rpm_limit_removed' %}RPM limit removed. People&rsquo;s group limits apply to this model again within 30 seconds.
+                {% elif success == 'rpm_limit_removed' %}RPM limit removed. Only people&rsquo;s aggregate limits apply to this model, within 30 seconds.
                 {% else %}Operation completed successfully.{% endif %}
                 <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
             </div>
@@ -215,7 +215,7 @@
                 <form method="POST" action="/admin/models/set-rpm-limit" class="d-inline-block ms-2">
                     <input type="hidden" name="model_name" value="{{ name }}">
                     <input type="hidden" name="rpm_limit" value="">
-                    <code>{{ name }}</code> {{ 'no limit' if limit == 0 else '{:,}/min'.format(limit) }}
+                    <code>{{ name }}</code> {{ '{:,}/min'.format(limit) }}
                     {% if not is_read_only %}<button type="submit" class="btn btn-sm btn-link p-0 align-baseline">Remove</button>{% endif %}
                 </form>
                 {% endfor %}
@@ -270,8 +270,7 @@
                             <td>{% if first.quantization %}{{ first.quantization }}{% else %}&mdash;{% endif %}</td>
                             {% set rpm = rpm_limits[model_name] %}
                             <td class="text-end">
-                                {% if rpm is none %}<span class="text-muted" title="No limit of its own: each person's group limit applies">group</span>
-                                {% elif rpm == 0 %}No limit
+                                {% if rpm is none %}<span class="text-muted" title="No limit of its own: only each person's aggregate limit applies">&mdash;</span>
                                 {% else %}{{ '{:,}'.format(rpm) }}{% endif %}
                             </td>
                             <td class="text-center">
@@ -489,14 +488,14 @@
                                             </div>
 
                                             <h6>RPM Limit</h6>
-                                            <p class="small text-muted mb-1">Requests per minute each person may send to this model, counted apart from their other models. It has the final say: it replaces the person&rsquo;s own limit, their group&rsquo;s and the MindRouter default ({{ 'no limit' if default_rpm == 0 else '{:,}/min'.format(default_rpm) }}, set under <a href="/admin/groups">Groups</a>), higher or lower. Blank uses those, <code>0</code> means no limit.</p>
+                                            <p class="small text-muted mb-1">Requests per minute each person may send to this model. It applies to everyone, on top of their aggregate limit over all models (set under <a href="/admin/groups">Groups</a>), so a number above that changes nothing. Blank = no limit of its own.</p>
                                             <div class="d-flex align-items-center gap-2 mb-2">
-                                                <span class="badge {{ 'bg-secondary' if rpm is none else 'bg-info' }}">{% if rpm is none %}Group limit{% elif rpm == 0 %}No limit{% else %}{{ '{:,}'.format(rpm) }}/min{% endif %}</span>
+                                                <span class="badge {{ 'bg-secondary' if rpm is none else 'bg-info' }}">{% if rpm is none %}None{% else %}{{ '{:,}'.format(rpm) }}/min{% endif %}</span>
                                                 {% if not is_read_only %}
                                                 <form method="POST" action="/admin/models/set-rpm-limit" class="d-flex gap-1">
                                                     <input type="hidden" name="model_name" value="{{ model_name }}">
                                                     <input type="number" class="form-control form-control-sm" style="width: 7rem" name="rpm_limit" min="0" step="1"
-                                                           value="{{ rpm if rpm is not none else '' }}" placeholder="group" aria-label="RPM limit for {{ model_name }}">
+                                                           value="{{ rpm if rpm is not none else '' }}" placeholder="none" aria-label="RPM limit for {{ model_name }}">
                                                     <button type="submit" class="btn btn-sm btn-outline-primary">Save</button>
                                                 </form>
                                                 {% if rpm is not none %}

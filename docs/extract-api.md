@@ -111,7 +111,7 @@ extraction model 'clairic': …", "type": "value_error"}]`.
 | 404 | API disabled |
 | 413 | Body too large |
 | 422 | Gateway validation (including a PDF longer than 4 pages, with what to send instead), the model server's refusal, or a DLP block (`type: "dlp_blocked"`) |
-| 429 | Quota or RPM |
+| 429 | Quota or RPM; the body says which limit ([The 429 response](index.md#the-429-response)) |
 | 502 | Server unreachable, failed, or a reply that fails the checks |
 | 503 | Unavailable (down, disabled, circuit open) or busy, with `Retry-After`, and no usable fallback |
 | 504 | Server timed out |

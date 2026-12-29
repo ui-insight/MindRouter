@@ -92,7 +92,7 @@ accepted and harmlessly ignored.
 | `401` | missing/invalid/inactive/expired API key |
 | `403` | your account does not have video generation enabled |
 | `404` | `model` does not exist or is not a video model |
-| `429` | over the [per-user concurrency cap](#limits-quotas--costs) or a [requests-per-minute limit](index.md#rate-limiting) set on the model or your API key, or insufficient token quota for this render |
+| `429` | over the [per-user concurrency cap](#limits-quotas--costs) or a [requests-per-minute limit](index.md#rate-limiting) (yours or the model's; each submit counts as one request), or insufficient token quota for this render |
 | `503` | video generation is disabled service-wide |
 | `507` | you are at/over your [storage cap](#limits-quotas--costs) |
 

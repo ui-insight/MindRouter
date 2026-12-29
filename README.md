@@ -36,7 +36,7 @@ Interactive API docs are also available at `/docs` (Swagger UI) and `/redoc` (Re
 - **Image to 3D**: Asynchronous image-to-mesh via `/v1/meshes`: one picture in, a textured GLB (PBR) and a preview out, with a 3D viewer tab. Models: Hunyuan3D 2.1 (default), TRELLIS.2 and Pixal3D, each on its own GPU worker (`mesh-worker/`). Admin → Meshes sets the service switch, default model, face/texture ranges, per-model caps and settings, and license acceptance (per-account enablement, per-user storage quota). See [docs/mesh-api.md](docs/mesh-api.md)
 - **Document OCR**: Text extraction from PDFs and images via `/v1/ocr` and `/v1/ocrmd`, plus Office documents (DOCX, PPTX, XLSX, DOC, PPT, XLS) when LibreOffice is installed (optional; see [Building without LibreOffice](#building-without-libreoffice))
 - **Structured Outputs**: JSON schema validation across all backends
-- **Quota Management**: Per-user token budgets and requests-per-minute limits, set per group or per person, with separate limits for individual models
+- **Quota Management**: Per-user token budgets and requests-per-minute limits over all models, set per group or per person, plus optional limits on individual models
 - **Node/Backend Architecture**: Separate physical GPU nodes from inference endpoints — one sidecar poll per node, GPU-to-backend assignment
 - **GPU Sidecar Agent**: Lightweight per-node agent for real-time GPU metrics (utilization, memory, temperature, power)
 - **Real-Time Telemetry**: GPU/memory/utilization monitoring per node and per backend

@@ -4063,7 +4063,7 @@ async def set_model_rpm_limit(db: AsyncSession, model_name: str, limit: Optional
         limits[model_name] = limit
     await set_config(
         db, MODEL_RPM_KEY, limits,
-        description="Requests per minute each person may send to a model, by model name (overrides group limits and the default)",
+        description="Requests per minute each person may send to a model, by model name (on top of their aggregate limit)",
     )
     return previous
 

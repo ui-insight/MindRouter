@@ -731,7 +731,7 @@ async def ocrmd(
     try:
         await InferenceService(db)._check_quota(user, api_key, model=model)
     except HTTPException as e:
-        return PlainTextResponse(str(e.detail), status_code=e.status_code)
+        return PlainTextResponse(str(e.detail), status_code=e.status_code, headers=e.headers)
     await db.commit()
 
     try:

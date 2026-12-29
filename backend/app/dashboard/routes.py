@@ -45,7 +45,7 @@ from backend.app.core.quota_budget import (
 )
 from backend.app.core.rpm_limits import (
     DEFAULT_RPM_KEY,
-    general_rpm,
+    aggregate_rpm,
     load_rpm_settings,
     parse_rpm_field,
     reset_rpm_settings_cache,
@@ -906,9 +906,9 @@ async def user_dashboard(
     if quota and group_budget > 0:
         usage_percent = min(100, (tokens_used_display / group_budget) * 100)
 
-    # Requests per minute: the general limit, and the models with their own
+    # Requests per minute: the aggregate limit, and the models with their own
     rpm_settings = await load_rpm_settings(db)
-    rpm_limit, _ = general_rpm(user, quota, rpm_settings)
+    rpm_limit, _ = aggregate_rpm(user, quota, rpm_settings)
 
     # Key limit info
     max_keys = user.group.max_api_keys if user.group else 16
@@ -2231,8 +2231,8 @@ async def set_model_rpm_limit(
 ):
     """Set how many requests per minute each person may send to a model.
 
-    Blank removes the model's limit, so people's group limits apply again.
-    See core/rpm_limits.py for the order the limits are applied in.
+    Blank or 0 removes the model's limit; people's aggregate limits still apply.
+    See core/rpm_limits.py.
     """
     user_id = get_session_user_id(request)
     if not user_id:
@@ -2243,7 +2243,7 @@ async def set_model_rpm_limit(
         return RedirectResponse(url="/dashboard", status_code=302)
 
     try:
-        limit = parse_rpm_field(rpm_limit)
+        limit = parse_rpm_field(rpm_limit) or None
     except ValueError as e:
         return RedirectResponse(url="/admin/models?error=" + quote_plus(str(e)), status_code=302)
 
@@ -4233,8 +4233,8 @@ async def admin_user_detail(
     groups = await crud.get_all_groups(db)
     recent_ips = await crud.get_user_recent_ips(db, user_id, days=90)
     rpm_settings = await load_rpm_settings(db)
-    effective_rpm, rpm_source = general_rpm(stats["user"], stats.get("quota"), rpm_settings)
-    inherited_rpm, _ = general_rpm(stats["user"], None, rpm_settings)
+    effective_rpm, rpm_source = aggregate_rpm(stats["user"], stats.get("quota"), rpm_settings)
+    inherited_rpm, _ = aggregate_rpm(stats["user"], None, rpm_settings)
 
     masq = await _admin_masquerade_context(request, admin_user, db)
     return templates.TemplateResponse(

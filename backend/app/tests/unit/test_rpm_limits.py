@@ -1,11 +1,13 @@
-"""Requests-per-minute limits: MindRouter default, group, person, model, key.
+"""Requests-per-minute limits: the aggregate limit, and models' own.
 
 core/rpm_limits.py is the only place a limit is resolved. The rule under test:
 
-    API key's own  >  model  >  person  >  group  >  MindRouter-wide default
+    every request has to fit the person's aggregate limit over all models
+        (API key's own  >  person  >  group  >  MindRouter-wide default)
+    and the limit of the model it asks for, if that has one,
 
-with 0 meaning "no limit", every limit counted per person, and a model with its
-own limit counted apart from the person's other traffic.
+with 0 meaning "no limit", and a refused request counted against neither. The
+429 says which limit was reached and what both are.
 
 The enforcement tests run the real ``check_rpm`` on its in-process fallback, so
 the counting is real. The admin handlers run against an in-memory SQLite schema.
@@ -27,13 +29,14 @@ import pytest
 from fastapi import HTTPException
 
 from backend.app.core import rpm_limits as rl
+from backend.app.core.limit_errors import LimitExceeded, limit_exceeded_handler
 from backend.app.core.rpm_limits import RpmSettings
 
 _APP = Path(__file__).resolve().parents[2]
 
 
 def _user(group_rpm=60, uid=7, has_group=True):
-    return NS(id=uid, group=NS(rpm_limit=group_rpm) if has_group else None)
+    return NS(id=uid, group=NS(name="staff", rpm_limit=group_rpm) if has_group else None)
 
 
 def _quota(override=None):
@@ -49,39 +52,49 @@ def _key(rpm=None):
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("key,model,person,group,expected", [
+@pytest.mark.parametrize("key,person,group,expected", [
     # Falling through, one level at a time.
-    (None, None, None, None, (45, "default")),
-    (None, None, None, 60, (60, "group")),
-    (None, None, 80, 60, (80, "user")),
-    (None, 20, 80, 60, (20, "model")),
-    (5, 20, 80, 60, (5, "api_key")),
-    # A group goes above or below the default, a model above or below the group.
-    (None, None, None, 10, (10, "group")),
-    (None, 600, None, 60, (600, "model")),
+    (None, None, None, (45, "default")),
+    (None, None, 60, (60, "group")),
+    (None, 80, 60, (80, "user")),
+    (5, 80, 60, (5, "api_key")),
+    # A group or a person goes above or below the level under it.
+    (None, None, 10, (10, "group")),
+    (None, 20, 60, (20, "user")),
     # 0 is a setting ("no limit"), not "unset"...
-    (None, None, None, 0, (0, "group")),
-    (None, None, 0, 60, (0, "user")),
-    (None, 0, 80, 60, (0, "model")),
+    (None, None, 0, (0, "group")),
+    (None, 0, 60, (0, "user")),
     # ...except on a key, where it has always meant "not set".
-    (0, 20, None, 60, (20, "model")),
+    (0, None, 60, (60, "group")),
 ])
-def test_the_first_level_that_is_set_wins(key, model, person, group, expected):
-    settings = RpmSettings(default=45, models={} if model is None else {"m": model})
-    rule = rl.resolve_rpm(_user(group), _quota(person), _key(key), "m", settings)
-    assert (rule.limit, rule.source) == expected
+def test_the_aggregate_limit_is_the_first_level_that_is_set(key, person, group, expected):
+    # A model's limit plays no part in it.
+    settings = RpmSettings(default=45, models={"m": 1})
+    assert rl.aggregate_rpm(_user(group), _quota(person), settings, _key(key)) == expected
 
 
-def test_the_model_has_the_final_say_for_admins_too():
-    """An admin group's 1000 does not lift a large model's 20."""
-    rule = rl.resolve_rpm(_user(1000), _quota(1500), _key(), "big", RpmSettings(models={"big": 20}))
-    assert rule.limit == 20
+@pytest.mark.parametrize("group,model,expected", [
+    (60, None, [(60, "user:7")]),
+    (60, 20, [(60, "user:7"), (20, "user:7:model:big")]),
+    (60, 600, [(60, "user:7"), (600, "user:7:model:big")]),  # allows no more than 60
+    (0, 20, [(20, "user:7:model:big")]),
+    (0, None, []),
+])
+def test_a_request_has_to_fit_both_limits(group, model, expected):
+    settings = RpmSettings(models={} if model is None else {"Big": model})
+    rules = rl.resolve_rpm(_user(group), _quota(), _key(), "big", settings)
+    assert [(r.limit, r.bucket) for r in rules] == expected
+
+
+def test_a_key_with_its_own_limit_still_has_to_fit_the_models():
+    rules = rl.resolve_rpm(_user(), _quota(), _key(500), "big", RpmSettings(models={"big": 20}))
+    assert [(r.limit, r.source) for r in rules] == [(500, "api_key"), (20, "model")]
 
 
 def test_a_missing_quota_row_group_or_key_still_gets_a_limit():
     settings = RpmSettings(default=45)
-    assert rl.resolve_rpm(_user(60), None, None, "m", settings).limit == 60
-    assert rl.resolve_rpm(_user(has_group=False), None, None, None, settings).limit == 45
+    assert rl.aggregate_rpm(_user(60), None, settings) == (60, "group")
+    assert rl.aggregate_rpm(_user(has_group=False), None, settings, None) == (45, "default")
 
 
 def test_model_names_match_without_regard_to_case():
@@ -89,14 +102,6 @@ def test_model_names_match_without_regard_to_case():
     assert settings.for_model("qwen/qwen3-embedding-8b") == 600
     assert settings.for_model("qwen/qwen3") is None
     assert settings.for_model(None) is None
-
-
-def test_only_a_model_with_its_own_limit_gets_its_own_count():
-    settings = RpmSettings(models={"Small": 600})
-    bucket = lambda model, key=None: rl.resolve_rpm(_user(), None, _key(key), model, settings).bucket  # noqa: E731
-    assert bucket("Small") == bucket("small") == "user:7:model:small"
-    assert bucket("other") == bucket(None) == "user:7"
-    assert bucket("Small", key=5) == "user:7"  # a key's limit covers everything it does
 
 
 # --------------------------------------------------------------------------
@@ -138,14 +143,44 @@ async def _allowed(n, user, model, key=None, quota=None):
     return ok
 
 
-async def test_a_small_model_allows_more_than_the_group_and_a_large_one_less(limits):
-    limits(models={"small": 9, "big": 2})
-    user = _user(group_rpm=5)
-    assert await _allowed(12, user, "small") == 9
-    assert await _allowed(12, user, "big") == 2
-    # Neither used up the general limit, which the other models share.
-    assert await _allowed(3, user, "a") == 3
-    assert await _allowed(12, user, "b") == 2
+async def _refusal(user, model, key=None, quota=None):
+    with pytest.raises(LimitExceeded) as exc:
+        await rl.enforce_rpm(user, quota, key, model)
+    return exc.value
+
+
+async def test_all_models_count_toward_the_aggregate_limit(limits):
+    limits(models={"big": 2})
+    user = _user(group_rpm=6)
+    assert await _allowed(2, user, "big") == 2
+    assert await _allowed(1, user, "a") + await _allowed(1, user, None) == 2
+    assert await _allowed(9, user, "b") == 2
+    assert await _allowed(1, user, "big") == 0
+
+
+async def test_being_refused_by_a_model_does_not_use_up_the_aggregate_limit(limits):
+    """The point of naming the model: the caller can move on to another one."""
+    limits(models={"big": 2})
+    user = _user(group_rpm=6)
+    assert await _allowed(50, user, "big") == 2
+    assert await _allowed(50, user, "other") == 4
+
+
+async def test_being_over_the_aggregate_limit_does_not_use_up_a_models(limits):
+    limits(models={"big": 2})
+    assert await _allowed(9, _user(group_rpm=1), "big") == 1
+    assert await _allowed(9, _user(group_rpm=60), "big") == 1  # same person, raised meanwhile
+
+
+async def test_a_model_limit_above_the_aggregate_limit_changes_nothing(limits):
+    limits(models={"small": 600})
+    assert await _allowed(20, _user(group_rpm=5), "small") == 5
+
+
+async def test_a_model_limit_applies_to_people_without_an_aggregate_one(limits):
+    limits(models={"big": 3})
+    assert await _allowed(20, _user(group_rpm=0), "big") == 3
+    assert await _allowed(200, _user(group_rpm=0), "other") == 200
 
 
 async def test_each_person_is_counted_separately(limits):
@@ -169,49 +204,121 @@ async def test_enforcement_does_not_resolve_a_name_twice(limits):
     assert await _allowed(5, _user(group_rpm=5), "best") == 5
 
 
-async def test_no_limit_means_no_counting(limits):
-    limits(models={"free": 0})
-    assert await _allowed(200, _user(group_rpm=1), "free") == 200
-    assert await _allowed(200, _user(group_rpm=0), "other") == 200
-
-
-async def test_the_refusal_keeps_the_sentence_clients_parse_and_names_the_model(limits):
-    limits(models={"big": 1})
-    user = _user(group_rpm=1)
-    await rl.enforce_rpm(user, None, None, "big")
-    with pytest.raises(HTTPException) as exc:
-        await rl.enforce_rpm(user, None, None, "big")
-    assert exc.value.detail == (
-        "Rate limit exceeded: 1 requests per minute (current: 1). This limit applies to the model 'big'."
+async def test_the_429_for_a_models_limit(limits):
+    limits(models={"Big": 2})
+    user = _user(group_rpm=10)
+    assert await _allowed(1, user, "other") + await _allowed(2, user, "Big") == 3
+    e = await _refusal(user, "Big")
+    wait = e.rate_limit["retry_after_seconds"]
+    assert 1 <= wait <= 60 and e.headers == {"Retry-After": str(wait)}
+    assert e.detail == (
+        "Rate limit exceeded: 2 requests per minute (current: 2). "
+        f"This limit applies to the model 'Big'. Try again in {wait} seconds."
     )
-    await rl.enforce_rpm(user, None, None, "other")
-    with pytest.raises(HTTPException) as exc:
-        await rl.enforce_rpm(user, None, None, "other")
-    assert exc.value.detail == "Rate limit exceeded: 1 requests per minute (current: 1)"
+    assert e.rate_limit == {
+        "exceeded": "model",
+        "model": "Big",
+        "retry_after_seconds": wait,
+        "limits": {
+            "aggregate": {"requests_per_minute": 10, "current": 3, "source": "group", "group": "staff"},
+            "model": {"model": "Big", "requests_per_minute": 2, "current": 2},
+        },
+    }
 
 
-async def test_job_endpoints_enforce_only_a_models_own_limit(limits):
-    """Video and 3D never had a general RPM limit and do not gain one."""
-    limits(default=1, models={"video": 2})
+@pytest.mark.parametrize("key,person,group,source,words", [
+    (3, 5, 9, "api_key", "set on your API key"),
+    (None, 3, 9, "user", "set for your account"),
+    (None, None, 3, "group", "set by your group"),
+    (None, None, None, "default", "the MindRouter default"),
+])
+async def test_the_429_for_the_aggregate_limit(limits, key, person, group, source, words):
+    limits(default=3)
+    user, quota = _user(group), _quota(person)
+    assert await _allowed(3, user, "a", _key(key), quota) == 3
+    e = await _refusal(user, "b", _key(key), quota)
+    wait = e.rate_limit["retry_after_seconds"]
+    assert e.detail == (
+        "Rate limit exceeded: 3 requests per minute (current: 3). This is your aggregate limit, "
+        f"which covers all models together ({words}). Try again in {wait} seconds."
+    )
+    aggregate = {"requests_per_minute": 3, "current": 3, "source": source}
+    if source == "group":
+        aggregate["group"] = "staff"
+    assert e.rate_limit == {
+        "exceeded": "aggregate", "model": None, "retry_after_seconds": wait,
+        "limits": {"aggregate": aggregate, "model": None},
+    }
+
+
+async def test_with_both_limits_full_the_429_names_the_aggregate_one(limits):
+    """Backing off only the model would not help."""
+    limits(models={"big": 2})
+    user = _user(group_rpm=2)
+    assert await _allowed(2, user, "big") == 2
+    e = await _refusal(user, "big")
+    assert (e.rate_limit["exceeded"], e.rate_limit["model"]) == ("aggregate", None)
+    assert e.rate_limit["limits"]["model"] == {"model": "big", "requests_per_minute": 2, "current": 2}
+
+
+async def test_the_429_waits_for_every_full_limit(limits, monkeypatch):
+    """Two windows can end at different times; the request needs both open."""
+    from backend.app.core import redis_client
+
+    limits(models={"big": 2})
+    monkeypatch.setattr(redis_client, "check_rpm", AsyncMock(return_value=(False, [(60, 5), (2, 41)])))
+    assert (await _refusal(_user(60), "big")).rate_limit["retry_after_seconds"] == 41
+    # A limit that is not full does not hold the request up.
+    monkeypatch.setattr(redis_client, "check_rpm", AsyncMock(return_value=(False, [(60, 5), (1, 41)])))
+    assert (await _refusal(_user(60), "big")).rate_limit["retry_after_seconds"] == 5
+
+
+async def test_clients_can_still_read_the_number_from_the_sentence(limits):
+    """VandalChat does, when /v1/me/limits is not available. "quota" would turn
+    it into insufficient_quota on /v1/responses, which clients do not retry."""
+    limits(models={"big": 1})
+    user = _user(group_rpm=2)
+    await rl.enforce_rpm(user, None, None, "big")
+    of_model = (await _refusal(user, "big")).detail
+    await rl.enforce_rpm(user, None, None, "a")
+    of_person = (await _refusal(user, "a")).detail
+    for detail, number in ((of_model, "1"), (of_person, "2")):
+        assert re.match(r"Rate limit exceeded: (\d+) requests per minute \(current: \d+\)", detail).group(1) == number
+        assert "quota" not in detail.lower()
+
+
+async def test_moving_to_another_model_checks_only_that_models_limit(limits):
+    """The decisions fallback: the request was counted on its way in."""
+    limits(models={"spare": 1})
     user = _user(group_rpm=1)
-    for _ in range(5):
-        await rl.enforce_model_rpm(user, _key(), "mesh")
-    await rl.enforce_model_rpm(user, _key(), "video")
-    await rl.enforce_model_rpm(user, _key(), "video")
-    with pytest.raises(HTTPException):
-        await rl.enforce_model_rpm(user, _key(), "video")
+    await rl.enforce_rpm(user, None, None, "first")
+    await rl.enforce_model_rpm(user, "unlimited")
+    await rl.enforce_model_rpm(user, "spare")
+    with pytest.raises(LimitExceeded) as exc:
+        await rl.enforce_model_rpm(user, "spare")
+    assert exc.value.rate_limit["exceeded"] == "model"
+    assert exc.value.rate_limit["limits"]["aggregate"] is None
 
 
-async def test_a_keys_own_limit_covers_its_jobs_too(limits):
-    limits(models={"video": 1})
-    user, key = _user(), _key(3)
-    for _ in range(3):
-        await rl.enforce_model_rpm(user, key, "video")
-    with pytest.raises(HTTPException) as exc:
-        await rl.enforce_model_rpm(user, key, "mesh")
-    assert "3 requests per minute" in exc.value.detail
-    # A request that was counted on its way in is not charged to the key again.
-    await rl.enforce_model_rpm(user, key, "video", counted=True)
+def test_the_429_for_a_used_up_token_budget():
+    from datetime import datetime, timedelta, timezone
+
+    from backend.app.core.quota_budget import token_quota_exceeded
+
+    start = datetime.now(timezone.utc) - timedelta(days=28)
+    for stored in (start, start.replace(tzinfo=None)):  # MariaDB drops the zone
+        e = token_quota_exceeded(
+            NS(budget_period_start=stored, budget_period_days=30, tokens_used=120), 100)
+        assert (e.status_code, e.detail, e.headers) == (429, "Token quota exceeded", None)
+        assert 2 * 86400 - 60 < e.rate_limit.pop("retry_after_seconds") <= 2 * 86400
+        assert e.rate_limit == {
+            "exceeded": "token_budget", "model": None,
+            "limits": {"token_budget": {
+                "tokens": 100, "used": 120, "resets_at": (start + timedelta(days=30)).isoformat()}},
+        }
+    # Reset is due: the next request does it, so never report a wait of 0 or less.
+    old = NS(budget_period_start=start - timedelta(days=90), budget_period_days=30, tokens_used=1)
+    assert token_quota_exceeded(old, 1).rate_limit["retry_after_seconds"] == 1
 
 
 # --------------------------------------------------------------------------
@@ -245,6 +352,7 @@ def client(limits, monkeypatch):
     monkeypatch.setattr(service, "stream_chat_completion", answer)
     monkeypatch.setattr(service, "stream_ollama_chat", answer)
     app = FastAPI()
+    app.add_exception_handler(LimitExceeded, limit_exceeded_handler)
     for module in (v1_openai, anthropic_api, ollama_api):
         monkeypatch.setattr(module, "get_registry", registry.get_registry)
         monkeypatch.setattr(module, "model_availability", AsyncMock(return_value=module.AVAILABLE))
@@ -271,7 +379,32 @@ def test_a_streamed_request_over_the_limit_gets_a_429(client, path, body):
     assert first.status_code == 200
     second = client.post(path, json={"model": "big", "stream": True, **body})
     assert second.status_code == 429
-    assert "1 requests per minute" in second.text and "the model 'big'" in second.text
+    body = second.json()
+    assert body["detail"].startswith("Rate limit exceeded: 1 requests per minute (current: 1). ")
+    assert (body["rate_limit"]["exceeded"], body["rate_limit"]["model"]) == ("model", "big")
+    assert body["rate_limit"]["limits"]["aggregate"]["current"] == 1
+    assert second.headers["Retry-After"] == str(body["rate_limit"]["retry_after_seconds"])
+
+
+def test_the_app_registers_the_429_handler():
+    """Without it FastAPI answers with the sentence alone, and nothing fails."""
+    from backend.app.main import create_app
+
+    assert create_app().exception_handlers[LimitExceeded] is limit_exceeded_handler
+
+
+def test_the_responses_api_puts_the_limits_next_to_its_error_object():
+    from backend.app.api.responses_api import _reshape_http_exception
+
+    limit = {"exceeded": "model", "model": "big"}
+    r = _reshape_http_exception(LimitExceeded("Rate limit exceeded: 1 requests per minute", limit, 9))
+    body = json.loads(r.body)
+    assert (r.status_code, body["error"]["code"], body["rate_limit"]) == (429, "rate_limit_exceeded", limit)
+    assert r.headers["Retry-After"] == "9"
+    body = json.loads(_reshape_http_exception(LimitExceeded("Token quota exceeded", {"exceeded": "token_budget"})).body)
+    assert (body["error"]["code"], body["rate_limit"]["exceeded"]) == ("insufficient_quota", "token_budget")
+    # A 429 about something else (too many jobs) has no such object.
+    assert "rate_limit" not in json.loads(_reshape_http_exception(HTTPException(429, "busy")).body)
 
 
 # --------------------------------------------------------------------------
@@ -285,7 +418,7 @@ def test_nothing_stored_means_the_built_in_default():
 
 def test_one_bad_entry_does_not_disable_the_others():
     s = rl.parse_settings("abc", {"a": 5, "b": -1, "c": "9", "d": True, "e": None, "": 3, "f": 0, "g": 10**9})
-    assert s == RpmSettings(default=60, models={"a": 5, "f": 0})
+    assert s == RpmSettings(default=60, models={"a": 5})  # 0 = no limit of its own
     assert rl.parse_settings(0, ["not", "a", "dict"]) == RpmSettings(default=0)
     assert rl.parse_settings(True, None).default == 60
 
@@ -436,7 +569,8 @@ async def _limit_for(w, user, model=None):
     user = await crud.get_user_by_id(w.db, user.id)
     await w.db.refresh(user, ["group"])  # each request has its own session
     quota = await crud.get_user_quota(w.db, user.id)
-    return rl.resolve_rpm(user, quota, None, model, await rl.load_rpm_settings(w.db)).limit
+    rules = rl.resolve_rpm(user, quota, None, model, await rl.load_rpm_settings(w.db))
+    return min(rule.limit for rule in rules)
 
 
 async def test_setting_changing_and_removing_a_model_limit(world):
@@ -453,8 +587,12 @@ async def test_setting_changing_and_removing_a_model_limit(world):
 
     assert await save("500") == "/admin/models?success=rpm_limit_set"
     assert (await _audit(world.db)).before_value == {"rpm_limit": 20}
-    assert await _limit_for(world, world.member, "Org/Big-Model") == 500
+    assert await _limit_for(world, world.member, "Org/Big-Model") == 120  # still in the aggregate limit
+    assert await _limit_for(world, world.admin, "Org/Big-Model") == 500
 
+    assert await save("0") == "/admin/models?success=rpm_limit_removed"
+    assert (await rl.load_rpm_settings(world.db)).models == {}
+    await save("20")
     assert await save("") == "/admin/models?success=rpm_limit_removed"
     assert await _limit_for(world, world.member, "Org/Big-Model") == 120
 
@@ -642,7 +780,7 @@ def test_the_api_reference_explains_null_and_zero():
 
     for model, name in ((CreateGroupRequest, "rpm_limit"), (UpdateGroupRequest, "rpm_limit"), (LimitsResponse, "rpm_limit")):
         assert "0 = no limit" in model.model_json_schema()["properties"][name]["description"]
-    assert "counted separately" in LimitsResponse.model_json_schema()["properties"]["model_rpm_limits"]["description"]
+    assert "on top of rpm_limit" in LimitsResponse.model_json_schema()["properties"]["model_rpm_limits"]["description"]
 
 
 # --------------------------------------------------------------------------
@@ -672,10 +810,11 @@ def test_every_admission_check_passes_the_model():
 
 
 @pytest.mark.parametrize("rel", ["api/video_api.py", "api/mesh_api.py"])
-def test_job_endpoints_check_the_model_limit_before_reserving_tokens(rel):
+def test_a_job_submit_counts_as_a_request_before_reserving_tokens(rel):
     src = (_APP / rel).read_text()
-    assert "await enforce_model_rpm(user, api_key, model)" in src
-    assert src.index("await enforce_model_rpm(") < src.index(".reserve_")
+    call = "await enforce_rpm(user, await crud.get_user_quota(db, user.id), api_key, model)"
+    assert src.count(call) == 1
+    assert src.index(call) < src.index(".reserve_")
 
 
 def test_the_limit_is_resolved_in_one_place():
@@ -686,7 +825,7 @@ def test_the_limit_is_resolved_in_one_place():
         assert "quota.rpm_limit " not in src and "quota.rpm_limit\n" not in src, path.name
         assert "rpm_limit=group.rpm_limit" not in src, path.name
         if path.name != "rpm_limits.py":
-            assert "check_rpm(f\"" not in src, f"{path.name} counts requests itself; use enforce_rpm()"
+            assert "await check_rpm(" not in src, f"{path.name} counts requests itself; use enforce_rpm()"
 
 
 def test_migration_keeps_every_effective_limit():

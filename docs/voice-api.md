@@ -33,11 +33,12 @@ If the key is missing you get `401` with detail
 `"Missing API key. Provide via 'Authorization: Bearer <key>' or 'X-API-Key: <key>'"`.
 An invalid, inactive, or expired key also returns `401`.
 
-Requests are subject to per-user token quota and RPM rate limits (a limit set on the speech model itself takes
-precedence over the user's, see [Rate Limiting](index.md#rate-limiting));
-exceeding either returns `429 Too Many Requests`. A limit covers only the name it is set on. Where the
-speech server lists one engine under several names (`kokoro`, `tts-1`, `tts-1-hd`), set it on each, or make
-the others aliases of one name so that they share a limit and a count.
+Requests are subject to the per-user token quota and to requests-per-minute limits: each request counts
+toward the caller's aggregate limit, and toward the speech model's own limit if it has one. Reaching any of
+these returns `429 Too Many Requests`, and the body says which (see [The 429 response](index.md#the-429-response)).
+A model's limit covers only the name it is set on. Where the speech server lists one engine under several
+names (`kokoro`, `tts-1`, `tts-1-hd`), set it on each, or make the others aliases of one name so that they
+share a limit and a count.
 
 ---
 

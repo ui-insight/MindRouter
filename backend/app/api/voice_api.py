@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.auth import authenticate_request
-from backend.app.core.quota_budget import effective_token_budget
+from backend.app.core.quota_budget import effective_token_budget, token_quota_exceeded
 from backend.app.core.rpm_limits import enforce_rpm, real_model_name
 from backend.app.db import crud
 from backend.app.db.models import ApiKey, Modality, RequestStatus, User
@@ -72,16 +72,13 @@ class TTSRequest(BaseModel):
 async def _check_quota(
     db: AsyncSession, user: User, api_key: ApiKey = None, model: Optional[str] = None
 ):
-    """Check that the user has quota left and is under the requests-per-minute
-    limit for ``model`` (their general limit when there is no single model)."""
+    """Check that the user has quota left and is under their aggregate
+    requests-per-minute limit and, when the request has one, ``model``'s own."""
     await crud.reset_quota_if_needed(db, user.id)
     quota = await crud.get_user_quota(db, user.id)
     budget = effective_token_budget(user, quota)
     if quota and budget > 0 and quota.tokens_used >= budget:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Token quota exceeded",
-        )
+        raise token_quota_exceeded(quota, budget)
 
     await enforce_rpm(user, quota, api_key, model)
 

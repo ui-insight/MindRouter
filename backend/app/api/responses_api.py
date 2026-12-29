@@ -86,19 +86,20 @@ def error_json(
     err_type: str = "invalid_request_error",
     code: Optional[str] = None,
     param: Optional[str] = None,
+    rate_limit: Optional[dict] = None,
 ) -> JSONResponse:
-    """OpenAI-shaped error envelope."""
-    return JSONResponse(
-        status_code=status_code,
-        content={
-            "error": {
-                "message": message,
-                "type": err_type,
-                "param": param,
-                "code": code,
-            }
-        },
-    )
+    """OpenAI-shaped error envelope, with which limit was reached next to it."""
+    content: dict = {
+        "error": {
+            "message": message,
+            "type": err_type,
+            "param": param,
+            "code": code,
+        }
+    }
+    if rate_limit is not None:
+        content["rate_limit"] = rate_limit
+    return JSONResponse(status_code=status_code, content=content)
 
 
 def _reshape_http_exception(e: HTTPException) -> JSONResponse:
@@ -118,7 +119,8 @@ def _reshaped_http_exception_body(e: HTTPException) -> JSONResponse:
     message = detail if isinstance(detail, str) else str(detail)
     if e.status_code == 429:
         code = "insufficient_quota" if "quota" in message.lower() else "rate_limit_exceeded"
-        return error_json(429, message, err_type="requests", code=code)
+        rate_limit = getattr(e, "rate_limit", None)  # core/limit_errors.py
+        return error_json(429, message, err_type="requests", code=code, rate_limit=rate_limit)
     if getattr(e, "model_unavailable", False) is True:
         # Routing's answer for a configured model with no healthy backend
         # (inference.ModelUnavailableError).

@@ -510,7 +510,7 @@ async def systemone(
             raise failed.error from None
         try:
             # Already counted, but the alternative may have a limit of its own.
-            await enforce_model_rpm(user, api_key, alternative.model, counted=True)
+            await enforce_model_rpm(user, alternative.model)
         except HTTPException:
             raise failed.error from None
         fallback = {"requested": name, "reason": failed.reason}

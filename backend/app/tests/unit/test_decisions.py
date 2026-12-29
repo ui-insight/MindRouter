@@ -2391,7 +2391,7 @@ class TestFallback:
             await _call(_BODY, cfg=_FB_CFG, upstream_backend=ub)
         assert exc.value.status_code == 503
         exc.value.mocks[0].decide.assert_not_awaited()
-        assert enforce.await_args.args[2] == "qwen3.8-27b" and enforce.await_args.kwargs == {"counted": True}
+        assert enforce.await_args.args[1:] == ("qwen3.8-27b",)
 
     async def test_the_callers_own_mistake_is_not_retried_elsewhere(self):
         refused = so.SystemOneValidationError([{"loc": ["body", "questions"], "msg": "no", "type": "value_error"}], "refused")

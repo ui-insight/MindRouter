@@ -34,6 +34,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from datetime import datetime, timezone
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -209,12 +210,13 @@ async def test_chunks_of_an_admitted_document_skip_the_per_minute_check(monkeypa
 async def test_skip_rpm_check_keeps_the_token_quota_but_skips_the_rpm_counter(monkeypatch):
     from backend.app.services import inference as inf
 
-    rpm = AsyncMock(return_value=(True, 1))
+    rpm = AsyncMock(return_value=(True, [(1, 60)]))
     monkeypatch.setattr("backend.app.core.redis_client.check_rpm", rpm)
     monkeypatch.setattr(inf.crud, "reset_quota_if_needed", AsyncMock())
     from backend.app.core import rpm_limits
     monkeypatch.setattr(rpm_limits, "get_rpm_settings", AsyncMock(return_value=rpm_limits.RpmSettings()))
-    quota = SimpleNamespace(tokens_used=10, rpm_limit_override=200)
+    quota = SimpleNamespace(
+        tokens_used=10, rpm_limit_override=200, budget_period_start=datetime.now(timezone.utc), budget_period_days=30)
     monkeypatch.setattr(inf.crud, "get_user_quota", AsyncMock(return_value=quota))
     monkeypatch.setattr(inf, "effective_token_budget", lambda u, q: 100)
     svc = inf.InferenceService.__new__(inf.InferenceService)

@@ -54,7 +54,7 @@ from backend.app.core.translators import DiffusionOutTranslator, OllamaOutTransl
 from backend.app.core.translators.vllm_out import (
     reasoning_promotion_applies as _reasoning_promotion_applies,
 )
-from backend.app.core.quota_budget import effective_token_budget
+from backend.app.core.quota_budget import effective_token_budget, token_quota_exceeded
 from backend.app.core.rpm_limits import enforce_rpm
 from backend.app.db import crud
 from backend.app.db.models import ApiKey, Backend, BackendEngine, BackendStatus, Modality, User
@@ -1795,17 +1795,15 @@ class InferenceService:
         self, user: User, api_key: ApiKey, check_rpm: bool = True, model: Optional[str] = None
     ) -> None:
         """Check if user has sufficient quota (and, unless check_rpm is
-        False, is under the requests-per-minute limit for ``model``)."""
+        False, is under their aggregate requests-per-minute limit and
+        ``model``'s own)."""
         # Reset quota if period expired
         await crud.reset_quota_if_needed(self.db, user.id)
 
         quota = await crud.get_user_quota(self.db, user.id)
         budget = effective_token_budget(user, quota)
         if quota and budget > 0 and quota.tokens_used >= budget:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Token quota exceeded",
-            )
+            raise token_quota_exceeded(quota, budget)
 
         if check_rpm:
             await enforce_rpm(user, quota, api_key, model)

@@ -261,7 +261,7 @@ its SDK parses.
 | `401` | Missing or invalid MindRouter API key |
 | `404` | The decisions API is disabled on this server |
 | `422` | Invalid request. `detail` is a list of `{loc, msg, type}` with `loc` starting at `body`, e.g. `["body", "questions", "urgency", "score", "criteria"]`. Also: `model` not offered here, state over the server's limit, an invalid image or images sent to a model that cannot see, more than 20 choice options on a vLLM model, text that is not valid Unicode (an unpaired surrogate) or a non-finite number anywhere in the body, or the upstream model rejecting the content. |
-| `429` | Token quota or requests-per-minute limit |
+| `429` | Token quota or requests-per-minute limit; the body says which ([The 429 response](index.md#the-429-response)) |
 | `500` | Unexpected failure (the request is still recorded as failed) |
 | `502` | The model's server failed or returned an invalid reply, and no fallback could answer. Nothing is charged. |
 | `503` | Model unavailable, no healthy replica, or the upstream is busy or known to be down, and no fallback could answer. `Retry-After` is set where known. |

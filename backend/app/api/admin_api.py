@@ -32,7 +32,7 @@ from backend.app.api.auth import require_admin, require_admin_or_session, requir
 from backend.app.core.scheduler.policy import get_scheduler
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.core.quota_budget import effective_token_budget
-from backend.app.core.rpm_limits import MAX_RPM, general_rpm, load_rpm_settings
+from backend.app.core.rpm_limits import MAX_RPM, aggregate_rpm, load_rpm_settings
 from backend.app.db import crud
 from backend.app.db.models import ApiKeyStatus, BackendEngine, BackendStatus, Group, RequestStatus, User, UserRole
 from backend.app.db.session import get_async_db, get_async_db_context
@@ -1905,7 +1905,7 @@ async def get_user_detail(
     # Per-key token totals
     api_key_ids = [k.id for k in stats["api_keys"]]
     key_token_totals = await crud.get_api_key_token_totals(db, api_key_ids)
-    rpm_limit, rpm_source = general_rpm(user, stats["quota"], await load_rpm_settings(db))
+    rpm_limit, rpm_source = aggregate_rpm(user, stats["quota"], await load_rpm_settings(db))
 
     return {
         "user": {
@@ -2027,7 +2027,10 @@ class CreateGroupRequest(BaseModel):
     token_budget: int = Field(default=100000, ge=0)
     rpm_limit: Optional[int] = Field(
         None, ge=0, le=MAX_RPM,
-        description="Requests per minute for each member. null = the MindRouter-wide default, 0 = no limit.",
+        description=(
+            "Aggregate RPM limit: requests per minute for each member, to all models together. "
+            "null = the MindRouter-wide default, 0 = no limit."
+        ),
     )
     scheduler_weight: int = Field(default=1, ge=1)
     is_admin: bool = False
@@ -2042,7 +2045,7 @@ class UpdateGroupRequest(BaseModel):
     rpm_limit: Optional[int] = Field(
         None, ge=0, le=MAX_RPM,
         description=(
-            "Requests per minute for each member. Leave out to keep it; "
+            "Aggregate RPM limit: requests per minute for each member, to all models together. Leave out to keep it; "
             "null = the MindRouter-wide default, 0 = no limit."
         ),
     )

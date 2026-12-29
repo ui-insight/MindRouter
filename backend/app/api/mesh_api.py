@@ -33,7 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.api.auth import authenticate_request
 from backend.app.api.model_availability import AVAILABLE, model_availability, openai_error
 from backend.app.core.image_formats import DOCUMENT_FORMATS
-from backend.app.core.rpm_limits import enforce_model_rpm
+from backend.app.core.rpm_limits import enforce_rpm
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.db import crud
 from backend.app.db.models import ApiKey, BackendEngine, MeshJob, MeshJobStatus, Modality, User
@@ -349,8 +349,8 @@ async def submit_mesh_job(
         raise _bad_request("remove_background", "'remove_background' must be auto, on or off")
 
     # ── Fairness, storage, quota ──────────────────────────────────────────
-    # The model's own requests-per-minute limit, when an admin set one.
-    await enforce_model_rpm(user, api_key, model)
+    # A submit is one request, like any other.
+    await enforce_rpm(user, await crud.get_user_quota(db, user.id), api_key, model)
     # Serialize this user's submits: the count, the reservation and the insert
     # below happen under a row lock released by the commit (or rollback).
     await crud.lock_user_for_mesh_submit(db, user.id)

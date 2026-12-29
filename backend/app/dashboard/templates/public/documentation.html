@@ -122,7 +122,7 @@
                     <li><strong>Fair-Share Scheduling</strong> &mdash; Weighted Deficit Round Robin (WDRR) ensures equitable GPU access across users in different groups with configurable priorities.</li>
                     <li><strong>Cache-Aware Backend Selection</strong>: when a model runs on several backends, long conversations and agent sessions stay on the backend that already holds their prompt in its prefix cache, so each new turn prefills only its new tokens instead of the whole conversation. Load balancing still takes over when that backend is down, full or much busier (an admin setting; see <a href="#cache-aware-routing">Cache-Aware Routing</a>).</li>
                     <li><strong>Multi-Modal Support</strong> &mdash; Text chat, text completion, embeddings, multimodal models, structured JSON outputs, tool calling (function calling), and <a href="#voice">voice (TTS/STT)</a>.</li>
-                    <li><strong>Per-User Quotas</strong> &mdash; Token budgets and requests-per-minute (RPM) rate limits, inherited from the user's group. A model can have its own RPM limit. RPM enforcement is shared across all workers via Redis.</li>
+                    <li><strong>Per-User Quotas</strong> &mdash; Token budgets and requests-per-minute (RPM) rate limits, inherited from the user's group. The RPM limit covers all models together; a model can have a limit of its own as well. RPM enforcement is shared across all workers via Redis.</li>
                     <li><strong>Full Audit Logging</strong> &mdash; Every prompt, response, and token count is recorded for compliance and review.</li>
                     <li><strong>Real-Time GPU Telemetry</strong> &mdash; Per-GPU utilization, memory, temperature, and power metrics via lightweight sidecar agents.</li>
                     <li><strong>Web Dashboards</strong> &mdash; Public status page, user self-service dashboard, admin control panel, and built-in chat interface.</li>
@@ -812,7 +812,7 @@ curl -s http://localhost:8000/v1/videos/$VID -H "Authorization: Bearer mr2_your-
 curl -L http://localhost:8000/v1/videos/$VID/content -H "Authorization: Bearer mr2_your-api-key" -o clip.mp4</code></pre>
                 <p><strong>Job object:</strong> <code>{ id, object: "video", status, progress, content_url, usage, &hellip; }</code>. Statuses: <code>queued &rarr; in_progress &rarr; completed</code> (or <code>failed</code> / <code>cancelled</code>). <code>content_url</code> is <code>null</code> until completed.</p>
                 <p><strong>Limits &amp; behavior:</strong> one clip renders at a time (serialized queue); default one in-flight job per user (else <code>429</code>); 50&nbsp;GB per-user storage cap (<code>507</code> when exceeded &mdash; DELETE finished clips to reclaim); 30s max length; fps 24. <strong>MindRouter renders single clips only</strong> &mdash; multi-shot assembly, stitching, and cross-shot coherence are the consuming app's responsibility.</p>
-                <p><strong>Errors:</strong> <code>401</code> missing/invalid key &middot; <code>400</code> bad size/duration/quality &middot; <code>403</code> not enabled &middot; <code>404</code> unknown model or job &middot; <code>429</code> concurrency, quota or the model's <a href="#rate-limiting">RPM limit</a> &middot; <code>507</code> storage cap &middot; <code>503</code> disabled.</p>
+                <p><strong>Errors:</strong> <code>401</code> missing/invalid key &middot; <code>400</code> bad size/duration/quality &middot; <code>403</code> not enabled &middot; <code>404</code> unknown model or job &middot; <code>429</code> concurrency, quota or an <a href="#rate-limiting">RPM limit</a> &middot; <code>507</code> storage cap &middot; <code>503</code> disabled.</p>
                 <p>Full reference: <a href="https://github.com/ui-insight/MindRouter/blob/main/docs/video-api.md">docs/video-api.md</a>. End-to-end studio/storyboard recipe (images &rarr; keyframes &rarr; clips &rarr; stitch &rarr; narration): <a href="https://github.com/ui-insight/MindRouter/blob/main/docs/media-studio-integration.md">docs/media-studio-integration.md</a>.</p>
 
                 <h4 id="mesh-generation">Image to 3D (meshes)</h4>
@@ -856,7 +856,7 @@ curl -L "http://localhost:8000/v1/meshes/$MESH/content?variant=preview" -H "Auth
                 <p><strong>Output:</strong> every model returns glTF's convention (+Y up, the object's front facing +Z), so results from different models line up in the same viewer; textures are PBR (base color + metallic/roughness), embedded in the GLB as JPEG (normal maps, and the base color of a transparent material, stay PNG).</p>
                 <p><strong>Limits &amp; behavior:</strong> each mesh worker runs one job at a time, so a model takes as many jobs at once as it has workers (the rest wait in the queue), and jobs for different models run side by side; two in-flight jobs per user (<code>429</code>); a flat token charge per job (10,000 textured, 5,000 shape-only; refunded on failure or cancel); a 20&nbsp;GB per-user storage cap (<code>507</code>); finished jobs are deleted after 90 days.</p>
                 <p><strong>Hunyuan3D 2.1 license:</strong> the default model is provided by the University of Idaho under the Tencent Hunyuan 3D 2.1 Community License Agreement. Tencent is not affiliated with, associated with, sponsoring or endorsing this service. The license does not apply in the European Union, the United Kingdom or South Korea, its outputs may not be used to improve other AI models, and its Acceptable Use Policy applies (<a href="https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1/blob/main/LICENSE">license text</a>). TRELLIS.2 and Pixal3D (both MIT-licensed) are also supported when an administrator deploys them; <code>GET /v1/meshes/models</code> lists the models this deployment serves.</p>
-                <p><strong>Errors:</strong> <code>401</code> missing/invalid key &middot; <code>400</code> bad picture or option (the body names the field) &middot; <code>403</code> not enabled for your account &middot; <code>404</code> unknown model or job &middot; <code>409</code> content requested before the job finished &middot; <code>429</code> concurrency, quota or the model's <a href="#rate-limiting">RPM limit</a> &middot; <code>503</code> service off, model offline, or a model whose license an admin has not accepted &middot; <code>507</code> storage cap.</p>
+                <p><strong>Errors:</strong> <code>401</code> missing/invalid key &middot; <code>400</code> bad picture or option (the body names the field) &middot; <code>403</code> not enabled for your account &middot; <code>404</code> unknown model or job &middot; <code>409</code> content requested before the job finished &middot; <code>429</code> concurrency, quota or an <a href="#rate-limiting">RPM limit</a> &middot; <code>503</code> service off, model offline, or a model whose license an admin has not accepted &middot; <code>507</code> storage cap.</p>
                 <p>Full reference: <a href="https://github.com/ui-insight/MindRouter/blob/main/docs/mesh-api.md">docs/mesh-api.md</a>.</p>
 
                 <h3>Ollama-Compatible Endpoints</h3>
@@ -1236,7 +1236,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                     <tbody>
                         <tr><td>GET</td><td><code>/api/admin/users</code></td><td>List users (filterable by group, searchable by name/email)</td></tr>
                         <tr><td>POST</td><td><code>/api/admin/users</code></td><td>Create a new user with group-based quota defaults</td></tr>
-                        <tr><td>GET</td><td><code>/api/admin/users/{id}</code></td><td>User detail with usage stats, API keys, monthly usage. <code>quota.rpm_limit</code> is the person's general limit in effect; <code>quota.rpm_limit_source</code> says where it comes from (<code>user</code>, <code>group</code> or <code>default</code>)</td></tr>
+                        <tr><td>GET</td><td><code>/api/admin/users/{id}</code></td><td>User detail with usage stats, API keys, monthly usage. <code>quota.rpm_limit</code> is the person's aggregate RPM limit in effect; <code>quota.rpm_limit_source</code> says where it comes from (<code>user</code>, <code>group</code> or <code>default</code>)</td></tr>
                         <tr><td>PATCH</td><td><code>/api/admin/users/{id}</code></td><td>Update a user's profile, group or active status. Quota overrides are set on the user's admin page</td></tr>
                         <tr><td>DELETE</td><td><code>/api/admin/users/{id}</code></td><td>Hard-delete a user: keys, requests, chats, images, videos, stored responses (and files) removed; blog posts, email log, and admin-audit entries kept with the user reference detached. 409 if a dependent record cannot be removed; self-deletion blocked. Also available from the user detail page (type the username to confirm)</td></tr>
                         <tr><td>POST</td><td><code>/api/admin/users/{id}/reset-password</code></td><td>Set a new password on a local account (min 8 chars; SSO accounts rejected). Also available from the user detail page</td></tr>
@@ -1375,7 +1375,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                         <tr><td>GPU Metrics</td><td><code>/admin/metrics</code></td><td>Real-time GPU utilization, memory, temperature, power charts with time range controls</td></tr>
                         <tr><td>Users</td><td><code>/admin/users</code></td><td>User accounts with search, group filter, and pagination</td></tr>
                         <tr><td>User Detail</td><td><code>/admin/users/{id}</code></td><td>Individual user profile, usage stats, API keys, monthly usage chart, quota overrides, masquerade (view dashboard as user)</td></tr>
-                        <tr><td>Groups</td><td><code>/admin/groups</code></td><td>Group management: create, edit, delete groups with quota defaults and scheduler weights; the MindRouter-wide default <a href="#rate-limiting">RPM limit</a></td></tr>
+                        <tr><td>Groups</td><td><code>/admin/groups</code></td><td>Group management: create, edit, delete groups with quota defaults and scheduler weights; the MindRouter-wide default aggregate <a href="#rate-limiting">RPM limit</a></td></tr>
                         <tr><td>API Keys</td><td><code>/admin/api-keys</code></td><td>All API keys across users with search, status filter, and pagination</td></tr>
                         <tr><td>Requests</td><td><code>/admin/requests</code></td><td>Pending API key and quota increase requests, approve/deny</td></tr>
                         <tr><td>Audit Log</td><td><code>/admin/audit</code></td><td>Inference request history with filtering, search, and CSV/JSON export</td></tr>
@@ -1442,7 +1442,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                 </ul>
 
                 <h4>RPM Limit</h4>
-                <p>Open a model's row to set how many requests per minute each person may send to it. Blank removes the limit; <code>0</code> means no limit. The limit belongs to the model's name, so set it again if the model is renamed. Limits of models no server reports are kept and listed above the table, where they can be removed. See <a href="#rate-limiting">Rate Limiting</a> for how it combines with the other limits.</p>
+                <p>Open a model's row to set how many requests per minute each person may send to it. It applies on top of each person's aggregate limit. Blank or <code>0</code> removes it. The limit belongs to the model's name, so set it again if the model is renamed. Limits of models no server reports are kept and listed above the table, where they can be removed. See <a href="#rate-limiting">Rate Limiting</a>.</p>
 
                 <h4>Metadata Overrides</h4>
                 <p>Admins can override any model metadata field across all instances of a model via the metadata edit form. Overridable fields:</p>
@@ -1695,7 +1695,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                 <h3>Default Groups</h3>
                 <table class="table table-bordered table-sm">
                     <thead class="table-light">
-                        <tr><th>Group</th><th>Token Budget</th><th>RPM</th><th>Sched. Weight</th><th>Role</th></tr>
+                        <tr><th>Group</th><th>Token Budget</th><th>Aggregate RPM</th><th>Sched. Weight</th><th>Role</th></tr>
                     </thead>
                     <tbody>
                         <tr><td><code>students</code></td><td>100,000</td><td>30</td><td>1</td><td>&mdash;</td></tr>
@@ -1708,7 +1708,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                         <tr><td><code>other</code></td><td>100,000</td><td>30</td><td>1</td><td>&mdash;</td></tr>
                     </tbody>
                 </table>
-                <p>These 8 groups are created automatically by the database migration. Admins can create additional groups, edit defaults, or delete empty groups via the admin UI or API. Each has its own RPM limit; blank it to use the MindRouter-wide default (see <a href="#rate-limiting">Rate Limiting</a>).</p>
+                <p>These 8 groups are created automatically by the database migration. Admins can create additional groups, edit defaults, or delete empty groups via the admin UI or API. Each has its own aggregate RPM limit; blank it to use the MindRouter-wide default (see <a href="#rate-limiting">Rate Limiting</a>).</p>
 
                 <h3>Auditor Role Details</h3>
                 <p>The auditor role provides complete read-only visibility into MindRouter administration. This is useful for:</p>
@@ -1763,7 +1763,7 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                 <p>Users inherit their limits from their group, and a change to the group reaches its members at once. Admins can override any of them per user:</p>
                 <ul>
                     <li><strong>Token budget</strong> &mdash; inherited from group, overridable per user</li>
-                    <li><strong>RPM limit</strong> &mdash; inherited from group (or the MindRouter-wide default if the group has none), overridable per user; a limit on a model has the final say (see <a href="#rate-limiting">Rate Limiting</a>)</li>
+                    <li><strong>Aggregate RPM limit</strong> &mdash; inherited from group (or the MindRouter-wide default if the group has none), overridable per user; a model's own limit applies on top (see <a href="#rate-limiting">Rate Limiting</a>)</li>
                     <li><strong>Weight override</strong> &mdash; if set, overrides the group's scheduler weight for this user</li>
                 </ul>
 
@@ -1781,7 +1781,7 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                 <p>Each user has a quota record with:</p>
                 <ul>
                     <li><strong>Token budget</strong> &mdash; Total tokens allowed per period. Deducted on each completed request (prompt + completion tokens).</li>
-                    <li><strong>RPM limit</strong> &mdash; Maximum requests per minute. Enforced cluster-wide via Redis (shared across all workers). See <a href="#rate-limiting">Rate Limiting</a> for which limit applies.</li>
+                    <li><strong>Aggregate RPM limit</strong> &mdash; Maximum requests per minute to all models together. Enforced cluster-wide via Redis (shared across all workers). See <a href="#rate-limiting">Rate Limiting</a>.</li>
                 </ul>
                 <p>When a quota is exceeded, the request is rejected with HTTP 429. Token budget is checked first, then RPM.</p>
 
@@ -2035,23 +2035,72 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
             <!-- Rate Limiting -->
             <section id="rate-limiting">
                 <h2>Rate Limiting</h2>
-                <p>MindRouter enforces two types of rate limits. Both return HTTP 429 when exceeded. After an RPM 429, wait up to 60 seconds and retry; after a token quota 429, retrying does not help until the period resets.</p>
+                <p>MindRouter enforces two types of rate limits. Both return HTTP 429 when exceeded. The response says which one, and when to retry (see <a href="#the-429-response">The 429 Response</a>).</p>
                 <ul>
                     <li><strong>Token quota</strong> &mdash; Rolling token budget per user (period defaults to 30 days). When the budget is exhausted, all requests are rejected until the period resets. Configured per group, overridable per user.</li>
-                    <li><strong>Requests per minute (RPM)</strong> &mdash; Enforced cluster-wide via Redis using an atomic INCR + EXPIRE counter over a <strong>fixed</strong> 60-second window (the TTL is set only on the first request of a window, not refreshed per request). The limit is shared across all application workers, so a user configured for 120 RPM gets exactly 120 RPM regardless of which worker handles the request. If Redis is unavailable, each worker counts by itself.</li>
+                    <li><strong>Requests per minute (RPM)</strong> &mdash; Enforced cluster-wide via Redis using an atomic counter over a <strong>fixed</strong> 60-second window that starts with its first request. The limit is shared across all application workers, so a user configured for 120 RPM gets exactly 120 RPM regardless of which worker handles the request. If Redis is unavailable, each worker counts by itself.</li>
                 </ul>
 
-                <h3>Which RPM limit applies</h3>
-                <p>Every limit is per person. The first of these that is set applies:</p>
+                <h3>The two RPM limits</h3>
+                <p>Both limits are per person, and every request has to fit both.</p>
+                <ul>
+                    <li><strong>Your aggregate RPM limit</strong> covers everything you send, to all models together. If you use three models at once, they all count toward it. It normally comes from your group.</li>
+                    <li><strong>A model's RPM limit</strong> covers what you send to that one model. It is usually set on large models that cannot take many requests, and applies to everyone, admins included. It comes on top of your aggregate limit, so it can only restrict.</li>
+                </ul>
+                <p>Example: your group has an aggregate limit of 120, and <code>Org/Big-Model</code> has a limit of 20. You can send 20 requests a minute to <code>Org/Big-Model</code> and 100 to other models in the same minute, or 120 to other models.</p>
+                <p>A refused request is not counted, so running into a model's limit does not use up what is left for other models. Limits are checked before a request starts, so an answer that is already streaming always completes. Video and 3D jobs count as one request per submit; web searches do not count.</p>
+                <p>Your limits are on your dashboard, and clients can read them from <code>GET /v1/me/limits</code>: <code>rpm_limit</code> is your aggregate limit (<code>0</code> = no limit) and <code>model_rpm_limits</code> lists the models that have a limit of their own.</p>
+
+                <h3 id="the-429-response">The 429 Response</h3>
+                <p>The body says which limit you reached and what your limits are, in words (<code>detail</code>) and in a form for programs (<code>rate_limit</code>):</p>
+                <pre><code>{
+  "detail": "Rate limit exceeded: 20 requests per minute (current: 20). This limit applies to the model 'Org/Big-Model'. Try again in 37 seconds.",
+  "rate_limit": {
+    "exceeded": "model",
+    "model": "Org/Big-Model",
+    "retry_after_seconds": 37,
+    "limits": {
+      "aggregate": {"requests_per_minute": 120, "current": 45, "source": "group", "group": "staff"},
+      "model": {"model": "Org/Big-Model", "requests_per_minute": 20, "current": 20}
+    }
+  }
+}</code></pre>
+                <table class="table table-bordered table-sm">
+                    <thead class="table-light">
+                        <tr><th>Field</th><th>Meaning</th></tr>
+                    </thead>
+                    <tbody>
+                        <tr><td><code>exceeded</code></td><td><code>model</code>: slow down for this model only. <code>aggregate</code>: slow down for all models (also when both limits are reached). <code>token_budget</code>: your token budget is used up; waiting a minute does not help</td></tr>
+                        <tr><td><code>model</code></td><td>The model whose limit you reached, by its real name if you used an alias. <code>null</code> when it is not a model's limit</td></tr>
+                        <tr><td><code>retry_after_seconds</code></td><td>When to try again. RPM limits also send it as the <code>Retry-After</code> header</td></tr>
+                        <tr><td><code>limits.aggregate</code></td><td>Your aggregate limit and the requests counted in the current minute. <code>source</code> says where it comes from: <code>group</code>, <code>user</code> (set for you), <code>api_key</code> or <code>default</code>. <code>null</code> = no aggregate limit</td></tr>
+                        <tr><td><code>limits.model</code></td><td>The same for the model you asked for. <code>null</code> = it has no limit of its own</td></tr>
+                        <tr><td><code>limits.token_budget</code></td><td>Only for <code>token_budget</code>: <code>tokens</code>, <code>used</code> and <code>resets_at</code></td></tr>
+                    </tbody>
+                </table>
+                <p><code>rate_limit</code> is at the top level of the body in every API style. <code>/v1/responses</code> has its usual <code>error</code> object in place of <code>detail</code>; <code>/v1/ocrmd</code> answers in plain text, so it sends only the sentence and the header.</p>
+                <p>The OpenAI Python library retries a 429 twice by itself and waits as long as <code>Retry-After</code> says, so a request over a limit usually just takes up to a minute longer. To react yourself, for example by using another model meanwhile, turn that off:</p>
+                <pre><code>client = openai.OpenAI(base_url="https://your-mindrouter/v1", api_key=key, max_retries=0)
+try:
+    reply = client.chat.completions.create(model=model, messages=messages)
+except openai.RateLimitError as e:
+    limit = e.response.json().get("rate_limit", {})
+    if limit.get("exceeded") == "model":
+        pause_model(limit["model"], limit["retry_after_seconds"])
+    elif limit.get("exceeded") == "aggregate":
+        pause_all_models(limit["retry_after_seconds"])
+    else:
+        raise</code></pre>
+
+                <h3>Setting the Limits (Admins)</h3>
+                <p>The aggregate limit is the first of these that is set:</p>
                 <ol>
-                    <li><strong>API key</strong> &mdash; a limit on the key itself, for everything that key does. It can only be set in the database.</li>
-                    <li><strong>Model</strong> &mdash; set under Admin &rarr; Models (open the model's row). It has the final say over the limits below, higher or lower, for everyone including admins. A small model can allow many more requests than a large one.</li>
-                    <li><strong>Person</strong> &mdash; the RPM override on the user's admin page.</li>
-                    <li><strong>Group</strong> &mdash; set under Admin &rarr; Groups. Blank uses the default.</li>
-                    <li><strong>MindRouter-wide default</strong> &mdash; at the top of Admin &rarr; Groups.</li>
+                    <li><strong>API key</strong> &mdash; a limit on the key itself. It can only be set in the database.</li>
+                    <li><strong>Person</strong> &mdash; the <em>Aggregate RPM Limit Override</em> on the user's admin page.</li>
+                    <li><strong>Group</strong> &mdash; the <em>Aggregate RPM Limit</em> under Admin &rarr; Groups. Blank uses the default.</li>
+                    <li><strong>MindRouter-wide default</strong> &mdash; at the top of Admin &rarr; Groups; 60 until changed.</li>
                 </ol>
-                <p>A model with its own limit is counted separately, so using it does not use up your general limit. All other models share your general limit. Video jobs, 3D jobs and web searches do not count toward it. The limit is checked before a request starts, so an answer that is already streaming always completes. When a model's limit is reached, the error names the model: <code>Rate limit exceeded: 20 requests per minute (current: 20). This limit applies to the model 'NAME'.</code></p>
-                <p>Your limits are on your dashboard, and clients can read them from <code>GET /v1/me/limits</code>: <code>rpm_limit</code> is your general limit and <code>model_rpm_limits</code> lists the models that have their own. <code>0</code> means no limit.</p>
+                <p><code>0</code> on a person, a group or the default means no aggregate limit. A model's limit is set under Admin &rarr; Models (open the model's row); blank or <code>0</code> means it has none. A number above someone's aggregate limit changes nothing for them: to let people send more to small models, raise the aggregate limit and give the large models a limit.</p>
             </section>
 
             <hr>
@@ -2972,7 +3021,7 @@ docker run --rm --gpus all nvidia/cuda:12.2.0-base-ubuntu22.04 nvidia-smi</code>
                 <ul>
                     <li><strong>Inflight streaming token counting</strong> &mdash; Atomically tracks tokens currently being streamed across all workers, enabling accurate real-time throughput metrics.</li>
                     <li><strong>Per-user quota token caching</strong> &mdash; Caches per-user token counters (<code>quota:tokens:{user_id}</code>) for fast atomic increments without hitting the database on every request.</li>
-                    <li><strong>RPM rate limiting</strong> &mdash; Cluster-wide requests-per-minute enforcement via atomic INCR + EXPIRE counters (<code>rpm:user:{user_id}</code>, plus <code>:model:{name}</code> for a model with its own limit) over a fixed 60-second window. Shared across all workers.</li>
+                    <li><strong>RPM rate limiting</strong> &mdash; Cluster-wide requests-per-minute enforcement via atomic counters (<code>rpm:user:{user_id}</code> for the aggregate limit, plus <code>:model:{name}</code> for a model with its own limit) over a fixed 60-second window. Shared across all workers.</li>
                     <li><strong>Graceful degradation</strong> &mdash; All features that depend on Redis continue to work without it. Token quota enforcement falls back to database queries, RPM limits are counted by each worker separately, and inflight token counts default to zero. No functionality is lost; only caching and rate limiting benefits are reduced.</li>
                 </ul>
             </section>
@@ -3611,8 +3660,8 @@ Hello from MindRouter!</code></pre>
                         <tr><td><code>chat.temperature</code></td><td>float</td><td><code>null</code></td><td>Default temperature for chat requests (range: 0.0&ndash;2.0). Null means use model default.</td><td>Chat Configuration</td></tr>
                         <tr><td><code>chat.think</code></td><td>bool/string</td><td><code>null</code></td><td>Default thinking mode for chat: <code>true</code>, <code>false</code>, <code>"low"</code>, <code>"medium"</code>, <code>"high"</code>, or null (no default)</td><td>Chat Configuration</td></tr>
                         <tr><td><code>reasoning.default_effort</code></td><td>string</td><td><code>"medium"</code></td><td>Gateway reasoning level sent when thinking is on and no level was given, on models that have levels; blank = each model's own default (Admin &rarr; Settings)</td></tr>
-                        <tr><td><code>rate_limits.default_rpm</code></td><td>int</td><td><code>60</code></td><td>MindRouter-wide <a href="#rate-limiting">RPM limit</a> for groups without their own; <code>0</code> = no limit. Applies within 30 seconds</td><td>Groups</td></tr>
-                        <tr><td><code>rate_limits.model_rpm</code></td><td>JSON object</td><td><code>{}</code></td><td>RPM limit per model: name &rarr; limit. Applies within 30 seconds</td><td>Models</td></tr>
+                        <tr><td><code>rate_limits.default_rpm</code></td><td>int</td><td><code>60</code></td><td>MindRouter-wide aggregate <a href="#rate-limiting">RPM limit</a> for groups without their own; <code>0</code> = no limit. Applies within 30 seconds</td><td>Groups</td></tr>
+                        <tr><td><code>rate_limits.model_rpm</code></td><td>JSON object</td><td><code>{}</code></td><td>Each model's own RPM limit: name &rarr; limit. Applies within 30 seconds</td><td>Models</td></tr>
                         <tr><td><code>catalog.auto_enrich</code></td><td>bool</td><td><code>false</code></td><td>Enable automatic model description enrichment</td><td>Site Settings</td></tr>
                         <tr><td><code>catalog.enrich_model</code></td><td>string</td><td><code>""</code></td><td>Model name used for LLM enrichment calls</td><td>Site Settings</td></tr>
                         <tr><td><code>catalog.enrich_api_key</code></td><td>string</td><td><code>""</code></td><td>API key for internal MindRouter enrichment calls</td><td>Site Settings</td></tr>

@@ -83,7 +83,7 @@ _STUBS = {
     "backend.app.api.auth": MagicMock(),
     "backend.app.core": MagicMock(),
     "backend.app.core.pathsafe": _pathsafe,
-    "backend.app.core.rpm_limits": MagicMock(enforce_model_rpm=AsyncMock()),
+    "backend.app.core.rpm_limits": MagicMock(enforce_rpm=AsyncMock()),
     "backend.app.core.telemetry": MagicMock(),
     "backend.app.core.telemetry.registry": MagicMock(),
     "backend.app.db": MagicMock(),
@@ -167,6 +167,7 @@ def _patch_crud(monkeypatch, config=None, active_jobs=0, reserve_ok=True, cost=1
     monkeypatch.setattr(_mod.crud, "compute_video_token_cost", AsyncMock(return_value=cost))
     monkeypatch.setattr(_mod.crud, "reserve_video_tokens", AsyncMock(return_value=reserve_ok))
     monkeypatch.setattr(_mod.crud, "incr_quota_redis", AsyncMock())
+    monkeypatch.setattr(_mod.crud, "get_user_quota", AsyncMock(return_value="the quota row"))
     monkeypatch.setattr(
         _mod.crud, "create_request", AsyncMock(return_value=SimpleNamespace(id=100))
     )
@@ -305,9 +306,10 @@ async def test_the_served_name_is_used_for_the_limit_and_the_job(monkeypatch):
     _patch_crud(monkeypatch, config={"vid.enabled": True})
     _patch_registry(monkeypatch)
     enforce = AsyncMock()
-    monkeypatch.setattr(_mod, "enforce_model_rpm", enforce)
+    monkeypatch.setattr(_mod, "enforce_rpm", enforce)
     await create_video(_request({"prompt": "x", "model": "Lightricks/LTX-2.3-distilled "}), db=_db(), auth=_auth())
-    assert enforce.await_args.args[2] == "lightricks/ltx-2.3-distilled"
+    assert enforce.await_args.args[1] == "the quota row"  # a submit counts toward the aggregate limit too
+    assert enforce.await_args.args[3] == "lightricks/ltx-2.3-distilled"
     assert _mod.crud.create_request.await_args.kwargs["model"] == "lightricks/ltx-2.3-distilled"
     with pytest.raises(HTTPException) as e:
         await create_video(_request({"prompt": "x", "model": "lightricks/ltx-2.3-distilléd"}), db=_db(), auth=_auth())

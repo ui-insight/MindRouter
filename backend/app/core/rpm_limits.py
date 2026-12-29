@@ -12,23 +12,29 @@
 #
 ############################################################
 
-"""How many requests per minute may this person send to this model?
+"""How many requests per minute may this person send?
 
-The rule, first match wins:
+Two limits apply to every request, and it has to fit both.
+
+The **aggregate limit** covers everything the person sends, to all models
+together. First match wins:
 
 1. the calling API key's own ``rpm_limit``, when it has one;
-2. the model's limit (Admin > Models), which has the final say over 3-5;
-3. a limit set for this person (``quotas.rpm_limit_override``);
-4. the person's group (``groups.rpm_limit``);
-5. the MindRouter-wide default (Admin > Groups).
+2. a limit set for this person (``quotas.rpm_limit_override``);
+3. the person's group (``groups.rpm_limit``);
+4. the MindRouter-wide default (Admin > Groups).
 
-``0`` means "no limit" at levels 2-5, as it does for token budgets, and an
-unset level falls through to the next. Every limit is per person.
+``0`` means "no limit" at levels 2-4, as it does for token budgets, and an
+unset level falls through to the next.
 
-Counting. A model with its own limit is counted on its own, so a person's
-requests to it neither use up nor are held back by the limit that covers the
-rest of their traffic. That is what lets a small model allow more than the
-group does. Everything else shares one count per person.
+A **model limit** (Admin > Models) covers what each person sends to that one
+model. It comes on top of the aggregate limit, so it can only restrict: large
+models get a low one, and a number above someone's aggregate limit changes
+nothing for them.
+
+A request is counted against both or, when either is full, against neither:
+being refused by one model does not use up what is left for the others. The
+429 says which limit was reached and what both are (core/limit_errors.py).
 
 Nothing is copied. Before 2.9.138 the group's number was copied into each
 ``quotas`` row and had to be pushed again on every group edit, group move and
@@ -47,8 +53,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
 
-from fastapi import HTTPException, status
-
+from backend.app.core.limit_errors import LimitExceeded
 from backend.app.logging_config import get_logger
 
 logger = get_logger(__name__)
@@ -76,7 +81,7 @@ def _is_limit(value: Any) -> bool:
 
 @dataclass(frozen=True)
 class RpmSettings:
-    """The MindRouter-wide default and the per-model limits."""
+    """The MindRouter-wide default aggregate limit and the model limits."""
 
     default: int = BUILTIN_DEFAULT_RPM
     # Keyed by the model name as the admin page shows it.
@@ -95,7 +100,7 @@ class RpmSettings:
 
 @dataclass(frozen=True)
 class RpmRule:
-    """The limit that applies to one request, and which count it goes into."""
+    """One limit a request has to fit, and the count it goes into."""
 
     limit: int
     source: str
@@ -114,7 +119,8 @@ def parse_settings(default: Any, models: Any) -> RpmSettings:
     if isinstance(models, dict):
         for name, limit in models.items():
             if name and _is_limit(limit):
-                valid[name] = limit
+                if limit > NO_LIMIT:
+                    valid[name] = limit
             else:
                 logger.warning("model_rpm_invalid", model=str(name)[:100], value=str(limit)[:50])
     return RpmSettings(default=default, models=valid)
@@ -139,10 +145,14 @@ def parse_rpm_field(raw: Optional[str], *, blank_ok: bool = True) -> Optional[in
     return value
 
 
-def general_rpm(user: Any, quota: Optional[Any], settings: RpmSettings) -> tuple[int, str]:
-    """``(limit, source)`` for models without a limit of their own: the
-    person's, else their group's, else the default. The user's ``group``
-    relationship must be loaded."""
+def aggregate_rpm(
+    user: Any, quota: Optional[Any], settings: RpmSettings, api_key: Optional[Any] = None
+) -> tuple[int, str]:
+    """``(limit, source)`` for everything this person sends, all models
+    together. The user's ``group`` relationship must be loaded."""
+    key_limit = getattr(api_key, "rpm_limit", None) if api_key is not None else None
+    if key_limit:
+        return int(key_limit), SOURCE_KEY
     override = getattr(quota, "rpm_limit_override", None) if quota is not None else None
     if override is not None:
         return int(override), SOURCE_USER
@@ -153,26 +163,21 @@ def general_rpm(user: Any, quota: Optional[Any], settings: RpmSettings) -> tuple
     return settings.default, SOURCE_DEFAULT
 
 
-def _model_rule(user: Any, model: Optional[str], settings: RpmSettings) -> Optional[RpmRule]:
+def _model_rules(user: Any, model: Optional[str], settings: RpmSettings) -> list[RpmRule]:
     limit = settings.for_model(model)
     if limit is None:
-        return None
-    return RpmRule(limit, SOURCE_MODEL, f"user:{user.id}:model:{model.casefold()}", model)
+        return []
+    return [RpmRule(limit, SOURCE_MODEL, f"user:{user.id}:model:{model.casefold()}", model)]
 
 
 def resolve_rpm(
     user: Any, quota: Optional[Any], api_key: Optional[Any], model: Optional[str], settings: RpmSettings
-) -> RpmRule:
-    """The rule for one request. ``model`` is the real model name, not an alias."""
-    everything = f"user:{user.id}"
-    key_limit = getattr(api_key, "rpm_limit", None) if api_key is not None else None
-    if key_limit:
-        return RpmRule(int(key_limit), SOURCE_KEY, everything)
-    rule = _model_rule(user, model, settings)
-    if rule is not None:
-        return rule
-    limit, source = general_rpm(user, quota, settings)
-    return RpmRule(limit, source, everything)
+) -> list[RpmRule]:
+    """The limits this request has to fit, the aggregate one first. ``model``
+    is the real model name, not an alias."""
+    limit, source = aggregate_rpm(user, quota, settings, api_key)
+    aggregate = [RpmRule(limit, source, f"user:{user.id}")] if limit > NO_LIMIT else []
+    return aggregate + _model_rules(user, model, settings)
 
 
 # --------------------------------------------------------------------------
@@ -243,34 +248,68 @@ def real_model_name(model: str) -> str:
     return get_registry().resolve_alias(model)[0]
 
 
-async def _enforce(rule: RpmRule) -> None:
-    if rule.limit <= NO_LIMIT:
-        return
+async def _enforce(user: Any, rules: list[RpmRule]) -> None:
     from backend.app.core.redis_client import check_rpm
 
-    allowed, current = await check_rpm(rule.bucket, rule.limit)
+    allowed, counts = await check_rpm([(rule.bucket, rule.limit) for rule in rules])
     if not allowed:
-        # Clients read the number out of this sentence (docs: VandalChat), so
-        # anything new goes after it.
-        detail = f"Rate limit exceeded: {rule.limit} requests per minute (current: {current})"
-        if rule.source == SOURCE_MODEL:
-            detail += f". This limit applies to the model '{rule.model}'."
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=detail)
+        raise _limit_exceeded(user, [(rule, count, wait) for rule, (count, wait) in zip(rules, counts)])
+
+
+def _limit_exceeded(user: Any, state: list[tuple[RpmRule, int, int]]) -> LimitExceeded:
+    full = [(rule, count, wait) for rule, count, wait in state if count >= rule.limit]
+    # With both full, name the aggregate limit: backing off one model would not
+    # be enough. The wait is until the request fits both.
+    rule, count, _ = full[0]
+    retry_after = max(1, *(wait for _, _, wait in full))
+
+    limits: dict[str, Any] = {"aggregate": None, "model": None}
+    for r, n, _ in state:
+        entry = {"requests_per_minute": r.limit, "current": n}
+        if r.source == SOURCE_MODEL:
+            limits["model"] = {"model": r.model, **entry}
+        else:
+            limits["aggregate"] = {**entry, "source": r.source}
+            if r.source == SOURCE_GROUP:
+                limits["aggregate"]["group"] = getattr(user.group, "name", None)
+
+    # Clients read the number out of the first sentence (docs: VandalChat), so
+    # anything new goes after it.
+    if rule.source == SOURCE_MODEL:
+        which = f"This limit applies to the model '{rule.model}'."
+    else:
+        which = f"This is your aggregate limit, which covers all models together ({_SET_BY[rule.source]})."
+    return LimitExceeded(
+        f"Rate limit exceeded: {rule.limit} requests per minute (current: {count}). "
+        f"{which} Try again in {retry_after} seconds.",
+        {
+            "exceeded": "model" if rule.source == SOURCE_MODEL else "aggregate",
+            "model": rule.model,
+            "retry_after_seconds": retry_after,
+            "limits": limits,
+        },
+        retry_after,
+    )
+
+
+_SET_BY = {
+    SOURCE_KEY: "set on your API key",
+    SOURCE_USER: "set for your account",
+    SOURCE_GROUP: "set by your group",
+    SOURCE_DEFAULT: "the MindRouter default",
+}
 
 
 async def enforce_rpm(
     user: Any, quota: Optional[Any], api_key: Optional[Any], model: Optional[str] = None
 ) -> None:
-    """Count this request and raise 429 when it is over the limit. Pass the
-    model (its real name, not an alias) whenever the request has one."""
-    await _enforce(resolve_rpm(user, quota, api_key, model, await get_rpm_settings()))
+    """Count this request, and raise 429 when it does not fit the person's
+    aggregate limit or the model's. Pass the model (its real name, not an
+    alias) whenever the request has one."""
+    await _enforce(user, resolve_rpm(user, quota, api_key, model, await get_rpm_settings()))
 
 
-async def enforce_model_rpm(user: Any, api_key: Optional[Any], model: str, *, counted: bool = False) -> None:
-    """Enforce a model's own limit where the general one does not apply: jobs
-    (video, 3D, a scanned PDF in chat), which other limits pace, and a request
-    that moves to another model after it was ``counted``. A limit on the API
-    key still comes first, and is not charged twice."""
-    rule = resolve_rpm(user, None, api_key, model, await get_rpm_settings())
-    if rule.source == SOURCE_MODEL or (rule.source == SOURCE_KEY and not counted):
-        await _enforce(rule)
+async def enforce_model_rpm(user: Any, model: str) -> None:
+    """Only the model's limit, for a request that was already counted and now
+    moves to another model."""
+    await _enforce(user, _model_rules(user, model, await get_rpm_settings()))

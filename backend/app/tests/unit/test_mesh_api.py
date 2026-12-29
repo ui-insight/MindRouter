@@ -127,6 +127,7 @@ def env(monkeypatch, tmp_path):
     crud.compute_mesh_token_cost = AsyncMock(return_value=10000)
     crud.reserve_mesh_tokens = AsyncMock(return_value=True)
     crud.incr_quota_redis = AsyncMock()
+    crud.get_user_quota = AsyncMock(return_value="the quota row")
     crud.create_request = AsyncMock(return_value=SimpleNamespace(id=100))
     crud.create_mesh_job = AsyncMock(side_effect=lambda db, **kw: _job(**{k: v for k, v in kw.items() if k in (
         "seed", "texture", "texture_size", "target_faces", "remove_background", "model_options")}))
@@ -135,6 +136,7 @@ def env(monkeypatch, tmp_path):
     crud.delete_mesh_job = AsyncMock()
     crud.request_cancel_mesh_job = AsyncMock()
     monkeypatch.setattr(api, "crud", crud)
+    monkeypatch.setattr(api, "enforce_rpm", AsyncMock())
 
     reg = MagicMock()
     reg.resolve_alias = MagicMock(side_effect=lambda m: ({"default-mesh": MODEL}.get(m, m), None))
@@ -295,6 +297,9 @@ def test_submit_stores_the_input_and_queues_the_job(env):
     env.crud.compute_mesh_token_cost.assert_awaited_with(api.crud.compute_mesh_token_cost.call_args.args[0], texture=False)
     env.crud.incr_quota_redis.assert_awaited_once_with(7, 10000)
     assert env.crud.create_request.call_args.kwargs["modality"] == "mesh_generation"
+    # One request toward the person's aggregate limit, and the model's own if it has one.
+    api.enforce_rpm.assert_awaited_once()
+    assert api.enforce_rpm.await_args.args[1] == "the quota row" and api.enforce_rpm.await_args.args[3] == MODEL
 
 
 def test_seed_is_random_when_omitted(env):

@@ -38,7 +38,7 @@ from backend.app.api.model_availability import (
     openai_error,
 )
 from backend.app.api.auth import authenticate_request
-from backend.app.core.rpm_limits import enforce_model_rpm
+from backend.app.core.rpm_limits import enforce_rpm
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.db import crud
 from backend.app.db.models import (
@@ -303,8 +303,8 @@ async def submit_video_job(
         raise HTTPException(status_code=_code, detail=_detail, headers=_headers)
     model = served[model.strip().casefold()]
 
-    # The model's own requests-per-minute limit, when an admin set one.
-    await enforce_model_rpm(user, api_key, model)
+    # A submit is one request, like any other.
+    await enforce_rpm(user, await crud.get_user_quota(db, user.id), api_key, model)
 
     # ── Per-user concurrency (fairness on a one-render-at-a-time GPU) ──
     active = await crud.count_active_video_jobs_for_user(db, user.id)
