@@ -169,7 +169,7 @@ class OllamaOutTranslator:
         }
 
     @staticmethod
-    def _finish_reason(data: Dict[str, Any], tool_calls: Optional[List[Any]]) -> Optional[str]:
+    def _finish_reason(data: Dict[str, Any], called_tool: bool) -> Optional[str]:
         """OpenAI's reason for the end of an Ollama answer; None if it goes on.
 
         As in Ollama's own OpenAI endpoint, "length" comes before "tool_calls":
@@ -177,7 +177,7 @@ class OllamaOutTranslator:
         """
         if data.get("done_reason") == "length":
             return "length"
-        if tool_calls:
+        if called_tool:
             return "tool_calls"
         return "stop" if data.get("done") else None
 
@@ -240,7 +240,7 @@ class OllamaOutTranslator:
                 reasoning=message.get("thinking") or None,
                 tool_calls=tool_calls,
             ),
-            finish_reason=OllamaOutTranslator._finish_reason(ollama_response, tool_calls),
+            finish_reason=OllamaOutTranslator._finish_reason(ollama_response, bool(tool_calls)),
         )
 
         # Extract usage info
@@ -287,6 +287,9 @@ class OllamaOutTranslator:
         """
         buffer = ""
         decoder = Utf8StreamDecoder()   # a character split across chunks must not fail the stream
+        # Ollama sends each call whole, mostly in a line of its own before the
+        # "done" line. Clients put calls together by index, so it runs on.
+        tool_calls_sent = 0
 
         async for chunk_bytes in ollama_stream:
             buffer += decoder.feed(chunk_bytes)
@@ -312,15 +315,15 @@ class OllamaOutTranslator:
                     if "tool_calls" in message and message["tool_calls"]:
                         from backend.app.core.canonical_schemas import CanonicalStreamToolCallDelta
                         tc_deltas = []
-                        for i, tc in enumerate(message["tool_calls"]):
+                        for tc in message["tool_calls"]:
                             func = tc.get("function", {})
                             args = func.get("arguments", {})
                             if isinstance(args, dict):
                                 args = json.dumps(args)
                             tc_deltas.append(
                                 CanonicalStreamToolCallDelta(
-                                    index=i,
-                                    id=tc.get("id", f"call_{i}"),
+                                    index=tool_calls_sent,
+                                    id=tc.get("id", f"call_{tool_calls_sent}"),
                                     type="function",
                                     function={
                                         "name": func.get("name", ""),
@@ -328,10 +331,11 @@ class OllamaOutTranslator:
                                     },
                                 )
                             )
+                            tool_calls_sent += 1
 
                     finish_reason = None
                     if is_done:
-                        finish_reason = OllamaOutTranslator._finish_reason(data, tc_deltas)
+                        finish_reason = OllamaOutTranslator._finish_reason(data, tool_calls_sent > 0)
 
                     thinking = message.get("thinking", "")
 

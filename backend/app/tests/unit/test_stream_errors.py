@@ -17,6 +17,8 @@
 * An error inside a stream that began with 200. The client used to see an
   answer that just ended, and the request was recorded as completed.
 * An Ollama server's "length". It was reported as a normal "stop".
+* A tool call in an Ollama server's stream. That was a "stop" too, and two calls
+  ran together into one.
 
 Requests over HTTP to the real addresses. The model servers are faked at the
 HTTP level, so routing's retries and the reading of the streams are real.
@@ -36,6 +38,7 @@ from backend.app.db.models import BackendEngine
 VLLM, OLLAMA = BackendEngine.VLLM, BackendEngine.OLLAMA
 DIED = "The model server reported an error: engine died"
 CALL = {"function": {"name": "look", "arguments": {"q": 1}}}
+CALL_2 = {"id": "call_b", "function": {"name": "find", "arguments": {"q": 2}}}
 
 
 def _sse(*events):
@@ -268,3 +271,43 @@ async def test_a_cut_off_answer_says_so(world, path, stream, read, want):
 async def test_the_other_reasons(world, end, want, stream):
     r = await world.ask("/v1/chat/completions", OLLAMA, _lines(end) if stream else end, stream=stream)
     assert (r[-1] if stream else r)["choices"][0]["finish_reason"] == want
+
+
+# -- tool calls in an Ollama server's stream -----------------------------------
+
+ONE_LINE = [{**_line(), "message": {"role": "assistant", "content": "", "tool_calls": [CALL, CALL_2]}}]
+TWO_LINES = [{**_line(), "message": {"role": "assistant", "content": "", "tool_calls": [call]}} for call in (CALL, CALL_2)]
+
+
+@pytest.mark.parametrize("lines", [ONE_LINE, TWO_LINES])
+@pytest.mark.parametrize("reason,want", [("stop", ("tool_calls", "tool_use")), ("length", ("length", "max_tokens"))])
+async def test_streamed_tool_calls_stay_apart_and_say_so(world, lines, reason, want):
+    """Ollama sends the calls before the line that ends the answer."""
+    body = _lines(*lines, _end(reason))
+    events = await world.ask("/v1/chat/completions", OLLAMA, body)
+    calls = [call for e in events for call in e["choices"][0]["delta"].get("tool_calls", [])]
+    assert [(c["index"], c["id"], c["function"]["name"], json.loads(c["function"]["arguments"])) for c in calls] == [
+        (0, "call_0", "look", {"q": 1}), (1, "call_b", "find", {"q": 2})]
+    assert [e["choices"][0].get("finish_reason") for e in events] == [None] * len(lines) + [want[0]]
+
+    events = await world.ask("/v1/messages", OLLAMA, body)
+    blocks = {e["index"]: [e["content_block"]["name"], ""] for e in events if e["type"] == "content_block_start"}
+    for e in events:
+        if e["type"] == "content_block_delta":
+            blocks[e["index"]][1] += e["delta"]["partial_json"]
+    assert [(name, json.loads(args)) for name, args in blocks.values()] == [("look", {"q": 1}), ("find", {"q": 2})]
+    assert events[-2]["delta"]["stop_reason"] == want[1]
+
+
+async def test_streamed_tool_calls_in_the_responses_format(world):
+    events = await world.ask("/v1/responses", OLLAMA, _lines(*TWO_LINES, _end()))
+    assert events[-1]["type"] == "response.completed"
+    assert [(o["name"], json.loads(o["arguments"])) for o in events[-1]["response"]["output"]] == [
+        ("look", {"q": 1}), ("find", {"q": 2})]
+
+
+async def test_a_call_in_the_last_line_and_none_at_all(world):
+    r = await world.ask("/v1/chat/completions", OLLAMA, _lines(_line("Let me look."), _end(tool_calls=[CALL])))
+    assert r[-1]["choices"][0]["finish_reason"] == "tool_calls"
+    r = await world.ask("/v1/chat/completions", OLLAMA, _lines(_line("Hi"), _end()))
+    assert r[-1]["choices"][0]["finish_reason"] == "stop", "the count starts anew for each answer"
