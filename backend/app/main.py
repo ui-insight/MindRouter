@@ -25,6 +25,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.app.api import api_router
+from backend.app.bootstrap.config_check import is_placeholder
 from backend.app.core.redis_client import (
     clear_backend_inflight,
     close_redis,
@@ -723,19 +724,15 @@ def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
     settings = get_settings()
 
-    # Secret-key startup guard (F07): refuse to boot with the built-in dev
-    # placeholder or a too-short key. The session cookies, CSRF tokens and
-    # JWTs are all only as strong as this value, so an insecure one must never
-    # reach production. Prod already sets a real 64-char key and is unaffected;
-    # this only stops an accidental insecure deploy.
-    if (
-        settings.secret_key == "dev-secret-key-change-in-production"
-        or len(settings.secret_key) < 32
-    ):
+    # Whoever knows this key can sign a login cookie for any account, so an
+    # example value from this public repository must never be used.
+    secret_key = settings.secret_key.strip()
+    if is_placeholder(secret_key) or len(secret_key) < 32:
         raise RuntimeError(
-            "Refusing to start: SECRET_KEY is unset/insecure. Set a strong "
-            "SECRET_KEY (>= 32 chars, not the built-in dev placeholder) in the "
-            "environment before starting MindRouter."
+            "Refusing to start: SECRET_KEY is empty, an example value or shorter "
+            "than 32 characters. Generate one and set it in .env (this logs "
+            "everybody out once): "
+            'python3 -c "import secrets; print(secrets.token_urlsafe(32))"'
         )
 
     # Interactive API docs are gated so an internet-facing deployment can hide

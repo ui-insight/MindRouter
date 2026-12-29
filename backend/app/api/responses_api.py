@@ -318,7 +318,14 @@ async def responses(
     except HTTPException as e:
         return _reshape_http_exception(e)
 
+    # Inline DLP prompt gate (before the stream branch so a block returns a
+    # clean 422 rather than a broken SSE stream). No-op unless blocking or
+    # redacting is on. Earlier turns of a stored conversation are scanned too.
     extra_parameters = {"response_id": ctx.response_id}
+    await service.enforce_prompt_dlp(
+        canonical, user, api_key, request, endpoint="/v1/responses",
+        extra_parameters=extra_parameters,
+    )
 
     if use_web_search:
         responses_websearch.arm_web_search(canonical)

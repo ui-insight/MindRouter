@@ -163,6 +163,11 @@ async def ollama_generate(
 
     service = InferenceService(db)
 
+    # Inline DLP prompt gate (no-op unless blocking or redacting is on).
+    await service.enforce_prompt_dlp(
+        chat_canonical, user, api_key, request, endpoint="/api/generate"
+    )
+
     if canonical.stream:
         # As in /api/chat: check before the 200 goes out.
         await service._check_quota(user, api_key, model=chat_canonical.model)
@@ -288,5 +293,11 @@ async def ollama_embeddings(
         )
 
     service = InferenceService(db)
+
+    # Inline DLP prompt gate (no-op unless blocking or redacting is on).
+    await service.enforce_prompt_dlp(
+        canonical, user, api_key, request, endpoint="/api/embeddings"
+    )
+
     response = await service.ollama_embedding(canonical, user, api_key, request)
     return response

@@ -50,7 +50,13 @@ We welcome contributions of all kinds:
    cp .env.example .env
    ```
 
-   Review `.env` and adjust any settings for your local environment if needed.
+   Set `SECRET_KEY` in `.env`: the app does not start without one of its own. To generate one:
+
+   ```bash
+   python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+
+   Review the other settings and adjust them for your local environment if needed.
 
 3. **Start infrastructure services:**
 

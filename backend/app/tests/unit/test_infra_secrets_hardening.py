@@ -1,9 +1,9 @@
 """Structural guards for ws11-infra-secrets hardening.
 
 These are pure text/structure assertions over infra config files (shell,
-compose, Dockerfiles, env examples). They intentionally do NOT import the app,
-so there is no sys.modules pollution risk. Repo root is derived from this
-file's location: .../backend/app/tests/unit/<this file>.
+compose, Dockerfiles, env examples); only the last one, about SECRET_KEY,
+imports the app. Repo root is derived from this file's location:
+.../backend/app/tests/unit/<this file>.
 """
 
 from pathlib import Path
@@ -138,3 +138,32 @@ def test_prod_env_example_hardening_values():
 def test_dev_env_example_documents_redis_password():
     dev = _read(".env.example")
     assert "REDIS_PASSWORD=" in dev
+
+
+# ---------------------------------------------------------------------------
+# The app does not start with a key that is public or too short
+# ---------------------------------------------------------------------------
+
+
+def _shipped_keys():
+    import re
+
+    keys = {"dev-secret-key-change-in-production", "your-secret-key-change-in-production"}  # settings.py; .env.example until 2.9.139
+    for name in (".env.example", ".env.prod.example"):
+        keys.update(re.findall(r"^SECRET_KEY=(.*)$", _read(name), re.MULTILINE))
+    return sorted(keys)
+
+
+@pytest.mark.parametrize("key", [*_shipped_keys(), " your-secret-key-change-in-production ", "x" * 31, " " * 40])
+def test_the_app_refuses_an_example_or_short_key(monkeypatch, key):
+    from backend.app.settings import get_settings
+
+    monkeypatch.setattr(get_settings(), "secret_key", "k3" * 24)  # importing main starts the app
+    from backend.app.main import create_app
+
+    monkeypatch.setattr(get_settings(), "secret_key", key)
+    with pytest.raises(RuntimeError, match="Refusing to start: SECRET_KEY") as e:
+        create_app()
+    assert "token_urlsafe" in str(e.value)
+    monkeypatch.setattr(get_settings(), "secret_key", "x" * 32)
+    assert create_app().title

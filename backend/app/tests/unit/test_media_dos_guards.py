@@ -51,6 +51,7 @@ def _stub_backend_chain(max_frames: int = 500):
     canon.ImageUrlContent = MagicMock(name="ImageUrlContent")
     canon.TextContent = MagicMock(name="TextContent")
     canon.CanonicalModelInfo = MagicMock(name="CanonicalModelInfo")
+    canon.MessageRole = MagicMock(name="MessageRole")
     _install_stub("backend.app.core.canonical_schemas", canon)
 
     crud = ModuleType("backend.app.db.crud")
@@ -148,6 +149,12 @@ def chat_module():
             "get_session_user_id": MagicMock(),
             "get_masquerade_user_id": MagicMock(),
         },
+        "backend.app.core.sanitize": {"sanitize_html": MagicMock()},
+        "backend.app.services.dlp_enforcement": {
+            "DlpBlockedError": Exception,
+            "evaluate_prompt_inline": MagicMock(),
+        },
+        "backend.app.services.dlp_scanner": {"extract_scannable_text": MagicMock()},
         "backend.app.services.inference": {"InferenceService": MagicMock()},
         "backend.app.services.web_search": {
             "brave_web_search": MagicMock(),

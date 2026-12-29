@@ -122,6 +122,7 @@ manuscripts/
 
 # Security review (keep local)
 SECURITY_REVIEW.md
+SECURITY_FINDINGS.md
 MindRouter2_Security_Review.docx
 MindRouter-Security-Audit-*.pdf
 

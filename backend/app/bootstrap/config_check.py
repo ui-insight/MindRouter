@@ -98,7 +98,7 @@ class _Checker:
 
 
 def _check_secret_key(c: _Checker, settings) -> None:
-    key = settings.secret_key or ""
+    key = (settings.secret_key or "").strip()  # as create_app() measures it
     if is_placeholder(key):
         c.error("SECRET_KEY", "is an example value. Generate one: python3 -c \"import secrets; print(secrets.token_urlsafe(32))\"")
     elif len(key) < 32:

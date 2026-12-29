@@ -172,6 +172,7 @@ def _get_session_serializer() -> URLSafeTimedSerializer:
 # Re-exported: this module is where the rest of the dashboard has always
 # imported it from, and the API layer now shares the same definition.
 from backend.app.core.client_ip import get_client_ip  # noqa: E402,F401
+from backend.app.core.sanitize import sanitize_html  # noqa: E402
 
 
 def get_session_user_id(request: Request) -> Optional[int]:
@@ -801,7 +802,8 @@ async def agreement_page(
         {
             "request": request,
             "user": user,
-            "agreement_text": agreement["text"],
+            # Shown with |safe to everybody.
+            "agreement_text": sanitize_html(agreement["text"]),
             "agreement_version": agreement["version"],
         },
     )
@@ -854,7 +856,7 @@ async def view_agreement(
         {
             "request": request,
             "user": user,
-            "agreement_text": agreement["text"],
+            "agreement_text": sanitize_html(agreement["text"]),
             "agreement_version": agreement["version"],
         },
     )
@@ -5081,9 +5083,8 @@ async def admin_chat_config_post(
     _ip = get_client_ip(request)
 
     if action == "save_chat_notice":
-        # Admin-authored HTML, rendered as-is in the chat modal — the same
-        # trust model as the site-wide use agreement. Only full admins reach
-        # this handler.
+        # Admin-authored HTML, cleaned when it is shown (core/sanitize.py), like
+        # the site-wide use agreement. Only full admins reach this handler.
         n_enabled = form.get("notice_enabled") == "on"
         n_title = (form.get("notice_title") or "").strip()
         n_html = (form.get("notice_html") or "").strip()
@@ -6514,6 +6515,7 @@ async def admin_settings(
             "brave_api_key": brave_api_key,
             "available_model_names": available_model_names,
             "agreement_text": agreement["text"],
+            "agreement_html": sanitize_html(agreement["text"]),
             "agreement_version": agreement["version"],
             "smtp_host": smtp_config["host"],
             "smtp_port": smtp_config["port"],

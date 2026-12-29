@@ -249,6 +249,12 @@ async def embeddings(
         raise HTTPException(status_code=_code, detail=_detail, headers=_headers)
 
     service = InferenceService(db)
+
+    # Inline DLP prompt gate (no-op unless blocking or redacting is on).
+    await service.enforce_prompt_dlp(
+        canonical, user, api_key, request, endpoint="/v1/embeddings"
+    )
+
     response = await service.embedding(canonical, user, api_key, request)
     return response
 
