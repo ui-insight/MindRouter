@@ -990,6 +990,8 @@ document.addEventListener('mr-theme-changed', function(e) {
     // the server does not keep the error, so they stay here until the user has seen them.
     const unseenFailures = new Map();
     let currentLoad = null;      // the conversation that is being fetched; no sending meanwhile
+    let newChatModel = '';       // the model of a new chat, while the server creates it
+    let chosenLevel = '';        // the reasoning level that the user picked, not one the page set
     let modelCapabilities = {};  // { modelId: { multimodal: bool, ... } }
 
     // Voice (TTS/STT) state
@@ -1167,11 +1169,10 @@ document.addEventListener('mr-theme-changed', function(e) {
     async function loadConversations() {
         try {
             const res = await fetch('/chat/api/conversations');
+            if (!res.ok) throw new Error(res.statusText);
             const data = await res.json();
             conversations = data.conversations || [];
-        } catch (e) {
-            conversations = [];
-        }
+        } catch (e) { /* keep the list: the server may be away for a moment */ }
         renderConversationList();
     }
 
@@ -1294,7 +1295,8 @@ document.addEventListener('mr-theme-changed', function(e) {
             div.querySelector('i.bi-chat').addEventListener('click', () => switchConversation(conv.id));
             div.querySelector('.conv-delete').addEventListener('click', (e) => {
                 e.stopPropagation();
-                deleteConversation(conv.id);
+                // The list moves up at once, so a second click would hit the next one.
+                if (e.detail < 2) deleteConversation(conv.id);
             });
             convList.appendChild(div);
         });
@@ -1519,8 +1521,8 @@ document.addEventListener('mr-theme-changed', function(e) {
         addCopyButtons(last);
         restoreMathInDom(last);
         renderMath(last);
-        addCopyResponseButton(last, content);
-        if (voiceTtsEnabled) addTTSButton(last, content);
+        if (content) addCopyResponseButton(last, content);
+        if (content && voiceTtsEnabled) addTTSButton(last, content);
 
         // Finalize thinking block: update label with word count and collapse
         if (_streamReasoningContent) {
@@ -1945,7 +1947,6 @@ document.addEventListener('mr-theme-changed', function(e) {
             controls.style.display = '';
             toggleWrap.style.display = hasSwitch ? '' : 'none';
             if (levels.length) {
-                const previous = effortSelect.value;
                 effortSelect.innerHTML = '';
                 for (const lvl of levels) {
                     const opt = document.createElement('option');
@@ -1953,11 +1954,11 @@ document.addEventListener('mr-theme-changed', function(e) {
                     opt.textContent = REASONING_LEVEL_LABELS[lvl] || lvl;
                     effortSelect.appendChild(opt);
                 }
-                // Keep the user's pick when the new model has it; otherwise
+                // The user's pick, when this model has it; otherwise
                 // what the gateway uses for "off" on a model that cannot
                 // switch off (Kimi K3.1 Pro: low), else the model's own
                 // default, else the middle of its range.
-                const wanted = levels.includes(previous) ? previous
+                const wanted = levels.includes(chosenLevel) ? chosenLevel
                     : (levels.includes(rp.off_level) ? rp.off_level
                     : (levels.includes(rp.default_level) ? rp.default_level : levels[Math.floor(levels.length / 2)]));
                 effortSelect.value = wanted;
@@ -1969,6 +1970,7 @@ document.addEventListener('mr-theme-changed', function(e) {
         }
     }
     document.getElementById('thinkingToggle').addEventListener('change', updateThinkingControls);
+    document.getElementById('reasoningEffort').addEventListener('change', (e) => { chosenLevel = e.target.value; });
 
     modelSelect.addEventListener('change', () => {
         localStorage.setItem('mindrouter_last_model', modelSelect.value);
@@ -1981,6 +1983,8 @@ document.addEventListener('mr-theme-changed', function(e) {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ model: modelSelect.value }),
             }).catch(() => {});
+        } else {
+            newChatModel = modelSelect.value;
         }
     });
 
@@ -2069,6 +2073,7 @@ document.addEventListener('mr-theme-changed', function(e) {
                     alert(errMsg);
                     continue;
                 }
+                if (!document.getElementById(chipId)) continue;   // removed meanwhile
                 updateFileChip(chipId, data);
                 pendingFiles.push(data);
                 if (data.processing_note) {
@@ -2105,7 +2110,9 @@ document.addEventListener('mr-theme-changed', function(e) {
             <div class="preview-doc-icon"><i class="bi ${icon}"></i></div>
             <div class="preview-label">${escapeHtml(name)}</div>
             <div class="uploading-overlay"><i class="bi bi-arrow-repeat spin"></i> Uploading...</div>
+            <button class="preview-remove" title="Remove">&times;</button>
         `;
+        el.querySelector('.preview-remove').addEventListener('click', () => el.remove());
         filePreview.appendChild(el);
     }
 
@@ -2186,19 +2193,31 @@ document.addEventListener('mr-theme-changed', function(e) {
         if (!text && !pendingFiles.length) return;
         if (!modelSelect.value) { alert('Please select a model.'); return; }
         if (isStreaming || currentLoad) return;
+        if (filePreview.querySelector('.uploading-overlay')) {
+            showToast('Please wait until the file is uploaded, or remove it.');
+            return;
+        }
+
+        // Clear the input at once: the user may go on typing
+        inputEl.value = '';
+        autoResize();
 
         // Get or create conversation on server
         if (!activeConvId) {
-            const model = modelSelect.value;
+            newChatModel = modelSelect.value;
             isStreaming = true;   // no second Send meanwhile
             const conv = await createConversation();
             isStreaming = false;
-            if (!conv) return;
+            if (!conv) {
+                inputEl.value = [text, inputEl.value].filter(Boolean).join('\n');
+                autoResize();
+                return;
+            }
             activeConvId = conv.id;
             // The user may have opened another conversation meanwhile.
             currentLoad = null;
             clearMessages();
-            selectModel(model);
+            selectModel(newChatModel);
         }
 
         // Snapshot pending files for display
@@ -2218,9 +2237,6 @@ document.addEventListener('mr-theme-changed', function(e) {
             }
         }
 
-        // Clear input
-        inputEl.value = '';
-        autoResize();
         clearPendingFiles();
 
         // Show assistant placeholder and init streaming
