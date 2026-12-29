@@ -325,6 +325,10 @@ def test_the_429_for_a_used_up_token_budget():
     e = token_quota_exceeded(None, 100, detail="Too big", needed=500)
     assert (e.detail, e.rate_limit["retry_after_seconds"]) == ("Too big", None)
     assert e.rate_limit["limits"]["token_budget"] == {"tokens": 100, "used": 0, "resets_at": None, "needed": 500}
+    # A job larger than the whole budget will not fit in the next period either.
+    row = NS(budget_period_start=start, budget_period_days=30, tokens_used=20)
+    assert token_quota_exceeded(row, 100, needed=90).rate_limit["retry_after_seconds"] > 0
+    assert token_quota_exceeded(row, 100, needed=500).rate_limit["retry_after_seconds"] is None
     # Reset is due: the next request does it, so never report a wait of 0 or less.
     old = NS(budget_period_start=start - timedelta(days=90), budget_period_days=30, tokens_used=1)
     assert token_quota_exceeded(old, 1).rate_limit["retry_after_seconds"] == 1
@@ -398,11 +402,13 @@ def test_a_streamed_request_over_the_limit_gets_a_429(client, path, body):
     assert second.headers["Retry-After"] == str(body["rate_limit"]["retry_after_seconds"])
 
 
-# Every other endpoint that asks for a model, by an alias of "big".
+# The other JSON endpoints that take a model, asked by an alias of "big".
 _BY_MODEL = [
     ("/v1/responses", {"input": "hi"}),
     ("/v1/responses", {"input": "hi", "stream": True}),
+    ("/v1/responses/input_tokens", {"input": "hi"}),
     ("/v1/embeddings", {"input": "hi"}),
+    ("/api/embeddings", {"prompt": "hi"}),
     ("/v1/rerank", {"query": "a", "documents": ["b"]}),
     ("/v1/score", {"text_1": "a", "text_2": "b"}),
     ("/v1/images/generations", {"prompt": "a hedgehog"}),
@@ -411,13 +417,35 @@ _BY_MODEL = [
 
 
 @pytest.mark.parametrize("path,body", _BY_MODEL, ids=lambda v: v if isinstance(v, str) else "-".join(v))
-def test_every_endpoint_applies_the_models_limit_under_its_real_name(client, monkeypatch, path, body):
+def test_the_other_endpoints_apply_the_models_limit_under_its_real_name(client, monkeypatch, path, body):
     """An endpoint that passes no model, or the alias, still works and just
     ignores the limit."""
     asyncio.run(rl.enforce_rpm(_user(), None, None, "big"))  # its one request this minute
     r = client.post(path, json={"model": "best", **body})
     assert r.status_code == 429, r.text
     assert r.json()["rate_limit"]["model"] == "big"
+
+
+@pytest.mark.parametrize("name", [["big"], {"a": 1}, 7], ids=str)
+def test_an_image_model_that_is_not_text_is_the_callers_mistake(client, name):
+    assert client.post("/v1/images/generations", json={"model": name, "prompt": "x"}).status_code == 400
+
+
+def test_an_image_alias_may_point_to_a_model_with_an_unusual_name(client, monkeypatch):
+    """The name check is for what the caller sends, not for what a server reports."""
+    from backend.app.api import v1_openai
+
+    asked = []
+
+    async def image(self, canonical, *args, **kw):
+        asked.append(canonical.model)
+        return {"data": []}
+
+    monkeypatch.setattr(v1_openai.InferenceService, "image_generation", image)
+    monkeypatch.setattr(v1_openai, "get_registry", lambda: NS(
+        resolve_alias=lambda name: ("odd name (v2)", name) if name == "odd" else (name, None)))
+    assert client.post("/v1/images/generations", json={"model": "odd", "prompt": "x"}).status_code == 200
+    assert asked == ["odd name (v2)"]
 
 
 def test_an_image_request_is_counted_before_the_prompt_judge(client, monkeypatch):
@@ -931,7 +959,9 @@ def test_every_admission_check_passes_the_model():
                     assert ast.unparse(model).startswith("real_model_name("), ast.unparse(model)
             elif name == "enforce_rpm":
                 enforced.append((path.name, len(node.args)))
-    assert calls >= 18
+    # Exact, so that a check lost in a merge is noticed. Some endpoints, such as
+    # the Images page, have no other one.
+    assert calls == 26
     assert missing == [("v1_openai.py", "_shared_quota_check")]
     assert len(enforced) == 5 and all(args == 4 for _, args in enforced), enforced
 
@@ -952,8 +982,8 @@ def test_the_admin_forms_send_what_the_routes_read():
     assert "stats.quota.rpm_limit_override is not none else ''" in user
     assert groups.count('name="rpm_limit"') == 2 and 'name="default_rpm"' in groups
     assert "group.rpm_limit if group.rpm_limit is not none else ''" in groups
-    form = models[models.index('action="/admin/models/set-rpm-limit"'):]
-    assert 'name="rpm_limit"' in form[:form.index("</form>")] and 'name="model_name"' in form[:form.index("</form>")]
+    forms = [f[:f.index("</form>")] for f in models.split('action="/admin/models/set-rpm-limit"')[1:]]
+    assert len(forms) == 3 and all('name="rpm_limit"' in f and 'name="model_name"' in f for f in forms)
     for source in ("user", "group", "default"):  # where the person's limit comes from
         assert f'"{source}": "' in user
 

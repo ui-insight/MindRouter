@@ -109,6 +109,8 @@ def token_quota_exceeded(
         token_budget.update(used=int(quota.tokens_used), resets_at=resets_at.isoformat())
     if needed is not None:
         token_budget["needed"] = needed
+        if needed > budget:  # it will not fit in the next period either
+            seconds = None
     # No Retry-After header: this can be weeks, and some clients would sleep.
     return LimitExceeded(detail, {
         "exceeded": "token_budget",

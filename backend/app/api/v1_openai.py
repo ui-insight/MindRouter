@@ -862,6 +862,9 @@ async def _prepare_image_canonical(
         pass  # Non-standard size format — let the backend handle it
 
     # Early model validation
+    if not isinstance(model, str):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="'model' must be a string")
+    requested_model = model
     registry = get_registry()
     model, _ = registry.resolve_alias(model)
     _availability = await model_availability(registry, model)
@@ -986,7 +989,7 @@ async def _prepare_image_canonical(
     # Build canonical request
     try:
         canonical = CanonicalImageRequest(
-            model=model,
+            model=requested_model,  # the name check is for what the caller sent
             prompt=prompt,
             n=req_n,
             size=req_size,
@@ -1010,6 +1013,7 @@ async def _prepare_image_canonical(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid request format: {str(e)}",
         )
+    canonical.model = model
 
     return canonical
 

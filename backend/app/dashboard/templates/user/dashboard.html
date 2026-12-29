@@ -227,7 +227,7 @@
                     {% if model_rpm_limits %}
                     <details class="mt-2 small">
                         <summary>Models that also have their own RPM limit ({{ model_rpm_limits|length }})</summary>
-                        <p class="text-muted mb-1 mt-1">Requests to these models have to fit both limits: the model&rsquo;s, and your aggregate limit over all models.</p>
+                        <p class="text-muted mb-1 mt-1">Requests to these models have to fit both limits: the model&rsquo;s, and your aggregate limit over all models. Another name (alias) for a model is listed too, and shares its count.</p>
                         <ul class="list-unstyled mb-0">
                             {% for name, limit in model_rpm_limits.items()|sort %}
                             <li class="d-flex justify-content-between gap-2"><code class="text-break">{{ name }}</code><span class="text-nowrap">{{ "{:,}".format(limit) }} req/min</span></li>

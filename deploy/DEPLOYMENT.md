@@ -787,7 +787,7 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 
 From 2.9.138, a group's requests-per-minute (RPM) limit is read when a request arrives. Before, each account held a copy of it. [Update Application](#update-application) works unchanged, and everyone keeps the limit they had.
 
-People may notice three things. Video jobs, 3D jobs and scanned PDFs uploaded in chat now count toward the limit, one request each. A streamed request over the limit now gets a 429 instead of an empty answer. And a 429 now has a `Retry-After` header, so clients that honor it, such as the OpenAI Python library, wait and retry by themselves.
+People may notice a few things. Video jobs, 3D jobs and scanned PDFs uploaded in chat now count toward the limit, one request each. So does an image prompt sent to the API that the content policy refuses. A streamed request over the limit now gets a 429 instead of an empty answer. And a 429 now has a `Retry-After` header, so clients that honor it, such as the OpenAI Python library, wait and retry by themselves.
 
 **Check who has a limit of their own.** An account whose limit differed from its group's keeps that number as its own, so changes to the group's limit do not reach it. Some may be leftovers from an old group move. This lists them:
 

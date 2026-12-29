@@ -1425,7 +1425,7 @@ Limits are read on each request, never copied, so a change reaches everyone it c
 Special cases:
 
 - **Read-aloud and dictation on the chat page**, and the policy check the Images page runs before it generates, are not counted. The voice API, `/v1/moderations` and the image itself are.
-- **An image prompt that the content policy refuses** is counted: judging it is a model call too.
+- **An image prompt sent to the API that the content policy refuses** is counted: judging it is a model call too.
 - **The models MindRouter itself uses to moderate image prompts** are exempt from their own limit, because the caller does not choose them. A call to `/v1/moderations` counts toward the aggregate limit.
 - **Decision and extraction servers** (`decisions.upstreams`, `extract.upstreams`) are not on the Models page and cannot have their own limit. They count toward the aggregate limit.
 - **Speech servers set only by URL** (Admin → Voice Config) are not on the Models page either. To give a speech model its own limit, register its server as a backend (see [Backend Management](#backend-management)).
@@ -1459,7 +1459,7 @@ A request that does not fit gets **HTTP 429**. The body says in words (`detail`)
 
 `rate_limit` is at the top level of the body in every API style. `/v1/responses` has its usual `error` object in place of `detail`; `/v1/ocrmd` answers in plain text, so it sends only the sentence and the header.
 
-A used-up token budget is also a 429, with the detail `Token quota exceeded`. There `exceeded` is `token_budget` and `limits.token_budget` has `tokens`, `used` and `resets_at`. It has no `Retry-After` header, because the wait can be days. Video and 3D jobs are charged up front, so they get this 429 when too little is left for the job: `detail` says how much it needs, and so does `limits.token_budget.needed`.
+A used-up token budget is also a 429, with the detail `Token quota exceeded`. There `exceeded` is `token_budget` and `limits.token_budget` has `tokens`, `used` and `resets_at`. It has no `Retry-After` header, because the wait can be days. Video and 3D jobs are charged up front, so they get this 429 when too little is left for the job: `detail` says how much it needs, and so does `limits.token_budget.needed`. If that is more than the whole budget, waiting does not help and `retry_after_seconds` is `null`.
 
 The OpenAI Python library retries a 429 twice by itself and waits as long as `Retry-After` says, so a request over a limit usually just takes up to a minute longer. To react yourself, for example by using another model meanwhile, turn that off:
 
