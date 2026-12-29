@@ -292,7 +292,7 @@ async def submit_video_job(
     # ── Model validation ─────────────────────────────────────────
     registry = get_registry()
     model, _ = registry.resolve_alias(model)
-    _availability = await model_availability(registry, model)
+    _availability = await model_availability(registry, model, Modality.VIDEO_GENERATION)
     if _availability != AVAILABLE:
         _code, _detail, _headers = openai_error(model, _availability)
         raise HTTPException(status_code=_code, detail=_detail, headers=_headers)

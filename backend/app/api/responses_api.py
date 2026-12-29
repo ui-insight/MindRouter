@@ -48,6 +48,7 @@ from backend.app.api.model_availability import (
     AVAILABLE,
     RETRY_AFTER_SECONDS,
     UNAVAILABLE,
+    UNKNOWN,
     model_availability,
     unavailable_message,
 )
@@ -100,6 +101,12 @@ def error_json(
     if rate_limit is not None:
         content["rate_limit"] = rate_limit
     return JSONResponse(status_code=status_code, content=content)
+
+
+def _not_found_message(model: str, availability: str) -> str:
+    if availability == UNKNOWN:
+        return f"The model '{model}' does not exist or you do not have access to it."
+    return unavailable_message(model, availability)  # a model of another kind
 
 
 def _reshape_http_exception(e: HTTPException) -> JSONResponse:
@@ -291,7 +298,7 @@ async def responses(
             return response
         return error_json(
             404,
-            f"The model '{ctx.model}' does not exist or you do not have access to it.",
+            _not_found_message(ctx.model, _availability),
             code="model_not_found",
         )
 
@@ -551,18 +558,15 @@ async def count_input_tokens(
 
     backends = await registry.get_backends_with_model(canonical.model)
     if not backends:
-        if await registry.model_is_configured(canonical.model):
+        _availability = await model_availability(registry, canonical.model)
+        if _availability in (AVAILABLE, UNAVAILABLE):  # AVAILABLE: back since the line above
             return error_json(
                 503,
                 unavailable_message(ctx.model, UNAVAILABLE),
                 err_type="service_unavailable",
                 code="model_unavailable",
             )
-        return error_json(
-            404,
-            f"The model '{ctx.model}' does not exist or you do not have access to it.",
-            code="model_not_found",
-        )
+        return error_json(404, _not_found_message(ctx.model, _availability), code="model_not_found")
 
     # Prefer a vLLM backend for an exact chat-template-aware count.
     backend = next(

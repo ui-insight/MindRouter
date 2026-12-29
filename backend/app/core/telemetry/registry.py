@@ -681,19 +681,32 @@ class BackendRegistry:
                 rows = await lookup(own)
         return await plan_servers(servers, rows, self.is_backend_available)
 
-    async def model_exists(self, model_name: str) -> bool:
+    async def model_exists(self, model_name: str, modality: Optional[Modality] = None) -> bool:
         """Check if a model is available on any healthy backend."""
-        backends = await self.get_backends_with_model(model_name)
+        backends = await self.get_backends_with_model(model_name, modality)
         return len(backends) > 0
 
-    async def model_is_configured(self, model_name: str) -> bool:
+    async def model_kind(self, model_name: str) -> Optional[Modality]:
+        """What kind of model this is, to tell a caller who used the wrong
+        endpoint for it. None when the fleet does not have it."""
+        from backend.app.services.configured_models import get_configured_models
+
+        async with get_async_db_context() as db:
+            kind = await crud.get_model_kind(db, model_name)
+            if kind is None:
+                for name, model in (await get_configured_models(db, [])).items():
+                    if name.casefold() == model_name.casefold():
+                        return Modality(model.engine)
+            return kind
+
+    async def model_is_configured(self, model_name: str, modality: Optional[Modality] = None) -> bool:
         """Is the model known at all, even if no backend is currently healthy?
 
         Used to tell "this model does not exist" (404) apart from "every
         replica of this model is down right now" (503).
         """
         async with get_async_db_context() as db:
-            return await crud.model_is_configured(db, model_name)
+            return await crud.model_is_configured(db, model_name, modality)
 
     async def get_model_backend_statuses(
         self, model_name: str, modality: Optional[Modality] = None

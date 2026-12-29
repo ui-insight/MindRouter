@@ -1178,8 +1178,9 @@ class TestEngine:
         assert sorted(p.name for p in versions.glob("*_092_*.py")) == [path.name]
 
     def test_admins_can_register_and_edit_one(self):
-        html = (_APP / "dashboard" / "templates" / "admin" / "backends.html").read_text()
-        assert html.count('<option value="extract"') == 2
+        from backend.app.db.models import ENGINE_LABELS, BackendEngine
+
+        assert ENGINE_LABELS[BackendEngine.EXTRACT]     # both forms list these (test_model_kinds.py)
 
 
 class TestSettingsAndDocs:

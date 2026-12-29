@@ -298,6 +298,39 @@
                             </div>
                         </div>
                     </div>
+                    <div class="col-12 mb-3">
+                        <div class="card">
+                            <div class="card-header py-2">
+                                <i class="bi bi-cpu"></i> Other Servers (speech, images, video, 3D, decisions, extraction, safety)
+                            </div>
+                            <div class="card-body p-0">
+                                <div class="table-responsive">
+                                    <table class="table table-sm table-hover config-table mb-0">
+                                        <thead class="table-light">
+                                            <tr>
+                                                <th>Backend</th>
+                                                <th>Status</th>
+                                                <th>URL</th>
+                                                <th>Node</th>
+                                                <th>GPUs</th>
+                                                <th>GPU Type</th>
+                                                <th>Compute Cap</th>
+                                                <th>CUDA</th>
+                                                <th>GPU Memory</th>
+                                                <th>Max Concurrent</th>
+                                                <th>Version</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody id="config-other-tbody">
+                                            <tr><td colspan="11" class="text-center text-muted py-3">
+                                                <div class="spinner-border spinner-border-sm" role="status"></div> Loading...
+                                            </td></tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
                 </div>
             </div>
 
@@ -728,9 +761,11 @@ function updateConfigTables(backends, nodes) {
 
     const ollamaBackends = backends.filter(b => b.engine === 'ollama');
     const vllmBackends = backends.filter(b => b.engine === 'vllm');
+    const otherBackends = backends.filter(b => b.engine !== 'ollama' && b.engine !== 'vllm');
 
     document.getElementById('config-ollama-tbody').innerHTML = buildRows(ollamaBackends);
     document.getElementById('config-vllm-tbody').innerHTML = buildRows(vllmBackends);
+    document.getElementById('config-other-tbody').innerHTML = buildRows(otherBackends);
 }
 
 function updateBackendAccordions(backends) {

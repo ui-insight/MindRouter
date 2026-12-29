@@ -52,7 +52,9 @@ from backend.app.core.rpm_limits import (
     reset_rpm_settings_cache,
 )
 from backend.app.db import crud, chat_crud
-from backend.app.db.models import ApiKeyStatus, BackendEngine, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole
+from backend.app.db.models import (
+    ENGINE_LABELS, ApiKeyStatus, BackendEngine, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole,
+)
 from backend.app.db.session import get_async_db, get_async_db_context
 from backend.app.services.inference import InferenceService
 from backend.app.logging_config import get_logger
@@ -2867,6 +2869,7 @@ async def admin_backends(
             "user": user,
             **masq,
             "backends": backend_data,
+            "engine_labels": ENGINE_LABELS,
             "nodes": nodes,
             "success": success,
             "error": error,
