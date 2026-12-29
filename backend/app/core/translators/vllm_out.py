@@ -16,7 +16,7 @@
 
 import re
 import time
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import orjson
 import structlog
@@ -502,9 +502,9 @@ class VLLMOutTranslator:
         # seen, each chunk only pays for a substring probe, with a
         # partial-prefix hold-back across chunk boundaries so a split
         # tag can't slip past.
-        think_seen = False
-        in_think = False
-        think_tag_buf = ""  # buffer for partial tag matching
+        # Each answer (choice) of a request with n > 1 has its own:
+        # think_seen, in_think, think_tag_buf (buffer for partial tag matching)
+        think_state: Dict[int, Tuple[bool, bool, str]] = {}
         finished = False
 
         # A character split across two network chunks must not fail the stream.
@@ -542,6 +542,8 @@ class VLLMOutTranslator:
                         choices = []
                         for choice_data in data.get("choices", []):
                             delta_data = choice_data.get("delta", {})
+                            choice_index = choice_data.get("index", 0)
+                            think_seen, in_think, think_tag_buf = think_state.get(choice_index, (False, False, ""))
 
                             # Parse tool_calls deltas (omit None keys to
                             # match the old exclude_none serialization)
@@ -660,6 +662,7 @@ class VLLMOutTranslator:
                                 else:
                                     content_delta = (content_delta or "") + think_tag_buf
                                 think_tag_buf = ""
+                            think_state[choice_index] = (think_seen, in_think, think_tag_buf)
 
                             delta: Dict[str, Any] = {}
                             if delta_data.get("role") is not None:
@@ -672,7 +675,7 @@ class VLLMOutTranslator:
                                 delta["tool_calls"] = tc_deltas
 
                             choice: Dict[str, Any] = {
-                                "index": choice_data.get("index", 0),
+                                "index": choice_index,
                                 "delta": delta,
                             }
                             if choice_data.get("finish_reason") is not None:

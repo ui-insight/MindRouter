@@ -290,7 +290,11 @@ def test_the_chat_page_keeps_what_the_user_chose_and_typed():
     assert send.index("querySelector('.uploading-overlay')") < send.index("inputEl.value = '';") < send.index("await createConversation()")
     assert "[text, inputEl.value]" in _part(send, "if (!conv) {", "activeConvId = conv.id;"), "the text comes back"
     assert "selectModel(newChatModel);" in send
-    assert "removed meanwhile" in _part(page, "async function uploadFiles(", "pendingFiles.push(data);")
+    upload = _part(page, "async function uploadFiles(", "pendingFiles.push(data);")
+    assert upload.index("of queue) addFileChip(") < upload.index("await fetch("), "Send waits for every file"
+    assert "removed before its turn" in upload and "removed meanwhile" in upload
+    assert "if (!el.querySelector('.uploading-overlay')) el.remove();" in _part(page, "function clearPendingFiles()", "Drag and drop")
+    assert "const files = Array.from(fileList);" in page, "the input empties its own list"
 
 
 def test_the_chat_page_keeps_what_the_user_can_see():
@@ -298,6 +302,9 @@ def test_the_chat_page_keeps_what_the_user_can_see():
     load = _part(page, "async function loadConversations()", "async function createConversation()")
     assert "if (!res.ok) throw" in load and "conversations = [];" not in load
     assert "if (e.detail < 2) deleteConversation(conv.id);" in page, "a double click would delete two"
+    remove = _part(page, "async function deleteConversation(id)", "async function switchConversation(id)")
+    assert remove.index("if (!res.ok) throw") < remove.index("conversations.splice(index, 0, conv);")
+    assert "if (!res.ok) throw" in _part(page, "async function createConversation()", "async function deleteConversation(id)")
     send = _part(page, "async function sendMessage()", "// Event listeners")
     assert "streamError = e.message;" in send and "unseenFailures.set(liveAnswer.convId, liveAnswer);" in send
     final = _part(page, "function finalizeAssistantMessage(content)", "// Finalize thinking block")
@@ -619,6 +626,46 @@ async def test_what_waits_comes_before_an_error(world):
     assert [e["type"] for e in events[-2:]] == ["content_block_delta", "error"] and events[-2]["delta"]["text"] == "Look:"
 
 
+async def test_what_waits_comes_before_a_broken_connection():
+    async def chunks():
+        for chunk in (*LOOK[:2], TEXT):
+            yield json.loads(json.dumps(chunk))
+        raise httpx.ReadTimeout("silent")
+
+    sent = []
+    with pytest.raises(httpx.ReadTimeout):
+        async for chunk in whole_tool_calls(chunks()):
+            sent.append(chunk["choices"][0]["delta"].get("content"))
+    assert sent == [None, None, "Look:"]
+
+
+async def test_the_results_follow_the_calls_in_the_next_request():
+    """Text after the calls became a message between them and their results, and
+    chat templates such as Gemma 4's leave the results out then."""
+    from backend.app.core.translators.responses_in import ResponsesInTranslator
+
+    def call(n):
+        return {"type": "function_call", "call_id": n, "name": "look", "arguments": "{}"}
+
+    def said(text):
+        return {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+
+    def result(n):
+        return {"type": "function_call_output", "call_id": n, "output": f"result {n}"}
+
+    def translate(*items):
+        request = ResponsesInTranslator.translate_responses_request({"model": "m", "input": list(items)})
+        return [(m.role.value, m.content, [c.id for c in m.tool_calls or ()]) for m in request.messages]
+
+    results = [("tool", "result a", []), ("tool", "result b", [])]
+    assert translate(said("Both."), call("a"), call("b"), said("\n"), result("a"), result("b")) == [
+        ("assistant", "Both.\n", ["a", "b"]), *results]
+    assert translate(call("a"), said("Look:"), call("b"), result("a"), result("b"), said("Done.")) == [
+        ("assistant", "Look:", ["a", "b"]), *results, ("assistant", "Done.", [])]
+    assert translate(said("One."), said("Two."), {"role": "user", "content": "p"}) == [
+        ("assistant", "One.", []), ("assistant", "Two.", []), ("user", "p", [])]
+
+
 async def test_other_answers_of_the_same_request_do_not_wait():
     """With n=2, the pieces of both arrive in turn."""
     async def chunks():
@@ -641,7 +688,19 @@ async def test_the_start_of_a_tag_at_the_end_is_text(world, pieces, want):
     assert ("".join(d.get("reasoning_content") or "" for d in deltas), "".join(d.get("content") or "" for d in deltas)) == want
 
 
-@pytest.mark.parametrize("arguments,status", [('{"q": 1}', "completed"), ("", "completed"), ('{"q": "}', "incomplete")])
+@pytest.mark.parametrize("other", [_chunk({}, "stop"), TOOL, _delta(content="yes")])
+async def test_each_answer_keeps_its_own_start_of_a_tag(world, other):
+    """With n=2, the "<" of one answer went to the other."""
+    other = {**other, "choices": [{**other["choices"][0], "index": 1}]}
+    events = await world.ask("/v1/chat/completions", VLLM, _sse(
+        _delta(content="a <"), other, _delta(content=" b <thi"), other, _delta(content="nk>hm</think>c"),
+        _chunk({}, "stop"), "[DONE]"), n=2)
+    deltas = [e["choices"][0]["delta"] for e in events if e["choices"] and e["choices"][0]["index"] == 0]
+    assert "".join(d.get("content") or "" for d in deltas) == "a < b c"
+    assert "".join(d.get("reasoning_content") or "" for d in deltas) == "hm"
+
+
+@pytest.mark.parametrize("arguments,status", [('{"q": 1}', "completed"),("", "completed"), ('{"q": "}', "incomplete")])
 @pytest.mark.parametrize("reason", ["tool_calls", "length"])
 async def test_a_call_that_was_cut_off_is_not_completed_on_v1_responses(world, arguments, status, reason):
     """vLLM says "tool_calls" for that too, so the reason does not show it."""

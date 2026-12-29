@@ -387,6 +387,18 @@ class ResponsesInTranslator:
                     prev = messages[-1]
                     prev.tool_calls = (prev.tool_calls or []) + msg.tool_calls
                     target = prev
+                # The same for text after a call. As a message of its own it
+                # would stand between the calls and their results, and chat
+                # templates such as Gemma 4's then leave the results out.
+                elif (
+                    msg.role == MessageRole.ASSISTANT
+                    and not msg.tool_calls
+                    and messages
+                    and messages[-1].role == MessageRole.ASSISTANT
+                    and messages[-1].tool_calls
+                ):
+                    target = messages[-1]
+                    target.content = ((target.content or "") + (msg.content or "")) or None
                 else:
                     messages.append(msg)
                     target = msg

@@ -1184,6 +1184,7 @@ document.addEventListener('mr-theme-changed', function(e) {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ model }),
             });
+            if (!res.ok) throw new Error(`the server answered with status ${res.status}`);
             const data = await res.json();
             // Add to local list for immediate UI update
             conversations.unshift({
@@ -1202,6 +1203,8 @@ document.addEventListener('mr-theme-changed', function(e) {
 
     async function deleteConversation(id) {
         // Optimistic UI update
+        const index = conversations.findIndex(c => c.id === id);
+        const conv = conversations[index];
         conversations = conversations.filter(c => c.id !== id);
         if (activeConvId === id) {
             activeConvId = null;
@@ -1213,10 +1216,12 @@ document.addEventListener('mr-theme-changed', function(e) {
 
         try {
             const res = await fetch(`/chat/api/conversations/${id}`, { method: 'DELETE' });
+            if (!res.ok) throw new Error(res.statusText);
             // Only now: stopping an answer saves its text, which could get in the way.
-            if (res.ok && liveAnswer?.convId === id && abortController) abortController.abort();
+            if (liveAnswer?.convId === id && abortController) abortController.abort();
         } catch (e) {
-            // Reload from server if delete failed
+            // Put it back, and reload from the server if that is possible
+            if (conv && !conversations.some(c => c.id === id)) conversations.splice(index, 0, conv);
             await loadConversations();
         }
     }
@@ -1998,8 +2003,9 @@ document.addEventListener('mr-theme-changed', function(e) {
     });
 
     async function handleFiles(fileList) {
+        const files = Array.from(fileList);   // the input empties its own list
         const imageExts = ['jpg', 'jpeg', 'png', 'gif', 'webp'];
-        const hasImages = Array.from(fileList).some(f => {
+        const hasImages = files.some(f => {
             const ext = f.name.split('.').pop().toLowerCase();
             return imageExts.includes(ext);
         });
@@ -2010,7 +2016,7 @@ document.addEventListener('mr-theme-changed', function(e) {
             if (!proceed) return;
         }
 
-        await uploadFiles(fileList);
+        await uploadFiles(files);
     }
 
     function showMultimodalWarning() {
@@ -2044,11 +2050,14 @@ document.addEventListener('mr-theme-changed', function(e) {
         });
     }
 
-    async function uploadFiles(fileList) {
-        for (const file of fileList) {
-            const chipId = 'chip-' + Math.random().toString(36).substr(2, 9);
+    async function uploadFiles(files) {
+        // All of them are shown at once, so that Send waits for each one.
+        const queue = files.map(file => ({ file, chipId: 'chip-' + Math.random().toString(36).substr(2, 9) }));
+        for (const { file, chipId } of queue) addFileChip(chipId, file.name, true);
+
+        for (const { file, chipId } of queue) {
+            if (!document.getElementById(chipId)) continue;   // removed before its turn
             const isPdf = file.name.toLowerCase().endsWith('.pdf');
-            addFileChip(chipId, file.name, true);
 
             // For PDFs, update overlay after a delay to indicate OCR may be running
             let ocrTimer = null;
@@ -2159,9 +2168,12 @@ document.addEventListener('mr-theme-changed', function(e) {
         if (el) el.remove();
     }
 
+    // After sending. A file that is still being uploaded is for the next question.
     function clearPendingFiles() {
         pendingFiles = [];
-        filePreview.innerHTML = '';
+        for (const el of [...filePreview.children]) {
+            if (!el.querySelector('.uploading-overlay')) el.remove();
+        }
     }
 
     // Drag and drop — listen on entire chat area, not just input

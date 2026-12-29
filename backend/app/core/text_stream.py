@@ -162,7 +162,7 @@ async def whole_tool_calls(chunks: AsyncIterator[Dict[str, Any]]) -> AsyncIterat
                     call, arguments = piece["index"], []
                 arguments.append((piece.get("function") or {}).get("arguments") or "")
             yield chunk
-    except BackendStreamError:
+    except Exception:              # also when the connection breaks
         for held in waiting:
             yield held
         raise
