@@ -334,7 +334,7 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
 
                 <h3>Model Name Matching</h3>
                 <p>Model names in requests are matched <strong>exactly</strong> against the model catalog. There is no prefix matching and no fuzzy matching &mdash; the <code>model</code> field must exactly match either a model name or a configured alias as listed by <code>/v1/models</code> or <code>/api/tags</code>.</p>
-                <p><strong>Aliases</strong> are resolved on every inference endpoint (chat completions, completions, embeddings, rerank, score, tokenize, OCR, images, video, Ollama, Anthropic, and Responses). Alias entries are listed alongside real models in <code>/v1/models</code> and <code>/api/tags</code>, inheriting the target's metadata and adding <code>"is_alias": true</code> and <code>"alias_target": "&lt;real model name&gt;"</code>. Aliases are administrator-defined (Admin &gt; Models, stored in the <code>model_aliases</code> table), so the set published on any given deployment is purely a matter of local configuration. A common convention is to name them for an intent rather than a model version &mdash; for example <code>default-llm</code>, <code>default-llm-large</code>, <code>default-agent</code>, <code>default-coder</code>, <code>default-embedding</code> &mdash; so clients can pin a role and let the operator repoint it as models are upgraded.</p>
+                <p><strong>Aliases</strong> are resolved on every inference endpoint (chat completions, completions, embeddings, rerank, score, tokenize, OCR, images, video, speech, transcription, Ollama, Anthropic, and Responses). Alias entries are listed alongside real models in <code>/v1/models</code> and <code>/api/tags</code>, inheriting the target's metadata and adding <code>"is_alias": true</code> and <code>"alias_target": "&lt;real model name&gt;"</code>. Aliases are administrator-defined (Admin &gt; Models, stored in the <code>model_aliases</code> table), so the set published on any given deployment is purely a matter of local configuration. A common convention is to name them for an intent rather than a model version &mdash; for example <code>default-llm</code>, <code>default-llm-large</code>, <code>default-agent</code>, <code>default-coder</code>, <code>default-embedding</code> &mdash; so clients can pin a role and let the operator repoint it as models are upgraded.</p>
 
                 <h3>OpenAI-Compatible Endpoints</h3>
                 <p>These endpoints accept and return data in the OpenAI API format. Any OpenAI-compatible client or SDK can be pointed at MindRouter by changing the base URL.</p>
@@ -366,7 +366,7 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                         <tr><td>GET</td><td><code>/v1/meshes/{id}</code></td><td>API Key</td><td>Poll a 3D job; <code>/content</code> downloads the GLB, <code>/content?variant=preview</code> the PNG preview; <code>GET /v1/meshes/models</code> lists models and limits</td></tr>
                         <tr><td>POST</td><td><code>/v1/audio/speech</code></td><td>API Key</td><td><a href="#voice">Text-to-speech</a></td></tr>
                         <tr><td>POST</td><td><code>/v1/audio/transcriptions</code></td><td>API Key</td><td><a href="#voice">Speech-to-text</a></td></tr>
-                        <tr><td>GET</td><td><code>/v1/models</code></td><td>API Key</td><td>List available models</td></tr>
+                        <tr><td>GET</td><td><code>/v1/models</code></td><td>API Key</td><td>List available models. Text models by default; <a href="#list-models"><code>?type=all</code></a> for every kind</td></tr>
                         <tr><td>GET</td><td><code>/v1/me/limits</code></td><td>API Key</td><td>Your own <a href="#rate-limiting">RPM limits</a> and token budget</td></tr>
                     </tbody>
                 </table>
@@ -589,7 +589,7 @@ max_tokens    = min(requested_max_tokens, remaining, 65536)</code></pre>
                     <li><strong>Context overflow:</strong> If input tokens alone exceed the context window (minus buffer), MindRouter allows a minimal 256-token output. The backend may still reject the request if the input is genuinely too large for the model.</li>
                 </ul>
 
-                <h4>List Models</h4>
+                <h4 id="list-models">List Models</h4>
                 <pre><code>curl http://localhost:8000/v1/models \
   -H "Authorization: Bearer mr2_your-api-key"</code></pre>
 
@@ -602,6 +602,8 @@ max_tokens    = min(requested_max_tokens, remaining, 65536)</code></pre>
       "object": "model",
       "created": 1700000000,
       "owned_by": "mindrouter",
+      "type": "chat",
+      "endpoint": "/v1/chat/completions",
       "capabilities": {
         "multimodal": false,
         "embeddings": false,
@@ -618,8 +620,11 @@ max_tokens    = min(requested_max_tokens, remaining, 65536)</code></pre>
     }
   ]
 }</code></pre>
+                <p>The default list has the text models: chat, embedding and reranking. <code>GET /v1/models?type=all</code> adds the speech, image, video, 3D, decision and extraction models; <code>?type=tts</code> lists one kind. They are not in the default list because many chat programs offer everything in it as a chat model. A chat request that names one of them gets a <code>404</code> that says where to use it.</p>
                 <p>Fields include:</p>
                 <ul>
+                    <li><code>type</code> &mdash; <code>chat</code>, <code>embedding</code>, <code>reranking</code>, <code>tts</code>, <code>stt</code>, <code>image</code>, <code>video</code>, <code>mesh</code>, <code>decision</code> or <code>extract</code></li>
+                    <li><code>endpoint</code> &mdash; where the model is used</li>
                     <li><code>context_length</code> &mdash; effective context window (num_ctx injected per request)</li>
                     <li><code>model_max_context</code> &mdash; architectural maximum context the model supports</li>
                     <li><code>parameter_count</code> &mdash; model size (e.g. "7B", "70B")</li>
@@ -647,7 +652,7 @@ max_tokens    = min(requested_max_tokens, remaining, 65536)</code></pre>
                     </thead>
                     <tbody>
                         <tr><td><code>prompt</code></td><td>string</td><td><em>required</em></td><td>Text description of the desired image</td></tr>
-                        <tr><td><code>model</code></td><td>string</td><td>server default</td><td>Diffusion model name; omit to use the administrator-configured default. Image models are listed by <code>GET /v1/images/models</code> &mdash; they are deliberately absent from <code>GET /v1/models</code>, which lists only text models.</td></tr>
+                        <tr><td><code>model</code></td><td>string</td><td>server default</td><td>Diffusion model name; omit to use the administrator-configured default. Image models are listed by <code>GET /v1/images/models</code> and <code>GET /v1/models?type=image</code>; plain <code>GET /v1/models</code> lists only text models.</td></tr>
                         <tr><td><code>n</code></td><td>int</td><td>1</td><td>Number of images (capped server-side, default cap 4)</td></tr>
                         <tr><td><code>size</code></td><td>string</td><td>"1024x1024"</td><td>Must be on the administrator-configured allow-list (e.g. <code>512x512</code>, <code>768x768</code>, <code>1024x1024</code>, <code>1024x768</code>, <code>768x1024</code>); disallowed sizes return 400 listing the permitted values</td></tr>
                         <tr><td><code>response_format</code></td><td>string</td><td>"url"</td><td><code>"b64_json"</code> or <code>"url"</code>. <strong>Always use <code>b64_json</code> from API clients</strong> &mdash; see <em>Retrieving the image</em> below.</td></tr>
@@ -1884,7 +1889,7 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                     </tbody>
                 </table>
                 <p>The <code>BackendEngine</code> enum has exactly these eleven values. The registry builds an <code>OllamaAdapter</code> for <code>ollama</code> backends and a <code>DlpAdapter</code> for <code>dlp</code>, a <code>DecisionAdapter</code> for <code>decision</code>, for <code>extract</code> (the Clairic extraction server behind <code>/v1/systemone/extract</code>) and for <code>matting</code> (the background-removal server behind <code>background: "transparent"</code>; while it is unhealthy callers get the opaque picture), and a <code>VLLMAdapter</code> for every other engine, so diffusion, video, mesh and voice servers must expose the same OpenAI-compatible <code>/health</code> and <code>/v1/models</code> surface as vLLM. Discovery then assigns modality by engine before looking at the model name: every model found on a <code>diffusion</code> backend becomes <code>IMAGE_GENERATION</code>, every model on a <code>video</code> backend becomes <code>VIDEO_GENERATION</code>, every model on a <code>mesh</code> backend (the image-to-3D <code>mesh-worker/</code>, reached through <code>/v1/meshes</code>) becomes <code>MESH_GENERATION</code>, every model on a <code>tts</code> backend becomes <code>TTS</code>, and every model on an <code>stt</code> backend becomes <code>STT</code>.</p>
-                <p><strong>Registering a voice backend (2.9.10+).</strong> <code>tts</code> and <code>stt</code> were added by migration 072 so speech services join the registry like any other backend, gaining health checks, circuit breakers and load balancing. Both reference implementations already speak the required surface &mdash; Kokoro advertises <code>kokoro</code>/<code>tts-1</code>/<code>tts-1-hd</code> and speaches advertises its whisper model &mdash; so no adapter work is needed. Register through the admin API (<code>POST /api/admin/backends/register</code> with <code>"engine": "tts"</code> or <code>"stt"</code>); the Admin &rarr; Backends form does not yet offer these engines. Until a voice backend is registered, requests continue to use the single <code>voice.tts_url</code> / <code>voice.stt_url</code> values on Admin &rarr; Voice Config, which remain the fallback. The upstream credential still comes from <code>voice.tts_api_key</code> / <code>voice.stt_api_key</code> &mdash; <code>backends</code> has no per-backend credential column.</p>
+                <p><strong>Registering a voice backend (2.9.10+).</strong> <code>tts</code> and <code>stt</code> were added by migration 072 so speech services join the registry like any other backend, gaining health checks, circuit breakers and load balancing. Both reference implementations already speak the required surface &mdash; Kokoro advertises <code>kokoro</code>/<code>tts-1</code>/<code>tts-1-hd</code> and speaches advertises its whisper model &mdash; so no adapter work is needed. Register it on Admin &rarr; Backends (engine TTS or STT) or through the admin API (<code>POST /api/admin/backends/register</code> with <code>"engine": "tts"</code> or <code>"stt"</code>). Requests are then scheduled like chat requests: to the least busy healthy server that has the model, within its Max Concurrent, and to another one if it fails. Requests that arrive at the same instant can exceed that limit several times over, because each worker can fill it on its own: with 8 workers, a server limited to 2 got up to 7 at once in a test. The single <code>voice.tts_url</code> / <code>voice.stt_url</code> values on Admin &rarr; Voice Config are used when no registered server is available. If such a URL names a registered server, that server's state counts, so disabling every speech server turns speech off. The upstream credential still comes from <code>voice.tts_api_key</code> / <code>voice.stt_api_key</code> &mdash; <code>backends</code> has no per-backend credential column.</p>
 
                 <h3>Registration</h3>
                 <p><strong>Register a node:</strong></p>
@@ -2014,7 +2019,7 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                 <p>Once streaming has begun and the first chunk has been sent to the client, a backend failure <strong>terminates the SSE stream immediately</strong> with no error event. The client receives an abrupt end-of-stream. Retries are not possible after the first chunk because the response format has already been committed.</p>
                             <h3>Silence Limits on a Stream</h3>
                 <p>A streamed response is watched for silence with two separate limits. Before the <strong>first byte</strong> arrives the limit is <code>BACKEND_REQUEST_TIMEOUT_PER_ATTEMPT</code> (180 s): a backend that says nothing at all is treated as hung, and the request is retried on another replica. Once the stream <strong>has started</strong>, the limit is <code>BACKEND_STREAM_IDLE_TIMEOUT</code> (600 s). The second is longer on purpose: some model servers send a tool call only when it is complete (Kimi K3 on vLLM does), so an agent writing a large file through one tool call produces minutes of silence in the middle of a healthy response. A stream that exceeds either limit ends with an error that says which one was hit.</p>
-                <p>Two other timeouts can cut a silent stream first: a node's own proxy in front of a backend (commonly <code>proxy_read_timeout 300s</code>), and the front proxy between clients and MindRouter (720 s in the shipped <code>nginx/nginx.conf</code>). Raise the node proxy's value for backends that serve such models.</p>
+                <p>Two other timeouts can cut a silent stream first: a node's own proxy in front of a backend (commonly <code>proxy_read_timeout 300s</code>), and the front proxy between clients and MindRouter (780 s in the shipped <code>nginx/nginx.conf</code>). Raise the node proxy's value for backends that serve such models.</p>
             </section>
 
             <hr>
@@ -3211,15 +3216,17 @@ docker run --rm --gpus all nvidia/cuda:12.2.0-base-ubuntu22.04 nvidia-smi</code>
             <!-- Voice (TTS / STT) -->
             <section id="voice">
                 <h2>Voice (TTS / STT)</h2>
-                <p>MindRouter provides OpenAI-compatible <strong>Text-to-Speech</strong> (TTS) and <strong>Speech-to-Text</strong> (STT) endpoints that proxy to self-hosted GPU services. Audio is processed entirely on institutional infrastructure &mdash; no data leaves the cluster.</p>
+                <p>MindRouter provides OpenAI-compatible <strong>Text-to-Speech</strong> (TTS) and <strong>Speech-to-Text</strong> (STT) endpoints that run on self-hosted GPU servers. Audio is processed entirely on institutional infrastructure &mdash; no data leaves the cluster.</p>
 
                 <h3>Overview</h3>
                 <ul>
                     <li><strong>TTS</strong> &mdash; Powered by <a href="https://github.com/hexgrad/kokoro" target="_blank">Kokoro</a> (or any service exposing an OpenAI-compatible <code>/v1/audio/speech</code> endpoint)</li>
                     <li><strong>STT</strong> &mdash; Powered by <a href="https://github.com/guillaumekln/faster-whisper" target="_blank">faster-whisper</a> / <a href="https://github.com/speaches-ai/speaches" target="_blank">Speaches</a> (or any service exposing an OpenAI-compatible <code>/v1/audio/transcriptions</code> endpoint)</li>
                     <li>Both endpoints require API key authentication (same keys used for chat/completions)</li>
-                    <li>Each request is logged with its own modality (<code>tts</code> or <code>stt</code>) and a configurable token cost is deducted from the user's quota</li>
-                    <li>The built-in Chat UI integrates both features: <strong>Read Aloud</strong> buttons on assistant messages (TTS) and a <strong>microphone button</strong> for voice input (STT)</li>
+                    <li>Each request is logged with its own modality (<code>tts</code> or <code>stt</code>), model, server and time, and a configurable token cost is deducted from the user's quota. A failed request is free. What was said is not stored, only its size</li>
+                    <li>Requests are scheduled like chat requests. When all speech servers stay busy (30 seconds for TTS, 120 for STT) you get a <code>503</code> with <code>Retry-After</code></li>
+                    <li><code>GET /v1/models?type=tts</code> and <code>?type=stt</code> list the models</li>
+                    <li>The built-in Chat UI integrates both features: <strong>Read Aloud</strong> buttons on assistant messages (TTS) and a <strong>microphone button</strong> for voice input (STT). These are recorded, but do not count toward limits or quota</li>
                 </ul>
 
                 <h3>API Endpoints</h3>
@@ -3275,7 +3282,7 @@ response.stream_to_file("output.mp3")</code></pre>
 
                 <h4>Speech-to-Text &mdash; <code>POST /v1/audio/transcriptions</code></h4>
                 <p>Transcribes an audio file to text.</p>
-                <p><strong>Long-audio constraints.</strong> The upstream proxy timeout on this endpoint is <strong>600 seconds</strong> (hardcoded in <code>voice_api.py</code>; the chat UI's own microphone proxy uses a shorter 120-second timeout). Upload size is bounded by the gateway's <code>client_max_body_size</code> (<code>50m</code> as shipped) &mdash; a one-hour MP3 at 128&nbsp;kbps is roughly 57&nbsp;MB and will be rejected with a <code>413</code> before it reaches the app. The whole file is buffered in memory before forwarding, there is no server-side segmentation (one file = one upstream request), and the quota cost is flat regardless of duration. For long recordings, split the audio client-side and submit each segment separately.</p>
+                <p><strong>Long-audio constraints.</strong> The upstream proxy timeout on this endpoint is <strong>600 seconds</strong> (set in <code>voice_api.py</code>; the chat UI's own microphone proxy uses a shorter 120-second timeout). Upload size is bounded by the gateway's <code>client_max_body_size</code> (<code>50m</code> as shipped) &mdash; a one-hour MP3 at 128&nbsp;kbps is roughly 57&nbsp;MB and will be rejected with a <code>413</code> before it reaches the app. The whole file is buffered in memory before forwarding, there is no server-side segmentation (one file = one upstream request), and the quota cost is flat regardless of duration. For long recordings, split the audio client-side and submit each segment separately.</p>
 
                 <p><strong>Request (multipart form):</strong></p>
                 <table class="table table-bordered table-sm">
@@ -3460,7 +3467,7 @@ Hello from MindRouter!</code></pre>
                         <tr><th>Setting</th><th>Config Key</th><th>Default</th><th>Description</th></tr>
                     </thead>
                     <tbody>
-                        <tr><td>Service URL</td><td><code>voice.tts_url</code></td><td><em>none</em></td><td>Base URL of the TTS service (e.g., <code>http://kokoro:8880</code>)</td></tr>
+                        <tr><td>Service URL</td><td><code>voice.tts_url</code></td><td><em>none</em></td><td>Base URL of the TTS service (e.g., <code>http://kokoro:8880</code>), used when no registered TTS server is available</td></tr>
                         <tr><td>API Key</td><td><code>voice.tts_api_key</code></td><td><em>none</em></td><td>Bearer token for the upstream TTS service (if required)</td></tr>
                         <tr><td>Available Voices</td><td><code>voice_api.tts_voices</code></td><td><code>af_heart, af_bella, am_adam, am_michael</code></td><td>Newline-separated list of voice IDs users can select</td></tr>
                         <tr><td>Default Voice</td><td><code>voice_api.default_voice</code></td><td><code>"af_heart"</code></td><td>Voice assigned to new users who haven't chosen one</td></tr>
@@ -3473,7 +3480,7 @@ Hello from MindRouter!</code></pre>
                         <tr><th>Setting</th><th>Config Key</th><th>Default</th><th>Description</th></tr>
                     </thead>
                     <tbody>
-                        <tr><td>Service URL</td><td><code>voice.stt_url</code></td><td><em>none</em></td><td>Base URL of the STT service (e.g., <code>http://whisper:8000</code>)</td></tr>
+                        <tr><td>Service URL</td><td><code>voice.stt_url</code></td><td><em>none</em></td><td>Base URL of the STT service (e.g., <code>http://whisper:8000</code>), used when no registered STT server is available</td></tr>
                         <tr><td>API Key</td><td><code>voice.stt_api_key</code></td><td><em>none</em></td><td>Bearer token for the upstream STT service (if required)</td></tr>
                         <tr><td>Default Model</td><td><code>voice.stt_model</code></td><td><code>"whisper-large-v3-turbo"</code></td><td>Whisper model passed to the upstream service</td></tr>
                     </tbody>
@@ -3508,14 +3515,15 @@ Hello from MindRouter!</code></pre>
                         <tr><th>HTTP Status</th><th>Condition</th></tr>
                     </thead>
                     <tbody>
-                        <tr><td><code>400</code></td><td>Empty or blank input text (TTS)</td></tr>
-                        <tr><td><code>404</code></td><td>TTS or STT is not enabled by the admin</td></tr>
+                        <tr><td><code>400</code></td><td>Empty or blank input text (TTS); empty or unreadable audio, or an unknown model (STT)</td></tr>
+                        <tr><td><code>404</code></td><td>TTS or STT is not enabled by the admin, or no TTS server has the model</td></tr>
                         <tr><td><code>429</code></td><td>User's token quota exceeded or RPM rate limit hit</td></tr>
-                        <tr><td><code>500</code></td><td>TTS/STT service URL not configured</td></tr>
-                        <tr><td><code>502</code></td><td>Upstream TTS/STT service returned an error, timed out, or is unreachable</td></tr>
+                        <tr><td><code>500</code></td><td>No TTS/STT server is configured</td></tr>
+                        <tr><td><code>502</code></td><td>The TTS/STT servers returned an error, timed out, or are unreachable</td></tr>
+                        <tr><td><code>503</code></td><td>All TTS/STT servers stayed busy (30 seconds for TTS, 120 for STT) or are down; see <code>Retry-After</code></td></tr>
                     </tbody>
                 </table>
-                <p>Failed requests are recorded with the error message but do not deduct tokens from the user's quota.</p>
+                <p>Requests that fail once accepted are recorded with the error message but do not deduct tokens from the user's quota. Requests refused at once (400, 404, 429, 500, or 503 because no server is up) are not recorded.</p>
             </section>
 
             <hr>
@@ -4028,7 +4036,7 @@ Hello from MindRouter!</code></pre>
                         <tr><td><code>MAX_REQUEST_SIZE</code></td><td>int</td><td><code>52428800</code></td><td><strong>Inert.</strong> Defined in <code>settings.py</code> but nothing in the application reads it, so the app enforces no global body limit. The effective limit is the reverse proxy's <code>client_max_body_size</code> (<code>50m</code> in <code>nginx/nginx.conf</code>); raise that, not this.</td></tr>
                         <tr><td><code>BACKEND_REQUEST_TIMEOUT</code></td><td>int</td><td><code>300</code></td><td>Total request timeout (seconds)</td></tr>
                         <tr><td><code>BACKEND_REQUEST_TIMEOUT_PER_ATTEMPT</code></td><td>int</td><td><code>180</code></td><td>Per-attempt timeout (seconds, high for large model prefills). For a streamed response this bounds the wait for the first byte only</td></tr>
-                        <tr><td><code>BACKEND_STREAM_IDLE_TIMEOUT</code></td><td>int</td><td><code>600</code></td><td>How long a stream may stay silent after it has started (seconds). Keep it below the front proxy's <code>proxy_read_timeout</code> (720 s)</td></tr>
+                        <tr><td><code>BACKEND_STREAM_IDLE_TIMEOUT</code></td><td>int</td><td><code>600</code></td><td>How long a stream may stay silent after it has started (seconds). Keep it below the front proxy's <code>proxy_read_timeout</code> (780 s)</td></tr>
                         <tr><td><code>BACKEND_RETRY_MAX_ATTEMPTS</code></td><td>int</td><td><code>3</code></td><td>Max total retry attempts</td></tr>
                         <tr><td><code>STRUCTURED_OUTPUT_RETRY_ON_INVALID</code></td><td>bool</td><td><code>true</code></td><td>Retry on invalid structured output</td></tr>
                     </tbody>

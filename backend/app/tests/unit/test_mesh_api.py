@@ -52,7 +52,7 @@ class _Status:
 
 _models = MagicMock()
 _models.BackendEngine = SimpleNamespace(MESH="mesh", VIDEO="video")
-_models.Modality = SimpleNamespace(MESH_GENERATION="mesh_generation")
+_models.Modality = SimpleNamespace(MESH_GENERATION="mesh_generation", CHAT=SimpleNamespace(value="chat"))
 _models.MeshJobStatus = _Status
 _models.MeshJob = MagicMock
 _models.ApiKey = MagicMock
@@ -144,8 +144,9 @@ def env(monkeypatch, tmp_path):
 
     reg = MagicMock()
     reg.resolve_alias = MagicMock(side_effect=lambda m: ({"default-mesh": MODEL}.get(m, m), None))
-    reg.model_exists = AsyncMock(side_effect=lambda m: m in (MODEL, "some/llm"))
+    reg.model_exists = AsyncMock(side_effect=lambda m, kind=None: (m, kind) == (MODEL, "mesh_generation"))
     reg.model_is_configured = AsyncMock(return_value=False)
+    reg.model_kind = AsyncMock(side_effect=lambda m: _models.Modality.CHAT if m == "some/llm" else None)
     reg.get_all_backends = AsyncMock(return_value=[SimpleNamespace(id=1, engine="mesh"), SimpleNamespace(id=2, engine="vllm")])
     reg.get_backend_models = AsyncMock(side_effect=lambda bid: [SimpleNamespace(name=MODEL)] if bid == 1 else [SimpleNamespace(name="some/llm")])
     monkeypatch.setattr(api, "get_registry", lambda: reg)
@@ -471,7 +472,7 @@ HUNYUAN = "tencent/hunyuan3d-2.1"
 
 
 def _serve(env, name):
-    env.registry.model_exists = AsyncMock(side_effect=lambda m: m == name)
+    env.registry.model_exists = AsyncMock(side_effect=lambda m, kind=None: m == name)
     env.registry.get_backend_models = AsyncMock(
         side_effect=lambda bid: [SimpleNamespace(name=name)] if bid == 1 else [])
 

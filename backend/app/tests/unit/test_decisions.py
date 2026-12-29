@@ -1228,6 +1228,13 @@ class TestRoute:
         crud.incr_quota_redis.assert_awaited_once_with(1, 57)
         db.commit.assert_awaited()
 
+    async def test_it_is_recorded_as_a_decision_and_counted_in_the_live_total(self, monkeypatch):
+        total = AsyncMock()
+        monkeypatch.setattr(api.redis_client, "incr_cluster_tokens", total)
+        crud = (await _call(_BODY))[2]
+        assert crud.create_request.call_args.kwargs["modality"].value == "decision"
+        total.assert_awaited_once_with(120, 1, 121)      # what was processed, as the row says
+
     async def test_the_audit_row_keeps_the_request_and_its_shape(self):
         result, _, crud, _, db, _ = await _call(_BODY)
         kw = crud.create_request.call_args.kwargs

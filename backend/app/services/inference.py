@@ -2261,13 +2261,11 @@ class InferenceService:
                 job.model, modality
             )
             if not backends:
-                backends = await self._registry.get_healthy_backends()
-            if not backends:
                 self._scheduler.unregister_waiter(job)
                 await self._scheduler.cancel_job(job.request_id)
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="No healthy backends available",
+                    detail=f"No healthy backend is serving '{job.model}' any more",
                 )
 
             # Filter out circuit-broken backends

@@ -62,6 +62,7 @@ class FakeRedis:
                 pass
 
             async def execute(self):
+                await asyncio.sleep(0)      # other requests run while Redis answers
                 out = []
                 for key in ops:
                     redis.store[key] = int(redis.store.get(key, 0)) + 1
@@ -392,6 +393,27 @@ class TestFleetWide:
         claim = await _dispatch(worker_b, rows, request="b2").claim(2)
         assert claim.replica.backend_id == 21
 
+    async def test_requests_at_the_same_moment_do_not_all_take_the_same_place(self, monkeypatch):
+        """Also when a place frees and everyone who waits looks at once. Each
+        read the count before the first had been added to it."""
+        monkeypatch.setattr(rc, "_redis", FakeRedis())
+        monkeypatch.setattr(rc, "_available", True)
+        sched, rows = SchedulerPolicy(), [_backend(21, max_concurrent=2)]
+        now, most = 0, 0
+
+        async def one(i):
+            nonlocal now, most
+            d = _dispatch(sched, rows, user_id=i, request=f"r{i}")
+            claim = await d.claim(10)
+            now += 1
+            most = max(most, now)
+            await asyncio.sleep(0.02)
+            now -= 1
+            await d.succeeded(claim, 1)
+
+        await asyncio.gather(*[one(i) for i in range(1, 9)])
+        assert most == 2 and _depth(sched, 21) == 0
+
 
 # --------------------------------------------------------------------------
 # run_on_replicas: failover and exactly-once release
@@ -415,6 +437,22 @@ class TestRunOnReplicas:
         assert claim.replica.backend_id == calls[1] and d.tried == {calls[0]}
         assert _depth(sched, 21) == _depth(sched, 82) == 0
         assert sched.router.fair_share._user_states[1].recent_tokens == 40
+
+    async def test_with_hold_the_caller_gives_the_slot_back(self):
+        """Audio is still being sent when the call returns."""
+        sched = SchedulerPolicy()
+        d = _dispatch(sched, [_backend(21), _backend(82)])
+        calls = []
+
+        async def call(replica):
+            calls.append(replica.backend_id)
+            if len(calls) == 1:
+                raise _Down(502)
+
+        _, claim = await ud.run_on_replicas(d, call, max_wait=1, failover=_failover, tokens=lambda a: 40, hold=True)
+        assert (_depth(sched, calls[0]), _depth(sched, calls[1])) == (0, 1)      # a failed one is given back at once
+        await d.succeeded(claim, 40)
+        assert _depth(sched, calls[1]) == 0 and sched.router.fair_share._user_states[1].recent_tokens == 40
 
     async def test_when_every_copy_fails_the_last_error_is_raised(self):
         sched = SchedulerPolicy()

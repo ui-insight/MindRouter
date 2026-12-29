@@ -47,6 +47,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.api.auth import authenticate_request
 from backend.app.api.model_availability import AVAILABLE, model_availability, openai_error
 from backend.app.api.voice_api import _check_quota
+from backend.app.core import redis_client
+from backend.app.core.client_ip import get_client_ip
 from backend.app.core.limit_errors import LimitExceeded
 from backend.app.core.rpm_limits import enforce_model_rpm
 from backend.app.core.scheduler.queue import JobModality
@@ -373,7 +375,7 @@ async def systemone(
             api_key_id=api_key.id,
             endpoint=endpoint,
             model=model,
-            modality=Modality.CHAT,
+            modality=Modality.DECISION,
             # The request itself, when the audit policy keeps requests; the
             # parameters below are its shape.
             messages=await audit_record.get(),
@@ -389,7 +391,7 @@ async def systemone(
                 **dlp_params,
                 **({"fallback_from": fallback["requested"], "fallback_reason": fallback["reason"]} if fallback else {}),
             },
-            client_ip=request.client.host if request.client else None,
+            client_ip=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
         )
 
@@ -559,6 +561,7 @@ async def systemone(
     except Exception:
         # The durable quota row is already committed; the Redis counter is a cache of it.
         logger.warning("decision_quota_redis_failed", user_id=user.id)
+    await redis_client.incr_cluster_tokens(counts["prompt"], counts["scoring"], counts["prompt"] + counts["scoring"])
     # The DLP alert path gets the original text in memory (values, not JSON keys).
     if dlp_on:
         await systemone_dlp.queue_alert(db, db_request.id, dlp_text)
@@ -653,8 +656,8 @@ async def _record_dlp_block(db, user, api_key, request, endpoint, model, block, 
     try:
         db_request = await crud.create_request(
             db=db, user_id=user.id, api_key_id=api_key.id, endpoint=endpoint, model=model,
-            modality=Modality.CHAT, parameters=parameters, messages=messages,
-            client_ip=request.client.host if request.client else None,
+            modality=Modality.DECISION, parameters=parameters, messages=messages,
+            client_ip=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
         )
         await crud.update_request_failed(

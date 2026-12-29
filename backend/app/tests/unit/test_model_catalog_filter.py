@@ -29,19 +29,13 @@ tried to talk to them. Those surfaces now filter too (`is_catalog_model` for
 browse pages, the narrower `is_chat_model` for pickers whose purpose is
 starting a conversation), guarded by TestDashboardSurfacesApplyTheFilter.
 
-Image, video and speech each have their own discovery endpoint instead:
-`/v1/images/models`, `/videos/models`, `/v1/audio/voices`.
-
-Source/behaviour split: `is_catalog_model`/`is_chat_model` are pure and
-imported directly; the endpoints are checked structurally because importing
-them pulls the DB chain (see MEMORY.md "Import Chain Gotcha").
+Since 2.9.139 `/v1/models?type=all` lists the others too, and every entry says
+its type (test_model_types.py). The default list is unchanged.
 """
 
 import ast
-import importlib.util
 import io
 import re
-import sys
 import tokenize
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -52,63 +46,11 @@ _APP = Path(__file__).resolve().parents[2]
 _DASHBOARD = _APP / "dashboard"
 
 
-def _load_models_api():
-    """Direct-load models_api for its pure helper, stubbing the heavy imports."""
-    saved = {k: sys.modules.get(k) for k in (
-        "backend", "backend.app", "backend.app.api", "backend.app.api.auth",
-        "backend.app.core", "backend.app.core.canonical_schemas",
-        "backend.app.core.telemetry", "backend.app.core.telemetry.registry",
-        "backend.app.db", "backend.app.db.models", "backend.app.db.session",
-    )}
-
-    class _Modality:
-        CHAT = "chat"
-        COMPLETION = "completion"
-        MULTIMODAL = "multimodal"
-        EMBEDDING = "embedding"
-        RERANKING = "reranking"
-        IMAGE_GENERATION = "image_generation"
-        VIDEO_GENERATION = "video_generation"
-        TTS = "tts"
-        STT = "stt"
-
-    for name in ("backend", "backend.app", "backend.app.api", "backend.app.core",
-                 "backend.app.core.telemetry", "backend.app.db"):
-        sys.modules.setdefault(name, MagicMock())
-    sys.modules["backend.app.api.auth"] = MagicMock()
-    # FastAPI validates the response_model annotation when @router.get runs,
-    # so CanonicalModelList must be the real pydantic class, not a MagicMock.
-    _cs_spec = importlib.util.spec_from_file_location(
-        "backend.app.core.canonical_schemas",
-        _APP / "core" / "canonical_schemas.py", submodule_search_locations=[],
-    )
-    _cs = importlib.util.module_from_spec(_cs_spec)
-    _cs_spec.loader.exec_module(_cs)
-    sys.modules["backend.app.core.canonical_schemas"] = _cs
-    sys.modules["backend.app.core.telemetry.registry"] = MagicMock()
-    sys.modules["backend.app.db.session"] = MagicMock()
-    sys.modules["backend.app.db.models"] = MagicMock(
-        Modality=_Modality, ApiKey=MagicMock(), User=MagicMock()
-    )
-    try:
-        spec = importlib.util.spec_from_file_location(
-            "models_api_under_test", _APP / "api" / "models_api.py",
-            submodule_search_locations=[],
-        )
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod, _Modality
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                sys.modules.pop(k, None)
-            else:
-                sys.modules[k] = v
-
-
 @pytest.fixture(scope="module")
 def api():
-    return _load_models_api()
+    from backend.app.api import models_api
+    from backend.app.db.models import Modality
+    return models_api, Modality
 
 
 def _model(modality):
@@ -328,8 +270,12 @@ class TestEveryCatalogAppliesTheFilter:
     models reappear on that surface only — a drift that is easy to miss."""
 
     def test_v1_models_filters(self):
-        src = (_APP / "api" / "models_api.py").read_text()
-        assert "if not is_catalog_model(model):" in src
+        """By type, which must mean the same as is_catalog_model."""
+        from backend.app.api import models_api
+        from backend.app.db.models import Modality
+        for modality in (None, *Modality):
+            model = _model(modality)
+            assert (models_api.model_type(model) in models_api.TEXT_TYPES) == models_api.is_catalog_model(model), modality
 
     def test_api_tags_filters(self):
         src = (_APP / "api" / "ollama_api.py").read_text()

@@ -27,6 +27,7 @@ from sqlalchemy.orm import selectinload
 
 from backend.app.db.models import (
     MODELLESS_ENGINES,
+    SERVICE_MODALITIES,
     AdminAuditLog,
     ApiKey,
     App,
@@ -1664,6 +1665,15 @@ async def get_extract_servers(db: AsyncSession) -> list:
     return [(row[0], row[1], row[2]) for row in result.all()]
 
 
+async def get_servers_with_models(db: AsyncSession, engine: BackendEngine) -> list:
+    """(id, url, status, model names) of every backend with this engine, for
+    speech requests, which look for a server that has their model."""
+    result = await db.execute(
+        select(Backend).where(Backend.engine == engine).order_by(Backend.id).options(selectinload(Backend.models))
+    )
+    return [(b.id, b.url, b.status, [m.name for m in b.models]) for b in result.scalars().all()]
+
+
 async def create_backend(
     db: AsyncSession,
     name: str,
@@ -1932,12 +1942,32 @@ async def get_models_for_backend(db: AsyncSession, backend_id: int) -> List[Mode
     return list(result.scalars().all())
 
 
+def _of_kind(modality: Optional[Modality]):
+    """Condition on Model: this modality, or with None any model a text request
+    can use. Without it a chat request naming a speech or image model would be
+    routed to that server. An unknown modality counts as text."""
+    if modality is not None:
+        return Model.modality == modality
+    return or_(Model.modality.is_(None), Model.modality.notin_(SERVICE_MODALITIES))
+
+
+async def get_model_kind(db: AsyncSession, model_name: str) -> Optional[Modality]:
+    """The modality of a model by name, whatever its backends' health."""
+    result = await db.execute(
+        select(Model.modality)
+        .join(Backend, Model.backend_id == Backend.id)
+        .where(and_(Model.name == model_name, Backend.engine.notin_(MODELLESS_ENGINES)))
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
 async def get_backends_with_model(
     db: AsyncSession,
     model_name: str,
     modality: Optional[Modality] = None,
 ) -> List[Backend]:
-    """Get backends that have a specific model."""
+    """Get backends that have a specific model (of this kind, see _of_kind)."""
     query = (
         select(Backend)
         .join(Model)
@@ -1948,11 +1978,10 @@ async def get_backends_with_model(
                 # Model-less engines (DLP, decision servers) serve no chat inference and
                 # must never be routable, even if a stale Model row survives an engine change.
                 Backend.engine.notin_(MODELLESS_ENGINES),
+                _of_kind(modality),
             )
         )
     )
-    if modality:
-        query = query.where(Model.modality == modality)
     result = await db.execute(query.options(selectinload(Backend.models)))
     return list(result.scalars().all())
 
@@ -1969,16 +1998,14 @@ async def get_model_backend_statuses(
     a model whose backends may come back (wait briefly) from one an admin
     took out of service (answer at once).
     """
-    conditions = [
-        Model.name == model_name,
-        Backend.engine.notin_(MODELLESS_ENGINES),
-    ]
-    if modality:
-        conditions.append(Model.modality == modality)
     result = await db.execute(
         select(Backend.status)
         .join(Model, Model.backend_id == Backend.id)
-        .where(and_(*conditions))
+        .where(and_(
+            Model.name == model_name,
+            Backend.engine.notin_(MODELLESS_ENGINES),
+            _of_kind(modality),
+        ))
         .distinct()
     )
     return {status for (status,) in result.all()}
@@ -2051,8 +2078,9 @@ async def get_mesh_model_backends(db: AsyncSession) -> Dict[str, List[int]]:
     return out
 
 
-async def model_is_configured(db: AsyncSession, model_name: str) -> bool:
-    """Is this model known to the fleet at all, regardless of backend health?
+async def model_is_configured(db: AsyncSession, model_name: str, modality: Optional[Modality] = None) -> bool:
+    """Is this model (of this kind, see _of_kind) known to the fleet at all,
+    regardless of backend health?
 
     ``get_backends_with_model`` filters on ``BackendStatus.HEALTHY``, so it
     answers "can I route to this right now" — not "does this model exist".
@@ -2069,6 +2097,7 @@ async def model_is_configured(db: AsyncSession, model_name: str) -> bool:
                 # Mirror the routable-model filter: model-less engines serve no
                 # inference, so a stale Model row there is not "configured".
                 Backend.engine.notin_(MODELLESS_ENGINES),
+                _of_kind(modality),
             )
         )
         .limit(1)
@@ -4446,12 +4475,13 @@ async def get_top_active_users(
     )
     users_by_id = {u.id: u for u in user_result.scalars().all()}
 
-    # Top model per user in the window
+    # Top model per user in the window, by tokens like the table itself: read-aloud
+    # on the chat page is one request per sentence, and free.
     model_stmt = (
         select(
             Request.user_id,
             Request.model,
-            func.count(Request.id).label("cnt"),
+            func.coalesce(func.sum(Request.total_tokens), 0).label("cnt"),
         )
         .where(
             and_(

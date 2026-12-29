@@ -3,8 +3,8 @@
 # mindrouter - LLM Inference Translator and Load Balancer
 #
 # upstream_dispatch.py: fair-share scheduling, replica choice
-#     and failover for model-less System One servers (Clef,
-#     Laya, Clairic) through the same scheduler LLMs use
+#     and failover for System One servers (Clef, Laya,
+#     Clairic) and speech servers through the scheduler LLMs use
 #
 # Luke Sheneman
 # Research Computing and Data Services (RCDS)
@@ -14,7 +14,7 @@
 #
 ############################################################
 
-"""Scheduling for decision and extraction servers.
+"""Scheduling for decision, extraction and speech servers.
 
 A decision server (engine ``decision``: Clef, Laya) or an extraction server
 (engine ``extract``: Clairic) has no model rows, so the chat path's
@@ -37,6 +37,9 @@ replicas:
   highest-priority waiter first, up to ``max_wait``;
 * a replica that fails is excluded and the next ``claim`` picks another.
 
+Speech servers do have model rows; ``services/speech.py`` picks the replicas
+that list the requested model.
+
 The caller owns the HTTP call and its error mapping; it reports how the call
 went with ``succeeded`` or ``failed``, exactly once per claim, shielded from its
 own cancellation so a release always finishes. Circuit-breaker
@@ -54,6 +57,7 @@ import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Iterable, Optional
+from weakref import WeakKeyDictionary
 
 from backend.app.core.scheduler.queue import Job, JobModality
 from backend.app.logging_config import get_logger
@@ -231,6 +235,9 @@ async def _user_weight(user: Any) -> tuple[str, float]:
     return role_value, weight
 
 
+_claims: "WeakKeyDictionary[Any, asyncio.Lock]" = WeakKeyDictionary()       # by scheduler
+
+
 class UpstreamDispatch:
     """One request's way through the scheduler to one upstream model's replicas."""
 
@@ -357,10 +364,7 @@ class UpstreamDispatch:
         try:
             while True:
                 utilisation, latencies = await self._telemetry()
-                routing = asyncio.ensure_future(scheduler.route_job(
-                    self.job, rows, self._slot_models(rows), utilisation,
-                    exclude_backend_ids=set(self._tried), latency_emas=latencies,
-                ))
+                routing = asyncio.ensure_future(self._route(rows, utilisation, latencies))
                 try:
                     decision = await asyncio.shield(routing)
                 except asyncio.CancelledError:
@@ -402,6 +406,17 @@ class UpstreamDispatch:
         finally:
             if waiting:
                 scheduler.unregister_waiter(self.job)
+
+    async def _route(self, rows: list, utilisation: dict, latencies: dict):
+        """One routing decision at a time in this worker, so that each sees the
+        slots the ones before it took: the shared count is updated only after
+        the decision. Another worker's claim is seen within 0.25 s."""
+        scheduler = self._sched()
+        async with _claims.setdefault(scheduler, asyncio.Lock()):
+            return await scheduler.route_job(
+                self.job, rows, self._slot_models(rows), utilisation,
+                exclude_backend_ids=set(self._tried), latency_emas=latencies,
+            )
 
     async def _undo(self, routing: "asyncio.Future") -> None:
         """Let a routing decision nobody waits for finish, and give back the
@@ -467,6 +482,7 @@ async def run_on_replicas(
     failover: Callable[[BaseException], bool],
     tokens: Callable[[Any], int],
     on_claimed: Optional[Callable[[Claim], Awaitable[None]]] = None,
+    hold: bool = False,
 ) -> tuple[Any, Claim]:
     """Run ``call`` on the best free replica and return (its result, the claim).
 
@@ -477,7 +493,10 @@ async def run_on_replicas(
     ``max_wait`` bounds the time spent waiting for free replicas over all
     claims; NoReplica or ReplicasBusy from the first claim are raised as is.
     ``tokens(result)`` is what the caller's fair share is charged.
-    ``on_claimed`` runs once a slot is held (e.g. to mark the audit row started)."""
+    ``on_claimed`` runs once a slot is held (e.g. to mark the audit row started).
+    ``hold``: the answer is still coming when ``call`` returns (audio), so the
+    slot is kept and the caller releases the claim with ``dispatch.succeeded``
+    or ``dispatch.failed``."""
     deadline = time.monotonic() + max(0.0, float(max_wait))
     last: Optional[BaseException] = None
     while True:
@@ -506,5 +525,6 @@ async def run_on_replicas(
             # Cancelled (the client left, or shutdown): the slot must still come back.
             await asyncio.shield(dispatch.failed(claim))
             raise
-        await asyncio.shield(dispatch.succeeded(claim, tokens(result)))
+        if not hold:
+            await asyncio.shield(dispatch.succeeded(claim, tokens(result)))
         return result, claim

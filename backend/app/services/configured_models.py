@@ -20,7 +20,7 @@ are named in ``decisions.upstreams`` and ``extract.upstreams``. A speech server
 can be set by its URL alone, and then nobody asks it for its models either.
 
 Admin > Models lists these next to the others, so that they can be given a
-requests-per-minute limit like any model. Limits are kept and enforced by name
+requests-per-minute limit like any model, and so does /v1/models?type=all. Limits are kept and enforced by name
 (core/rpm_limits.py), so nothing else is needed for that.
 """
 
@@ -53,6 +53,7 @@ class ConfiguredModel:
     name: str
     engine: str  # BackendEngine value: decision, extract, tts or stt
     servers: tuple[ConfiguredServer, ...]
+    images: bool = False  # it reads images too
 
 
 async def get_configured_models(
@@ -65,11 +66,11 @@ async def get_configured_models(
     seen = {name.casefold() for name in reported}
     models: dict[str, ConfiguredModel] = {}
 
-    def add(name: str, engine: BackendEngine, servers: Iterable[ConfiguredServer]) -> None:
+    def add(name: str, engine: BackendEngine, servers: Iterable[ConfiguredServer], images: bool = False) -> None:
         servers = tuple(servers)
         if name and servers and name.casefold() not in seen:
             seen.add(name.casefold())
-            models[name] = ConfiguredModel(name, engine.value, servers)
+            models[name] = ConfiguredModel(name, engine.value, servers, images)
 
     # Only the servers are read, by parsers that skip bad entries: a mistake in
     # another of these settings must not take the models page down.
@@ -81,13 +82,13 @@ async def get_configured_models(
         for name, upstream in parse(await crud.get_config_json(db, key, {})).items():
             add(name, engine, (
                 ConfiguredServer(url, registered.get(normalize_server_url(url))) for url, _key in upstream.servers
-            ))
+            ), upstream.images)
 
     for engine, url_key in ((BackendEngine.TTS, "voice.tts_url"), (BackendEngine.STT, "voice.stt_url")):
         servers = [ConfiguredServer(b.url, b) for b in backends if b.engine == engine]
         url = await crud.get_config_json(db, url_key, None)
-        if not servers and url:
-            servers = [ConfiguredServer(str(url))]
+        if url and normalize_server_url(str(url)) not in {normalize_server_url(s.url) for s in servers}:
+            servers.append(ConfiguredServer(str(url)))
         if engine == BackendEngine.TTS:
             names = TTS_NAMES
         else:

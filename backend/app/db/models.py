@@ -101,6 +101,23 @@ class BackendEngine(str, PyEnum):
 # only, never routable and never in the model catalog.
 MODELLESS_ENGINES = (BackendEngine.DLP, BackendEngine.DECISION, BackendEngine.MATTING, BackendEngine.EXTRACT)
 
+# What Admin > Backends calls each engine. Its two forms list all of them:
+# saving a backend whose engine is missing from the edit form would turn it into
+# the form's first one and drop its models.
+ENGINE_LABELS = {
+    BackendEngine.OLLAMA: "Ollama",
+    BackendEngine.VLLM: "vLLM",
+    BackendEngine.TTS: "Text to speech",
+    BackendEngine.STT: "Speech to text",
+    BackendEngine.DIFFUSION: "Image generation",
+    BackendEngine.VIDEO: "Video generation",
+    BackendEngine.MESH: "3D model generation",
+    BackendEngine.MATTING: "Matting server (transparent backgrounds)",
+    BackendEngine.DECISION: "Decision server (System One)",
+    BackendEngine.EXTRACT: "Extraction server (System One: Extract)",
+    BackendEngine.DLP: "DLP (GLiNER)",
+}
+
 
 class BackendStatus(str, PyEnum):
     """Backend health status."""
@@ -153,6 +170,18 @@ class Modality(str, PyEnum):
     IMAGE_GENERATION = "image_generation"
     VIDEO_GENERATION = "video_generation"
     MESH_GENERATION = "mesh_generation"
+    # Migration 099. Requests only: decision and extraction servers have no
+    # rows in ``models`` (MODELLESS_ENGINES).
+    DECISION = "decision"
+    EXTRACT = "extract"
+
+
+# Kinds of model that only their own endpoint can use. A text request (chat,
+# completion, embedding, rerank, tokenize, OCR) naming one is refused.
+SERVICE_MODALITIES = (
+    Modality.TTS, Modality.STT, Modality.IMAGE_GENERATION, Modality.VIDEO_GENERATION, Modality.MESH_GENERATION,
+    Modality.DECISION, Modality.EXTRACT,
+)
 
 
 # --- Image-to-mesh enums (see docs/mesh-api.md) ----------------------------

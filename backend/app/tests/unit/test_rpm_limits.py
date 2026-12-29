@@ -1176,8 +1176,6 @@ def test_every_admission_check_passes_the_model():
                 model = next((k.value for k in node.keywords if k.arg == "model"), None)
                 if model is None:
                     missing.append((path.name, name))
-                elif path.name == "voice_api.py":  # it does not resolve aliases for routing
-                    assert ast.unparse(model).startswith("real_model_name("), ast.unparse(model)
             elif name == "enforce_rpm":
                 enforced.append((path.name, len(node.args)))
     # Exact, so that a check lost in a merge is noticed. Some endpoints, such as

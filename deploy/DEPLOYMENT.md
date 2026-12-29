@@ -605,7 +605,7 @@ Key nginx parameters in the production config that operators may need to adjust:
 | `proxy_send_timeout` | `780s` | Timeout for sending data to the proxied server |
 | `proxy_connect_timeout` | `60s` | Timeout for establishing a connection to the backend |
 
-The shipped `780s` read/send timeouts cover the app's worst case: a wait for a free backend (`BACKEND_REQUEST_TIMEOUT` / 2, 150s by default) plus either `BACKEND_RETRY_MAX_ATTEMPTS` (default 3) attempts of `BACKEND_REQUEST_TIMEOUT_PER_ATTEMPT` (default 180s), or one image job of `BACKEND_IMAGE_REQUEST_TIMEOUT` (default 600s). If you raise those settings, raise `proxy_read_timeout` to stay ahead of them; otherwise nginx cuts the connection before the backend answers.
+The shipped `780s` read/send timeouts cover the app's worst case: a wait for a free backend (`BACKEND_REQUEST_TIMEOUT` / 2, 150s by default) plus either `BACKEND_RETRY_MAX_ATTEMPTS` (default 3) attempts of `BACKEND_REQUEST_TIMEOUT_PER_ATTEMPT` (default 180s), or one image job of `BACKEND_IMAGE_REQUEST_TIMEOUT` (default 600s). A transcription can wait 120s and then take 600s. If you raise those settings, raise `proxy_read_timeout` to stay ahead of them; otherwise nginx cuts the connection before the backend answers.
 
 After editing `nginx/nginx.conf`, apply it with `docker compose -f docker-compose.prod.yml exec nginx nginx -s reload`.
 
@@ -694,9 +694,9 @@ docker compose -f docker-compose.prod.yml ps
 
 The schema command exits with status 0 when the database matches the new image, 1 when migrations are still pending (or there is no schema), 5 when a newer release migrated the database, and 6 when it cannot reach the database. The app runs the same check at startup and logs `schema_current`, or an error (`schema_behind`, `schema_missing`, `schema_ahead`) that names the revisions and the fix; `/readyz` reports it as `"schema": false`.
 
-Read the release notes before upgrading, and see [Upgrading an install from before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
+Read the release notes before upgrading, and see [Upgrading an install from before 2.9.139](#upgrading-an-install-from-before-29139), [before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
 
-Going back to a version before 2.9.138 needs a step first: see [Upgrading an install from before 2.9.138](#upgrading-an-install-from-before-29138).
+Going back to a version before 2.9.139 needs a step first: see [Upgrading an install from before 2.9.139](#upgrading-an-install-from-before-29139), or [before 2.9.138](#upgrading-an-install-from-before-29138) when going back that far.
 
 To roll back, check out the previous commit and run the previous image: `git checkout "$(cat ../mindrouter-rollback-commit)"`, `docker tag mindrouter-app:rollback <project>-app` (the image name `docker compose -f docker-compose.prod.yml images app` shows), then `docker compose -f docker-compose.prod.yml up -d`. A rollback does not undo migrations; if the new release changed the schema in a way the old code cannot use, restore the backup from step 4.
 
@@ -782,6 +782,25 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 ```
 
 **Going back.** MariaDB cannot run an upgraded data directory on an older version, so going back means restoring the backup from step 1 into an empty data directory. Leave the upgraded one where it is: set `MARIADB_IMAGE_TAG` to the old version and `MARIADB_HOST_PATH` (and `ARCHIVE_DB_HOST_PATH`) to new, empty directories in `.env`, start the databases, restore the dumps as in Backup and Restore, then start the app.
+
+## Upgrading an install from before 2.9.139
+
+[Update Application](#update-application) works unchanged, and the schema change takes no noticeable time. If you use speech, check three things:
+
+- **Max Concurrent of the speech servers** (Admin → Backends) now applies. Before, speech requests ignored it. Requests above it wait, and get a `503` after 30 seconds (text to speech) or 120 (speech to text). A burst at the same instant can still exceed it several times over, so leave room if a server cannot take more.
+- **Disabling every registered speech server now stops speech**, also when `voice.tts_url` or `voice.stt_url` names one of them. If the setting names a server that is not registered, speech continues there: clear the setting, or switch speech off on Admin → Chat Config.
+- **A text-to-speech request for a model no server has** now gets a `404`. Before, the name was passed on, and a server that ignores it answered. With the provider `openedai` (Admin → Chat Config), read-aloud now asks for `tts-1`, so a server must have that model.
+
+**If a speech, image or video server was saved on Admin → Backends in an earlier version**, check its engine: the form could not show these engines and saved them as Ollama.
+
+**Going back to 2.9.138 needs one more step, before the others.** Decision and extraction requests are now recorded under their own kind, which the old version cannot read: its audit pages fail. While the new image is still in place, stop the app and undo the schema change, which writes the old kind back. It reads every recorded request, so allow a few minutes:
+
+```bash
+docker compose -f docker-compose.prod.yml stop app
+docker compose -f docker-compose.prod.yml run --rm app alembic downgrade 098
+```
+
+To go back further, follow the next section instead: its command undoes this change too.
 
 ## Upgrading an install from before 2.9.138
 

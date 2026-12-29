@@ -1506,8 +1506,9 @@ class TestEngine:
         assert sorted(p.name for p in versions.glob("*_089_*.py")) == [path.name]
 
     def test_admin_can_register_and_edit_one(self):
-        html = (_APP / "dashboard" / "templates" / "admin" / "backends.html").read_text()
-        assert html.count('<option value="matting"') == 2
+        from backend.app.db.models import ENGINE_LABELS, BackendEngine
+
+        assert ENGINE_LABELS[BackendEngine.MATTING]     # both forms list these (test_model_kinds.py)
 
 
 class TestDocs:

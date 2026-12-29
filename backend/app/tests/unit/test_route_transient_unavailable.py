@@ -310,7 +310,8 @@ async def test_backend_statuses_query_mirrors_routing_without_the_health_filter(
     await crud.get_model_backend_statuses(_Db(), "bge-m3")
     with_modality, without = statements
     assert "models.modality = 'chat'" in with_modality
-    assert "modality" not in without
+    # Without a modality: any model a text request can use, never a speech or image model.
+    assert "models.modality IS NULL OR (models.modality NOT IN ('tts', 'stt', 'image_generation'" in without
     for sql in statements:
         assert "SELECT DISTINCT backends.status" in sql
         assert "backends.engine NOT IN" in sql

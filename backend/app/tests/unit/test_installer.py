@@ -1115,14 +1115,17 @@ def test_upgrade_goes_to_the_newest_release_and_keeps_settings(host):
     assert (backup_dir / "commit").read_text().strip() == host.git("rev-parse", f"v{VERSION}^{{commit}}")
 
 
-def test_going_back_past_2_9_138_points_to_the_extra_step(host):
-    """The old version reads limits that only `alembic downgrade` writes back."""
-    for version, needed in (("2.9.137", True), ("2.9.138", False), ("2.10.0", False)):
+def test_going_back_points_to_the_extra_step(host):
+    """2.9.137 reads limits, and 2.9.138 kinds of requests, that only
+    `alembic downgrade` writes back."""
+    guide = (REPO / "deploy/DEPLOYMENT.md").read_text()
+    for version, section in (("2.9.137", "2.9.138"), ("2.9.138", "2.9.139"), ("2.9.139", None), ("2.10.0", None)):
         said = _shell(host, f"rollback_note {version} /backup abc123").stdout
         assert f"To go back to {version}:" in said
-        assert ("Upgrading an install from\nbefore 2.9.138" in said) == needed, version
-        assert not needed or said.index("2.9.138") < said.index("git checkout")
-    assert "\n## Upgrading an install from before 2.9.138\n" in (REPO / "deploy/DEPLOYMENT.md").read_text()
+        assert ("Upgrading an install from" in said) == (section is not None), version
+        if section:
+            assert said.index(f"Upgrading an install from\nbefore {section}\"") < said.index("git checkout")
+            assert f"\n## Upgrading an install from before {section}\n" in guide
 
 
 def test_upgrade_backs_up_then_migrates_then_restarts(host):

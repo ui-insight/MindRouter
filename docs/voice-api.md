@@ -1,6 +1,6 @@
 # MindRouter Voice API (Audio)
 
-Last updated: 2026-07-23
+Last updated: 2026-12-28
 
 Base URL: `https://mindrouter.uidaho.edu`
 
@@ -17,10 +17,14 @@ That orchestration belongs to the *separate* studio/storyboarding app that consu
 these APIs and does its own ffmpeg assembly. Treat MindRouter as the raw
 speech-in / speech-out engine and keep the composition logic in your app.
 
-Internally, both endpoints are thin authenticated proxies: `/v1/audio/speech`
-forwards to a Kokoro-family TTS service, and `/v1/audio/transcriptions` forwards to
-a Whisper-family STT service. The shapes below are what MindRouter accepts and
-returns to you.
+Internally, `/v1/audio/speech` forwards to a Kokoro-family TTS server and
+`/v1/audio/transcriptions` to a Whisper-family STT server, chosen by the scheduler
+like the server of a chat request: the least busy one, and another one if it fails.
+The shapes below are what MindRouter accepts and returns to you.
+
+`GET /v1/models?type=tts` and `?type=stt` list the speech models you can name.
+MindRouter records each request, but not what was said: only the length of the text
+or the size of the audio file.
 
 ## Authentication
 
@@ -61,7 +65,7 @@ Body fields:
 | Field | Type | Required | Default | Notes |
 |-------|------|----------|---------|-------|
 | `input` | string | **yes** | — | The text to synthesize. Must be non-empty after trimming whitespace, or you get `400 "No text provided"`. |
-| `model` | string | no | `"kokoro"` | TTS model/voice engine name. |
+| `model` | string | no | `"kokoro"` | A text-to-speech model from `GET /v1/models?type=tts`, or an alias of one. |
 | `voice` | string | no | `"af_heart"` | Voice identifier passed through to the TTS engine. |
 | `response_format` | string | no | `"mp3"` | Output audio container/codec. Passed through to the engine; `mp3` maps to `Content-Type: audio/mpeg`, any other value maps to `audio/<response_format>`. |
 | `speed` | number | no | `1.0` | Playback speed multiplier. Constrained to the range `0.25`–`4.0` (inclusive); out-of-range values are rejected with `422`. |
@@ -84,16 +88,18 @@ for the full voice list.
 
 | Status | When |
 |--------|------|
-| `400` | `input` is empty/whitespace-only (`"No text provided"`). |
+| `400` | `input` is empty/whitespace-only (`"No text provided"`), or `response_format` is not a plain word such as `mp3`. |
 | `401` | Missing/invalid/inactive/expired API key. |
-| `404` | TTS is not enabled on this MindRouter instance (`"TTS is not enabled"`). |
+| `404` | TTS is not enabled on this MindRouter instance (`"TTS is not enabled"`), or no TTS server has the model (`model_not_found`). |
 | `422` | `speed` outside `0.25`–`4.0`, or a malformed body. |
 | `429` | Token quota or RPM rate limit exceeded. |
-| `500` | TTS service URL not configured server-side. |
+| `500` | No TTS server is configured. |
+| `502` | The TTS servers failed (another one is tried first, if there is one), or one timed out (not tried again). |
+| `503` | All TTS servers stayed busy for 30 seconds, or are down. Retry after the seconds in `Retry-After`. |
 
-Note: if the upstream TTS service errors mid-stream, MindRouter logs the failure and
-the stream simply ends; you may receive a `200` with a truncated/empty body rather
-than an error status. Check the byte length of what you receive.
+Note: these errors come before any audio. If a server breaks off in the middle, the
+stream simply ends, because the `200` was already sent: check what you receive. Such a
+request is recorded as failed and costs nothing.
 
 ### curl example
 
@@ -195,9 +201,10 @@ The response shape depends on `response_format`:
 | `404` | STT is not enabled on this MindRouter instance (`"STT is not enabled"`). |
 | `422` | Missing required `file` part. |
 | `429` | Token quota or RPM rate limit exceeded. |
-| `500` | STT service URL not configured server-side. |
+| `500` | No STT server is configured. |
 | `400` | Unknown STT model name — the response names the configured default to use instead (or omit `model`). |
 | `502` | Upstream STT service returned an error, was unavailable, or timed out. The timeout message notes the model may still be loading — retry after a short delay. |
+| `503` | All STT servers stayed busy for 120 seconds, or are down. Retry after the seconds in `Retry-After`. |
 
 The upstream request has a generous 600-second timeout to accommodate long audio and
 cold model loads, so large files may take a while.

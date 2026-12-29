@@ -31,7 +31,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.auth import authenticate_request
-from backend.app.api.model_availability import AVAILABLE, model_availability, openai_error
+from backend.app.api.model_availability import UNAVAILABLE, UNKNOWN, model_availability, openai_error
 from backend.app.core.image_formats import DOCUMENT_FORMATS
 from backend.app.core.quota_budget import effective_token_budget, token_quota_exceeded
 from backend.app.core.rpm_limits import enforce_rpm
@@ -313,8 +313,8 @@ async def submit_mesh_job(
     registry = get_registry()
     requested = params.get("model") or await crud.get_config_json(db, "mesh.default_model", "default-mesh")
     model, _ = registry.resolve_alias(str(requested))
-    availability = await model_availability(registry, model)
-    if availability != AVAILABLE:
+    availability = await model_availability(registry, model, Modality.MESH_GENERATION)
+    if availability in (UNAVAILABLE, UNKNOWN):   # a model of another kind: 400 below
         code, detail, headers = openai_error(model, availability)
         raise HTTPException(status_code=code, detail=detail, headers=headers)
     if model not in await mesh_model_names(registry):

@@ -181,12 +181,12 @@ class TestResponse:
         await _post(stt, [VJ])
         await _post(stt, [VJ, (FIELD, "word")])
         assert stt.recorded[0] == stt.recorded[1]
-        assert stt.recorded[0]["token_cost"] == 200 and stt.recorded[0].get("error_message") is None
+        assert stt.recorded[0]["tokens"] == 200 and stt.recorded[0]["status"] == "completed"
 
     async def test_upstream_failure_is_still_a_502_and_costs_nothing(self, stt):
         stt.status, stt.body = 500, "boom"
         r = await _post(stt, [VJ, (FIELD, "word")])
-        assert r.status_code == 502 and stt.recorded[0]["token_cost"] == 0
+        assert r.status_code == 502 and stt.recorded[0]["status"] == "failed" and "tokens" not in stt.recorded[0]
 
 
 class TestSurface:
