@@ -1,79 +1,154 @@
-"""Unit tests for admin-HTML sanitization (core/sanitize.py).
+############################################################
+#
+# mindrouter - LLM Inference Translator and Load Balancer
+#
+# test_sanitize.py: the cleaner for HTML shown unescaped
+#     (backend/app/core/sanitize.py), and the pages that use it
+#
+# Research Computing and Data Services (RCDS)
+# Institute for Interdisciplinary Data Sciences (IIDS)
+# University of Idaho
+#
+############################################################
 
-F-361b56cc2c: the use agreement is admin-authored HTML rendered with |safe
-into every dashboard user's page, so a stored <script>/on*/javascript: is a
-stored-XSS primitive against all viewers. sanitize_admin_html strips active
-content. The module has no heavy imports, so it loads directly.
-"""
+"""Every script below runs in Chrome when it is not cleaned."""
 
-import importlib.util
-import sys
-from pathlib import Path
+from html.parser import HTMLParser
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
 
 import pytest
 
-_SAN_PATH = Path(__file__).resolve().parents[2] / "core" / "sanitize.py"
+from backend.app.core.sanitize import sanitize_html
+
+RUN = "alert(1)"
+SCRIPTS = [
+    f"<script>{RUN}</script>",
+    f"<svg/onload={RUN}>",
+    f"<img/src/onerror={RUN}>",
+    f'<img src="x"onerror={RUN}>',
+    f"<details/open/ontoggle={RUN}>x</details>",
+    f"<input/autofocus/onfocus={RUN}>",
+    f"<button/onclick={RUN}>Accept</button>",
+    f"<scr<script></script>ipt>{RUN}</scr<script></script>ipt>",
+    f'<iframe srcdoc="&lt;script&gt;{RUN}&lt;/script&gt;" ',
+    f'<a href="javascript:{RUN}">x</a>',
+    f'<a href="javascript&colon;{RUN}">x</a>',
+    f'<a href="&#106;avascript:{RUN}">x</a>',
+    f'<a href="java&#9;script:{RUN}">x</a>',
+    f'<a href="java\nscript:{RUN}">x</a>',
+    f'<svg><a xlink:href="java&#10;script:{RUN}"><text y="20">x</text></a></svg>',
+    f'<form><button formaction="javascript:{RUN}">x</button></form>',
+    f'<noscript><p title="</noscript><img/src/onerror={RUN}>"></noscript>',
+    f"<!--><img/src/onerror={RUN}>-->",
+    f'<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=1 onerror={RUN}&gt;">',
+]
 
 
-def _load():
-    spec = importlib.util.spec_from_file_location("sanitize_under_test", _SAN_PATH)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["sanitize_under_test"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+class _Active(HTMLParser):
+    """Collects what could run: other tags, event handlers, other link kinds."""
+
+    def __init__(self):
+        super().__init__()
+        self.found = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in {"a", "img", "p", "b", "div", "details", "table", "tbody"}:
+            self.found.append(tag)
+        for name, value in attrs:
+            if name.startswith("on") or name in {"srcdoc", "formaction", "xlink:href"}:
+                self.found.append(name)
+            if name in {"href", "src"} and ":" in (value or "") and not value.startswith(("http", "mailto:", "tel:")):
+                self.found.append(value)
 
 
-@pytest.fixture(scope="module")
-def san():
-    return _load()
+def _active(html):
+    parser = _Active()
+    parser.feed(html)
+    parser.close()
+    return parser.found
 
 
-def test_strips_script_tag(san):
-    out = san.sanitize_admin_html('<p>ok</p><script>alert(1)</script>')
-    assert "<script" not in out.lower()
-    assert "<p>ok</p>" in out
+@pytest.mark.parametrize("script", SCRIPTS)
+def test_nothing_that_runs_is_left(script):
+    out = sanitize_html(f"<p>before</p>{script}")
+    assert out.startswith("<p>before</p>") and _active(out) == []
 
 
-def test_strips_iframe_object_embed(san):
-    out = san.sanitize_admin_html(
-        '<iframe src="//evil"></iframe><object data="x"></object>safe'
-    )
-    assert "<iframe" not in out.lower()
-    assert "<object" not in out.lower()
-    assert "safe" in out
+@pytest.mark.parametrize("html", [
+    "<h2>Terms</h2><p>Some <strong>bold</strong> and <em>other</em> text.</p><ul><li>one</li></ul><hr>",
+    '<h2 id="part-1">Part 1</h2><a href="#part-1">up</a> <a href="/x">in</a> <a href="mailto:a@example.com">mail</a>',
+    '<div class="codehilite"><pre><span></span><code><span class="k">def</span></code></pre></div>',
+    '<table><thead><tr><th style="text-align:right">n</th></tr></thead><tbody><tr><td colspan="2">1</td></tr></tbody></table>',
+    '<img src="/blog/images/a.png" alt="a" width="40" height="30" style="max-width:100%;border-radius:8px">',
+    '<details><summary style="cursor:pointer">More</summary>text</details><blockquote>q</blockquote><mark>m</mark>',
+    '<p style="color:#b00;margin-top:4px" class="small text-muted" title="t">x</p>',
+])
+def test_formatting_is_kept(html):
+    assert sanitize_html(html).replace(' rel="noopener noreferrer"', "") == html
 
 
-def test_strips_inline_event_handlers(san):
-    out = san.sanitize_admin_html('<a href="#" onclick="steal()">x</a>')
-    assert "onclick" not in out.lower()
-    assert "<a" in out  # the anchor itself is preserved
+def test_a_text_cannot_cover_the_page():
+    out = sanitize_html('<div style="position:fixed;inset:0;z-index:9;color:red">x</div>')
+    assert out == '<div style="color:red">x</div>'
 
 
-def test_neutralizes_javascript_uri(san):
-    out = san.sanitize_admin_html('<a href="javascript:alert(1)">x</a>')
-    assert "javascript:" not in out.lower()
-    assert "unsafe:" in out
+@pytest.mark.parametrize("empty", ["", None])
+def test_no_text_is_an_empty_text(empty):
+    assert sanitize_html(empty) == ""
 
 
-def test_preserves_plain_formatting(san):
-    out = san.sanitize_admin_html(
-        "<h2>Terms</h2><p>Some <strong>bold</strong> text.</p>"
-        "<ul><li>one</li><li>two</li></ul>"
-    )
-    assert "<h2>Terms</h2>" in out
-    assert "<strong>bold</strong>" in out
-    assert "<li>one</li>" in out
+# -- the pages ----------------------------------------------------------------
+
+DIRTY = "<p>Be kind.</p><svg/onload=alert(1)>"
 
 
-def test_empty_and_none_return_empty(san):
-    assert san.sanitize_admin_html("") == ""
-    assert san.sanitize_admin_html(None) == ""
+@pytest.fixture
+def shown(monkeypatch):
+    """Call a page's function; get what its template was given."""
+    from backend.app.dashboard import chat, routes
+
+    user = NS(id=1, agreement_version_accepted=1, group=NS(is_admin=False, is_auditor=True))
+    contexts = []
+    for module in (routes, chat):
+        monkeypatch.setattr(module, "get_session_user_id", lambda request: 1)
+        monkeypatch.setattr(module.templates, "TemplateResponse", lambda request, name, context: contexts.append(context))
+        monkeypatch.setattr(module.crud, "get_user_by_id", AsyncMock(return_value=user))
+        monkeypatch.setattr(module.crud, "get_agreement", AsyncMock(return_value={"text": DIRTY, "version": 2}))
+    monkeypatch.setattr(chat, "get_effective_user_id", AsyncMock(return_value=1))
+    monkeypatch.setattr(routes, "_needs_agreement", AsyncMock(return_value=False))
+    monkeypatch.setattr(chat.crud, "get_user_api_keys", AsyncMock(return_value=[]))
+    monkeypatch.setattr(chat.crud, "get_config_json", AsyncMock(
+        side_effect=lambda db, key, default=None: {"chat.notice_html": DIRTY, "chat.notice_enabled": True}.get(key, default)))
+
+    async def call(page):
+        await page(NS(session={}, cookies={}, query_params={}), None)
+        return contexts[-1]
+
+    return call
 
 
-def test_routes_render_agreement_sanitized():
-    """The two user-facing agreement routes pass the text through
-    sanitize_admin_html before |safe rendering (F-361b56cc2c)."""
-    routes = (Path(__file__).resolve().parents[2] / "dashboard" / "routes.py").read_text()
-    # Both render sites sanitize; neither passes agreement["text"] raw.
-    assert routes.count("sanitize_admin_html(agreement[\"text\"])") == 2
-    assert "from backend.app.core.sanitize import sanitize_admin_html" in routes
+async def test_the_use_agreement_is_cleaned_on_both_pages(shown):
+    from backend.app.dashboard import routes
+
+    for page in (routes.agreement_page, routes.view_agreement):
+        assert (await shown(page))["agreement_text"] == "<p>Be kind.</p>"
+
+
+async def test_the_chat_notice_is_cleaned(shown):
+    from backend.app.dashboard import chat
+
+    assert (await shown(chat.chat_page))["chat_notice"]["html"] == "<p>Be kind.</p>"
+
+
+def test_the_settings_page_shows_the_text_only_cleaned_or_escaped():
+    """An auditor sees the agreement as a page, an admin as text in a form."""
+    from backend.app.dashboard.routes import templates
+
+    source, _, _ = templates.env.loader.get_source(templates.env, "admin/settings.html")
+    block = source[source.index("The use agreement is shown to users"):]
+    block = block[:block.index("{% endif %}") + len("{% endif %}")].partition("{% if not is_read_only %}")
+    page = templates.env.from_string(block[1] + block[2])
+    show = dict(agreement_text=DIRTY, agreement_html=sanitize_html(DIRTY))
+    assert "<svg" not in page.render(is_read_only=True, **show)
+    assert "&lt;svg" in page.render(is_read_only=False, **show)

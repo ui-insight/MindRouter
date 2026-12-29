@@ -172,7 +172,7 @@ def _get_session_serializer() -> URLSafeTimedSerializer:
 # Re-exported: this module is where the rest of the dashboard has always
 # imported it from, and the API layer now shares the same definition.
 from backend.app.core.client_ip import get_client_ip  # noqa: E402,F401
-from backend.app.core.sanitize import sanitize_admin_html  # noqa: E402
+from backend.app.core.sanitize import sanitize_html  # noqa: E402
 
 
 def get_session_user_id(request: Request) -> Optional[int]:
@@ -802,10 +802,8 @@ async def agreement_page(
         {
             "request": request,
             "user": user,
-            # Admin-authored HTML rendered with |safe: sanitize so a stored
-            # <script>/on*/javascript: cannot execute in every viewer's session
-            # (F-361b56cc2c).
-            "agreement_text": sanitize_admin_html(agreement["text"]),
+            # Shown with |safe to everybody.
+            "agreement_text": sanitize_html(agreement["text"]),
             "agreement_version": agreement["version"],
         },
     )
@@ -858,8 +856,7 @@ async def view_agreement(
         {
             "request": request,
             "user": user,
-            # Sanitized like the acceptance page (F-361b56cc2c).
-            "agreement_text": sanitize_admin_html(agreement["text"]),
+            "agreement_text": sanitize_html(agreement["text"]),
             "agreement_version": agreement["version"],
         },
     )
@@ -6519,6 +6516,7 @@ async def admin_settings(
             "brave_api_key": brave_api_key,
             "available_model_names": available_model_names,
             "agreement_text": agreement["text"],
+            "agreement_html": sanitize_html(agreement["text"]),
             "agreement_version": agreement["version"],
             "smtp_host": smtp_config["host"],
             "smtp_port": smtp_config["port"],

@@ -409,7 +409,7 @@
                         <div class="card-body">
                             <p class="text-muted small">
                                 The use agreement is shown to users on their first login and whenever the version is bumped.
-                                Users must accept before accessing the dashboard or chat. Content is rendered as HTML.
+                                Users must accept before accessing the dashboard or chat. Content is rendered as HTML; scripts, forms and embedded pages are removed when it is shown.
                             </p>
                             {% if not is_read_only %}
                             <form method="post" action="/admin/settings">
@@ -432,7 +432,7 @@
                             <div id="agreementPreview" class="border rounded p-3 mt-3 bg-body-secondary" style="display:none;"></div>
                             {% else %}
                             <div class="border rounded p-3 bg-body-secondary">
-                                {{ agreement_text|safe if agreement_text else '<em class="text-muted">No agreement text configured.</em>'|safe }}
+                                {{ agreement_html|safe if agreement_html else '<em class="text-muted">No agreement text configured.</em>'|safe }}
                             </div>
                             {% endif %}
                         </div>

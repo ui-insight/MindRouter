@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from backend.app.core import sanitize
+
 BLOG_PATH = Path(__file__).resolve().parents[2] / "dashboard" / "blog.py"
 
 
@@ -31,6 +33,9 @@ def blog():
     backend = _stub("backend")
     app = _stub("backend.app")
     backend.app = app
+    core = _stub("backend.app.core")
+    app.core = core
+    core.sanitize = sys.modules["backend.app.core.sanitize"] = sanitize  # the real one
     db = _stub("backend.app.db")
     app.db = db
     db.crud = _stub("backend.app.db.crud")
@@ -75,37 +80,19 @@ def blog():
             sys.modules[k] = v
 
 
-def test_strips_script_tag(blog):
-    out = blog._sanitize_html('<div>ok</div><script>alert(1)</script>')
-    assert "<script" not in out.lower()
-    assert "<div>ok</div>" in out
-
-
-def test_strips_iframe_and_object(blog):
-    out = blog._sanitize_html(
-        '<iframe src="//evil"></iframe><object data="x"></object>safe'
-    )
-    assert "<iframe" not in out.lower()
-    assert "<object" not in out.lower()
-    assert "safe" in out
-
-
-def test_strips_inline_event_handlers(blog):
-    out = blog._sanitize_html('<a href="#" onclick="steal()">x</a>')
-    assert "onclick" not in out.lower()
-    assert "<a" in out  # the anchor itself is preserved
-
-
-def test_neutralizes_javascript_uri(blog):
-    out = blog._sanitize_html('<a href="javascript:alert(1)">x</a>')
-    assert "javascript:" not in out.lower()
-    assert "unsafe:" in out
-
-
 def test_render_markdown_strips_raw_script(blog):
-    out = blog._render_markdown("Hello\n\n<script>alert(1)</script>\n\nBye")
-    assert "<script" not in out.lower()
-    assert "Hello" in out
+    out = blog._render_markdown("Hello\n\n<script>alert(1)</script>\n\n<svg/onload=alert(1)>\n\nBye")
+    assert "<script" not in out.lower() and "onload" not in out
+    assert "Hello" in out and "Bye" in out
+
+
+def test_render_markdown_keeps_highlighting_tables_and_contents_links(blog):
+    out = blog._render_markdown(
+        "[TOC]\n\n## Part one\n\n```python\ndef f(): pass\n```\n\n| a | b |\n|---|--:|\n| 1 | 2 |\n"
+    )
+    assert 'id="part-one"' in out and 'href="#part-one"' in out
+    assert '<div class="codehilite">' in out and '<span class="k">def</span>' in out
+    assert '<td style="text-align:right">2</td>' in out
 
 
 def test_render_markdown_preserves_code_fence_script_sample(blog):
