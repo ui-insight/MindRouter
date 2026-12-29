@@ -1555,6 +1555,86 @@ class AdminAuditLog(Base):
     )
 
 
+class DeviceLinkRequestStatus(str, PyEnum):
+    """Device link request status types."""
+    PENDING = "pending"
+    APPROVED = "approved"
+    DENIED = "denied"
+    EXPIRED = "expired"
+
+
+class DeviceLinkRequest(Base, TimestampMixin):
+    """Request to link a device (CLI, desktop) to a user account.
+
+    Mirrors ServiceKeyRequest but for device linking: the client requests access,
+    the user approves from the dashboard, and the client then claims its API
+    key once. The key is created at claim time, so no plaintext is ever stored.
+    """
+
+    __tablename__ = "device_link_requests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
+
+    # Device identification (self-reported by client)
+    device_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    platform: Mapped[str] = mapped_column(String(50), nullable=False)
+    client_version: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+
+    # Request metadata
+    ip_address: Mapped[Optional[str]] = mapped_column(String(45), nullable=True)
+    user_agent: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+
+    # Approval token (used in URL and for polling)
+    approval_token: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+
+    # Status
+    status: Mapped[DeviceLinkRequestStatus] = mapped_column(
+        Enum(DeviceLinkRequestStatus, values_callable=_enum_values),
+        nullable=False,
+        default=DeviceLinkRequestStatus.PENDING,
+    )
+
+    # Expiration (1 hour TTL)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    # User review
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Issued credential
+    api_key_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("api_keys.id"), nullable=True)
+
+    # Relationships
+    user: Mapped[Optional["User"]] = relationship("User", foreign_keys=[user_id])
+    api_key: Mapped[Optional["ApiKey"]] = relationship("ApiKey")
+
+    __table_args__ = (
+        Index("ix_device_link_requests_status", "status"),
+        Index("ix_device_link_requests_token", "approval_token"),
+    )
+
+
+class AllowedDeviceApp(Base, TimestampMixin):
+    """Application allowed to request device links.
+
+    Admin-managed allowlist. While the table is empty any client may request a
+    link; once it has a row, every request must name an active app_slug.
+    """
+
+    __tablename__ = "allowed_device_apps"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    app_slug: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    app_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_by: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("users.id"), nullable=True)
+
+    __table_args__ = (
+        Index("ix_allowed_device_apps_active", "is_active"),
+    )
+
+
 class DlpSeverity(str, PyEnum):
     """DLP alert severity levels."""
     MINOR = "minor"

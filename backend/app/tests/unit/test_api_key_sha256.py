@@ -486,6 +486,7 @@ class TestSourceContracts:
             "dashboard/routes.py",
             "api/admin_api.py",
             "api/apps_api.py",
+            "api/device_linking.py",
             "dashboard/apps_routes.py",
             "bootstrap/first_admin.py",
         ],
