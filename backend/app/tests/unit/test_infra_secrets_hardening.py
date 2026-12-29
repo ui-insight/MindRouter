@@ -1,9 +1,9 @@
 """Structural guards for ws11-infra-secrets hardening.
 
 These are pure text/structure assertions over infra config files (shell,
-compose, Dockerfiles, env examples). They intentionally do NOT import the app,
-so there is no sys.modules pollution risk. Repo root is derived from this
-file's location: .../backend/app/tests/unit/<this file>.
+compose, Dockerfiles, env examples); only the last one, about SECRET_KEY,
+imports the app. Repo root is derived from this file's location:
+.../backend/app/tests/unit/<this file>.
 """
 
 from pathlib import Path

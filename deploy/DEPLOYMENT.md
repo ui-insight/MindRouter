@@ -694,7 +694,7 @@ docker compose -f docker-compose.prod.yml ps
 
 The schema command exits with status 0 when the database matches the new image, 1 when migrations are still pending (or there is no schema), 5 when a newer release migrated the database, and 6 when it cannot reach the database. The app runs the same check at startup and logs `schema_current`, or an error (`schema_behind`, `schema_missing`, `schema_ahead`) that names the revisions and the fix; `/readyz` reports it as `"schema": false`.
 
-Read the release notes before upgrading, and see [Upgrading an install from before 2.9.139](#upgrading-an-install-from-before-29139), [before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
+Read the release notes before upgrading, and see [Upgrading an install from before 2.9.140](#upgrading-an-install-from-before-29140), [before 2.9.139](#upgrading-an-install-from-before-29139), [before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
 
 Going back to a version before 2.9.139 needs a step first: see [Upgrading an install from before 2.9.139](#upgrading-an-install-from-before-29139), or [before 2.9.138](#upgrading-an-install-from-before-29138) when going back that far.
 
@@ -790,7 +790,7 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 - **`SECRET_KEY` in `.env` must be your own.** The app now also refuses `your-secret-key-change-in-production`, which earlier versions of `.env.example` contained: anyone could sign a login cookie with it. The configuration check reports it. A new key logs everybody out once.
 - **If a severity is set to Block or Redact** (Admin → DLP), that now also applies to `/v1/responses`, `/v1/messages`, `/api/generate`, embeddings and the web chat. Requests that went through there before can now get a `422`. Alert-only installs see no change.
 
-The use agreement, the chat notice and blog posts are now shown without scripts, forms, embedded pages, videos and SVG drawings. Ordinary formatting, links, images and tables stay.
+The use agreement, the chat notice and blog posts are now shown without scripts, forms, embedded pages, videos, SVG drawings, `<style>` blocks and images pasted in as `data:` addresses. Ordinary formatting, links, images and tables stay. Look at the agreement and the notice once after the update. This needs a new package, so rebuild the image: on an old image these texts show their HTML tags.
 
 ## Upgrading an install from before 2.9.139
 

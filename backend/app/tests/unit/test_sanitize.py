@@ -11,11 +11,11 @@
 #
 ############################################################
 
-"""Every script below runs in Chrome when it is not cleaned."""
+"""What must not run, and what must stay."""
 
 from html.parser import HTMLParser
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -83,12 +83,15 @@ def test_nothing_that_runs_is_left(script):
     '<img src="/blog/images/a.png" alt="a" width="40" height="30" style="max-width:100%;border-radius:8px">',
     '<details><summary style="cursor:pointer">More</summary>text</details><blockquote>q</blockquote><mark>m</mark>',
     '<p style="color:#b00;margin-top:4px" class="small text-muted" title="t">x</p>',
+    '<ol type="a" start="2"><li value="4">lettered</li></ol><center>c</center><p align="center">p</p>',
+    '<img src="/a.png" style="display:block;margin:0 auto;float:right">',
+    '<table border="1" width="100%"><caption>c</caption><tbody><tr><td align="right">1</td></tr></tbody></table>',
 ])
 def test_formatting_is_kept(html):
     assert sanitize_html(html).replace(' rel="noopener noreferrer"', "") == html
 
 
-def test_a_text_cannot_cover_the_page():
+def test_a_style_cannot_place_a_text_over_the_page():
     out = sanitize_html('<div style="position:fixed;inset:0;z-index:9;color:red">x</div>')
     assert out == '<div style="color:red">x</div>'
 
@@ -96,6 +99,14 @@ def test_a_text_cannot_cover_the_page():
 @pytest.mark.parametrize("empty", ["", None])
 def test_no_text_is_an_empty_text(empty):
     assert sanitize_html(empty) == ""
+
+
+def test_without_nh3_the_tags_are_shown_not_run(monkeypatch):
+    """New code on an old image: the gateway starts, and nothing gets through."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "nh3", None)
+    assert sanitize_html("<b>x</b><script>") == "&lt;b&gt;x&lt;/b&gt;&lt;script&gt;"
 
 
 # -- the pages ----------------------------------------------------------------
@@ -108,7 +119,7 @@ def shown(monkeypatch):
     """Call a page's function; get what its template was given."""
     from backend.app.dashboard import chat, routes
 
-    user = NS(id=1, agreement_version_accepted=1, group=NS(is_admin=False, is_auditor=True))
+    user = NS(id=1, agreement_version_accepted=1, group=NS(is_admin=False, is_auditor=True, has_admin_read=True))
     contexts = []
     for module in (routes, chat):
         monkeypatch.setattr(module, "get_session_user_id", lambda request: 1)
@@ -122,7 +133,9 @@ def shown(monkeypatch):
         side_effect=lambda db, key, default=None: {"chat.notice_html": DIRTY, "chat.notice_enabled": True}.get(key, default)))
 
     async def call(page):
-        await page(NS(session={}, cookies={}, query_params={}), None)
+        db = AsyncMock()
+        db.execute.return_value = MagicMock(**{"scalars.return_value.all.return_value": [], "all.return_value": []})
+        await page(NS(session={}, cookies={}, query_params={}), db=db)
         return contexts[-1]
 
     return call
@@ -141,14 +154,22 @@ async def test_the_chat_notice_is_cleaned(shown):
     assert (await shown(chat.chat_page))["chat_notice"]["html"] == "<p>Be kind.</p>"
 
 
-def test_the_settings_page_shows_the_text_only_cleaned_or_escaped():
+@pytest.mark.parametrize("read_only", [True, False])
+async def test_the_settings_page_shows_the_text_only_cleaned_or_escaped(shown, read_only):
     """An auditor sees the agreement as a page, an admin as text in a form."""
-    from backend.app.dashboard.routes import templates
+    from backend.app.dashboard import routes
 
-    source, _, _ = templates.env.loader.get_source(templates.env, "admin/settings.html")
+    context = await shown(routes.admin_settings)
+    env = routes.templates.env
+    source, _, _ = env.loader.get_source(env, "admin/settings.html")
     block = source[source.index("The use agreement is shown to users"):]
-    block = block[:block.index("{% endif %}") + len("{% endif %}")].partition("{% if not is_read_only %}")
-    page = templates.env.from_string(block[1] + block[2])
-    show = dict(agreement_text=DIRTY, agreement_html=sanitize_html(DIRTY))
-    assert "<svg" not in page.render(is_read_only=True, **show)
-    assert "&lt;svg" in page.render(is_read_only=False, **show)
+    block = block[block.index("{% if not is_read_only %}"):block.index("{% endif %}") + len("{% endif %}")]
+    out = env.from_string(block).render(**{**context, "is_read_only": read_only})
+    assert "<svg" not in out and "Be kind." in out
+    assert ("<p>Be kind.</p>" in out) is read_only
+
+
+def test_the_feed_for_other_sites_is_cleaned():
+    from backend.app.dashboard.blog_export import render_markdown
+
+    assert render_markdown("Hello <svg/onload=alert(1)>**you**") == "<p>Hello <strong>you</strong></p>"

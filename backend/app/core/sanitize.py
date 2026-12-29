@@ -25,40 +25,46 @@ is a required dependency on purpose: a filter made of regular expressions let
 ``javascript:`` through.
 """
 
+from html import escape
 from typing import Optional
 
-import nh3
+from backend.app.logging_config import get_logger
+
+logger = get_logger(__name__)
 
 # Formatting only. Anything else is removed: script, style, iframe, object,
 # embed, form and its fields, svg, math, link, meta, base.
 _TAGS = {
-    "a", "abbr", "b", "blockquote", "br", "code", "dd", "del", "details", "div",
-    "dl", "dt", "em", "figcaption", "figure", "h1", "h2", "h3", "h4", "h5", "h6",
-    "hr", "i", "img", "ins", "kbd", "li", "mark", "ol", "p", "pre", "s", "small",
+    "a", "abbr", "b", "blockquote", "br", "caption", "center", "cite", "code",
+    "col", "colgroup", "dd", "del", "details", "div", "dl", "dt", "em",
+    "figcaption", "figure", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "img",
+    "ins", "kbd", "li", "mark", "ol", "p", "pre", "q", "s", "section", "small",
     "span", "strong", "sub", "summary", "sup", "table", "tbody", "td", "tfoot",
     "th", "thead", "tr", "u", "ul",
 }
 _ATTRIBUTES = {
     # `id` is what the links of a table of contents point to.
-    "*": {"class", "id", "style", "title", "role"},
-    "a": {"href", "target"},
+    "*": {"align", "class", "id", "style", "title", "role"},
+    "a": {"href", "name", "target"},
     "img": {"src", "alt", "width", "height"},
     "details": {"open"},
-    "ol": {"start"},
-    "td": {"align", "colspan", "rowspan"},
-    "th": {"align", "colspan", "rowspan", "scope"},
+    "ol": {"reversed", "start", "type"},
+    "li": {"value"},
+    "table": {"border", "width"},
+    "td": {"colspan", "rowspan"},
+    "th": {"colspan", "rowspan", "scope"},
 }
-# Layout within the text. No `position`, `z-index` or `opacity`: with those a
-# text could cover the rest of the page.
+# Layout within the text; no `position`, `z-index` or `opacity`.
 _STYLES = {
     "background", "background-color", "border", "border-bottom", "border-collapse",
     "border-color", "border-left", "border-radius", "border-right", "border-top",
-    "color", "cursor", "font-family", "font-size", "font-style", "font-weight",
-    "height", "line-height", "list-style-type", "margin", "margin-bottom",
-    "margin-left", "margin-right", "margin-top", "max-width", "min-width",
-    "overflow-x", "padding", "padding-bottom", "padding-left", "padding-right",
-    "padding-top", "text-align", "text-decoration", "vertical-align",
-    "white-space", "width",
+    "clear", "color", "cursor", "display", "float", "font-family", "font-size",
+    "font-style", "font-weight", "height", "line-height", "list-style",
+    "list-style-type", "margin", "margin-bottom", "margin-left", "margin-right",
+    "margin-top", "max-height", "max-width", "min-width", "overflow", "overflow-x",
+    "overflow-y", "padding", "padding-bottom", "padding-left", "padding-right",
+    "padding-top", "text-align", "text-decoration", "text-indent",
+    "text-transform", "vertical-align", "white-space", "width",
 }
 _URL_SCHEMES = {"http", "https", "mailto", "tel"}
 
@@ -67,6 +73,13 @@ def sanitize_html(html: Optional[str]) -> str:
     """The HTML with its formatting and without anything that can run."""
     if not html:
         return ""
+    try:
+        import nh3
+    except ImportError:
+        # This code on an image built before nh3 was added: show the text with
+        # its tags visible. A page must not keep the gateway from starting.
+        logger.error("nh3_missing", fix="rebuild the image")
+        return escape(html)
     return nh3.clean(
         html,
         tags=_TAGS,

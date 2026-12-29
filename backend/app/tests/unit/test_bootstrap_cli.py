@@ -81,8 +81,9 @@ def test_example_secret_keys_are_errors(value):
     assert ("error", "SECRET_KEY") in _by_setting(_check(_settings(secret_key=value)))
 
 
-def test_short_secret_key_is_an_error():
-    assert ("error", "SECRET_KEY") in _by_setting(_check(_settings(secret_key="x" * 31)))
+@pytest.mark.parametrize("value", ["x" * 31, "x" * 31 + " ", " " * 40])
+def test_short_secret_key_is_an_error(value):
+    assert ("error", "SECRET_KEY") in _by_setting(_check(_settings(secret_key=value)))
 
 
 @pytest.mark.parametrize("value", [

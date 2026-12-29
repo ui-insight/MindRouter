@@ -45,7 +45,8 @@ from backend.app.db.session import get_async_db, get_async_db_context
 from backend.app.dashboard.routes import get_effective_user_id, get_session_user_id, get_masquerade_user_id
 from backend.app.logging_config import get_logger
 from backend.app.services import speech
-from backend.app.services.dlp_enforcement import DlpBlockedError
+from backend.app.services.dlp_enforcement import DlpBlockedError, evaluate_prompt_inline
+from backend.app.services.dlp_scanner import extract_scannable_text
 from backend.app.services.inference import InferenceService
 from backend.app.core.client_ip import get_client_ip
 from backend.app.services.web_search import brave_web_search, format_search_results
@@ -1184,25 +1185,32 @@ async def chat_completions(
         return JSONResponse({"error": f"Invalid request: {e}"}, status_code=400)
 
     # Inline DLP prompt gate (no-op unless blocking or redacting is on). Before
-    # the web search, which sends the question to an outside service.
+    # the web search, which sends the question to an outside service. Without
+    # the system prompt: it is the site's own text, a help desk's number say.
+    conversation = canonical.model_copy(
+        update={"messages": [m for m in canonical.messages if m.role != MessageRole.SYSTEM]}
+    )
     try:
         await service.enforce_prompt_dlp(
-            canonical, user, api_key, request, endpoint="/chat/api/completions"
+            conversation, user, api_key, request, endpoint="/chat/api/completions"
         )
     except DlpBlockedError as e:
         # Every turn sends the whole conversation, so a blocked message left in
-        # it would block all the later ones.
-        await chat_crud.delete_message(db, user_msg.id)
-        if titled:
-            conv.title = "New Chat"
-        await db.commit()
-        return JSONResponse(
-            {
-                "error": f"{e.client_message()} The message was removed from this "
-                "conversation. If the next one is blocked too, start a new chat."
-            },
-            status_code=422,
+        # it would block all the later ones. One that is not the cause stays.
+        own = _build_llm_messages(
+            [m for m in messages if m.id == user_msg.id],
+            model_supports_multimodal=model_supports_multimodal,
         )
+        action = await evaluate_prompt_inline(db, extract_scannable_text(messages=own))
+        if action and action.block:
+            await chat_crud.delete_message(db, user_msg.id)
+            if titled:
+                conv.title = "New Chat"
+            await db.commit()
+            advice = "The message was removed from this conversation."
+        else:
+            advice = "It is in an earlier message or answer of this conversation: start a new chat."
+        return JSONResponse({"error": f"{e.client_message()} {advice}"}, status_code=422)
 
     # Web search: if enabled, search and inject results into system message
     if body.get("web_search") and content:

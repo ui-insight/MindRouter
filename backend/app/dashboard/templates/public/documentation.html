@@ -4425,18 +4425,25 @@ Content-Type: application/json
                 <ul>
                     <li><strong>Chat and completions:</strong> <code>/v1/chat/completions</code>, <code>/v1/completions</code>,
                         <code>/v1/responses</code>, <code>/v1/messages</code>, <code>/api/chat</code>,
-                        <code>/api/generate</code>, and the web chat. The whole conversation is scanned, so a
-                        block can be caused by an earlier turn, also one stored for <code>/v1/responses</code>.
-                        The web chat removes a blocked message, with its attachments, from the conversation.
-                        Text in images and in tool-call arguments is not scanned.</li>
+                        <code>/api/generate</code>, and the web chat. Earlier turns are scanned too, also those
+                        stored for <code>/v1/responses</code>, so one of them can be the cause of a block.
+                        The web chat removes a message that is blocked for its own text, with its attachments.
+                        Only the text of messages is scanned: not images, tool definitions, tool-call
+                        arguments or output schemas, and not the reasoning in an answer.</li>
                     <li><strong>Embeddings:</strong> <code>/v1/embeddings</code> and <code>/api/embeddings</code>
-                        (prompt only).</li>
+                        (prompt only). Their text is never stored, so it raises an alert only when it is blocked
+                        or redacted.</li>
                     <li><strong>System One:</strong> <a href="#decisions-api"><code>/v1/systemone</code></a> and
                         <a href="#extract-api"><code>/v1/systemone/extract</code></a>, where the state and the
                         caller's instructions are scanned, and for extractions from images the extracted values.</li>
                     <li><strong>Not covered:</strong> rerank, score, tokenize, moderation, OCR, images, video, 3D
                         and speech.</li>
                 </ul>
+                <p><strong>Long texts:</strong> the scan starts with the oldest message and stops at
+                   <code>dlp.max_scan_chars</code> (200,000 characters by default, GLiNER at 10,000), so the end of a
+                   long conversation is sent unchecked. Choose <em>No limit</em> under <strong>Admin &rarr; DLP</strong>
+                   when you use Block or Redact. An alert for a blocked chat request needs
+                   <a href="#data-loss-prevention">content capture</a>.</p>
                 <p class="text-muted"><small><code>/v1/messages</code> puts the same fields in Anthropic's error
                    shape: <code>"type": "error"</code> next to <code>error</code>, and
                    <code>error.type</code> is <code>invalid_request_error</code>.

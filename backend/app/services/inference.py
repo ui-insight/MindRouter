@@ -931,8 +931,10 @@ class InferenceService:
             value = getattr(request, name, None)
             if value:
                 texts += value if isinstance(value, list) else [value]
+        # The bar keeps a pattern from matching across two separate texts, such
+        # as the cells of a table.
         return extract_scannable_text(
-            messages=messages, prompt="\n".join(str(t) for t in texts) or None
+            messages=messages, prompt="\n|\n".join(str(t) for t in texts) or None
         )
 
     async def enforce_prompt_dlp(
@@ -983,6 +985,7 @@ class InferenceService:
         # Record the blocked attempt for audit + async alert/email.
         db_request = await self._create_request_record(
             request, user, api_key, http_request, endpoint,
+            modality=Modality.EMBEDDING if getattr(request, "input", None) else Modality.CHAT,
             extra_parameters=extra_parameters,
         )
         try:

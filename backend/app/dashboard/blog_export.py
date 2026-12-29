@@ -38,6 +38,8 @@ from typing import Any, List, Optional
 
 import markdown
 
+from backend.app.core.sanitize import sanitize_html
+
 # Matches blog image references in raw Markdown or rendered HTML:
 #   ![alt](/blog/images/2026/07/18/ab/hash_uuid.png)
 #   <img src="/blog/images/2026/07/18/ab/hash_uuid.png">
@@ -57,13 +59,13 @@ _WS_RE = re.compile(r"\s+")
 # ---------------------------------------------------------------------------
 def render_markdown(text: str) -> str:
     """Render post Markdown to HTML (mirrors dashboard.blog._render_markdown)."""
-    return markdown.markdown(
+    return sanitize_html(markdown.markdown(
         text or "",
         extensions=["fenced_code", "codehilite", "tables", "toc"],
         extension_configs={
             "codehilite": {"css_class": "codehilite", "guess_lang": False},
         },
-    )
+    ))
 
 
 def _esc(value: Any) -> str:

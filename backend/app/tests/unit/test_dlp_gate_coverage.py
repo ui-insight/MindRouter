@@ -183,6 +183,7 @@ async def test_a_blocked_prompt_gets_a_422_and_is_not_sent(world, path, body, st
     assert (error["code"], error["severity"], error["categories"]) == ("dlp_blocked", "major", [CATEGORY])
     assert "your prompt appears to contain" in error["message"] and SSN not in r.text
     assert world.sent == []
+    assert world.stored[0]["modality"].value == ("embedding" if stream is None else "chat")
     assert len(world.stored) == 1 and world.failed == [(1, f"Blocked by DLP policy (major): {CATEGORY}")]
     # The alert worker gets the text itself where it is not stored.
     (_, text), = world.alerts
@@ -226,6 +227,14 @@ async def test_every_text_in_a_list_is_redacted(world):
     assert json.loads(world.sent[0])["input"] == [masked, "fine", masked]
 
 
+async def test_a_pattern_does_not_match_across_separate_texts(world):
+    """The cells of a table are not one phone number."""
+    world.config["dlp.severity_rules"] = {"phone number": "major"}
+    world.policy("block")
+    assert (await world.post("/v1/embeddings", {"input": ["208", "885", "1234"]})).status_code == 200
+    assert (await world.post("/v1/embeddings", {"input": ["208-885-1234"]})).status_code == 422
+
+
 # -- the chat page ------------------------------------------------------------
 
 
@@ -253,18 +262,48 @@ async def test_a_blocked_chat_message_does_not_block_the_conversation(world, str
     assert title == "What is a llama?" and texts[0] == "What is a llama?"
 
 
-async def test_a_blocked_message_takes_its_attachments_along(world):
+async def _attach(world, text):
     from backend.app.db.models import ChatAttachment
 
-    (world.files / "a.txt").write_text(SAY)
+    (world.files / "a.txt").write_text(text)
     world.db.add(ChatAttachment(id=7, user_id=1, filename="a.txt", content_type="text/plain", is_image=False,
-                                storage_path="a.txt", extracted_text=SAY, file_size=9))
+                                storage_path="a.txt", extracted_text=text, file_size=9))
     await world.db.commit()
+
+    async def left():
+        return (await world.db.execute(select(ChatAttachment.id))).scalars().all(), (world.files / "a.txt").exists()
+
+    return left
+
+
+async def test_a_blocked_message_takes_its_attachments_along(world):
+    left = await _attach(world, SAY)
     world.policy("block")
     r = await _say(world, "What does it say?", attachment_ids=[7])
     assert r.status_code == 422 and world.sent == []
-    assert (await world.db.execute(select(ChatAttachment.id))).scalars().all() == []
-    assert not (world.files / "a.txt").exists()
+    assert await left() == ([], False)
+
+
+async def test_a_message_blocked_for_an_earlier_one_is_kept(world):
+    """An answer is streamed, so never blocked, and a policy can be new."""
+    from backend.app.db.models import ChatMessage
+
+    world.db.add(ChatMessage(conversation_id=1, role="assistant", content=SAY))
+    left = await _attach(world, "my notes")
+    world.policy("block")
+    r = await _say(world, "Summarise my notes", attachment_ids=[7])
+    assert r.status_code == 422 and world.sent == []
+    assert "in an earlier message or answer" in r.json()["error"] and "removed" not in r.json()["error"]
+    assert await _messages(world) == ("Summarise my notes", [SAY, "Summarise my notes"])
+    assert await left() == ([7], True)
+
+
+@pytest.mark.parametrize("action", ["block", "redact"])
+async def test_the_sites_own_system_prompt_is_not_checked(world, action):
+    world.config["chat.system_prompt"] = f"For help quote {SSN}."
+    world.policy(action)
+    assert (await _say(world, "hi")).status_code == 200
+    assert f"For help quote {SSN}." in world.sent[0]
 
 
 @pytest.mark.parametrize("stream", [False, True])

@@ -5083,9 +5083,8 @@ async def admin_chat_config_post(
     _ip = get_client_ip(request)
 
     if action == "save_chat_notice":
-        # Admin-authored HTML, rendered as-is in the chat modal — the same
-        # trust model as the site-wide use agreement. Only full admins reach
-        # this handler.
+        # Admin-authored HTML, cleaned when it is shown (core/sanitize.py), like
+        # the site-wide use agreement. Only full admins reach this handler.
         n_enabled = form.get("notice_enabled") == "on"
         n_title = (form.get("notice_title") or "").strip()
         n_html = (form.get("notice_html") or "").strip()
