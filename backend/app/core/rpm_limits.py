@@ -186,7 +186,9 @@ def resolve_rpm(
 # --------------------------------------------------------------------------
 
 _SETTINGS_TTL_S = 30.0
-_settings_cache: Optional[tuple[RpmSettings, float]] = None
+_SETTINGS_WAIT_S = 0.5
+_settings_cache: Optional[tuple[RpmSettings, float]] = None  # and when it was read
+_settings_changed_at = float("-inf")
 _settings_lock = asyncio.Lock()
 
 
@@ -202,43 +204,57 @@ async def load_rpm_settings(db: Any) -> RpmSettings:
 
 async def get_rpm_settings() -> RpmSettings:
     """The settings, at most 30 seconds old."""
-    global _settings_cache
     if (fresh := _fresh_settings()) is not None:
         return fresh
     # One request reads; those that arrive meanwhile wait for it instead of
     # going on with the old limits, which on an idle worker can be hours old.
-    async with _settings_lock:
-        if (fresh := _fresh_settings()) is not None:
-            return fresh
-        now = time.monotonic()
-        try:
-            from backend.app.db.session import get_async_db_context
-
-            async with get_async_db_context() as db:
-                settings = await load_rpm_settings(db)
-        except Exception as exc:
-            logger.warning("rpm_settings_unreadable", error=str(exc))
-            if _settings_cache is None:
-                # Never read yet: use the built-in default, and try again next time.
-                return RpmSettings()
-            # Keep the last known limits: a database hiccup must not lift them.
-            settings = _settings_cache[0]
-        _settings_cache = (settings, now)
-        return settings
+    # Not for long: each of them holds a database connection, and the reader
+    # needs one from the same pool.
+    try:
+        async with asyncio.timeout(_SETTINGS_WAIT_S):
+            await _settings_lock.acquire()
+    except TimeoutError:
+        return _settings_cache[0] if _settings_cache is not None else RpmSettings()
+    try:
+        return _fresh_settings() or await _read_settings()
+    finally:
+        _settings_lock.release()
 
 
 def _fresh_settings() -> Optional[RpmSettings]:
-    if _settings_cache is not None and time.monotonic() - _settings_cache[1] < _SETTINGS_TTL_S:
-        return _settings_cache[0]
+    if _settings_cache is None:
+        return None
+    settings, read_at = _settings_cache
+    if read_at > _settings_changed_at and time.monotonic() - read_at < _SETTINGS_TTL_S:
+        return settings
     return None
 
 
-def reset_rpm_settings_cache() -> None:
-    """Apply a change at once in this worker (others within 30 seconds)."""
+async def _read_settings() -> RpmSettings:
     global _settings_cache
-    if _settings_cache is not None:
-        # Expired, not forgotten: see get_rpm_settings on an unreadable database.
-        _settings_cache = (_settings_cache[0], float("-inf"))
+    now = time.monotonic()
+    try:
+        from backend.app.db.session import get_async_db_context
+
+        async with get_async_db_context() as db:
+            settings = await load_rpm_settings(db)
+    except Exception as exc:
+        logger.warning("rpm_settings_unreadable", error=str(exc))
+        if _settings_cache is None:
+            # Never read yet: use the built-in default, and try again next time.
+            return RpmSettings()
+        # Keep the last known limits: a database hiccup must not lift them.
+        settings = _settings_cache[0]
+    _settings_cache = (settings, now)
+    return settings
+
+
+def reset_rpm_settings_cache() -> None:
+    """Apply a change at once in this worker (others within 30 seconds). The
+    old settings are kept for when the database cannot be read, and a read that
+    is already under way does not count as fresh."""
+    global _settings_changed_at
+    _settings_changed_at = time.monotonic()
 
 
 def model_limits_by_name(settings: RpmSettings) -> dict[str, int]:

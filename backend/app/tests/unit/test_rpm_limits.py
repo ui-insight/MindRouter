@@ -632,7 +632,16 @@ def test_the_default_cannot_be_blank():
         rl.parse_rpm_field("", blank_ok=False)
 
 
-async def test_settings_are_cached_and_survive_a_database_outage(monkeypatch):
+@pytest.fixture
+def unread(monkeypatch):
+    """A worker that has not read the settings yet. The lock belongs to one
+    event loop, and each test has its own."""
+    monkeypatch.setattr(rl, "_settings_cache", None)
+    monkeypatch.setattr(rl, "_settings_changed_at", float("-inf"))
+    monkeypatch.setattr(rl, "_settings_lock", asyncio.Lock())
+
+
+async def test_settings_are_cached_and_survive_a_database_outage(unread, monkeypatch):
     """A database hiccup must not lift a large model's limit."""
     from backend.app.db import session
 
@@ -654,7 +663,6 @@ async def test_settings_are_cached_and_survive_a_database_outage(monkeypatch):
     monkeypatch.setattr(session, "get_async_db_context", _Ctx)
     monkeypatch.setattr(rl, "load_rpm_settings", load)
     monkeypatch.setattr(rl.time, "monotonic", lambda: state.now)
-    monkeypatch.setattr(rl, "_settings_cache", None)
     try:
         state.broken = True
         assert await rl.get_rpm_settings() == RpmSettings()  # never read: built-in default
@@ -694,6 +702,61 @@ async def test_settings_are_cached_and_survive_a_database_outage(monkeypatch):
         assert state.reads == 2  # a client that left does not hold up a change
     finally:
         rl.reset_rpm_settings_cache()
+
+
+async def test_waiting_for_the_settings_cannot_block_the_database_pool(unread, monkeypatch):
+    """Each waiting request holds a connection and the reader needs one more:
+    with all of them taken, the wait has to end by itself."""
+    from backend.app.db import session
+
+    pool = asyncio.Semaphore(5)
+
+    class _Ctx:
+        async def __aenter__(self):
+            await pool.acquire()
+
+        async def __aexit__(self, *a):
+            pool.release()
+
+    async def request():
+        async with _Ctx():
+            await asyncio.sleep(0)  # until all of them hold a connection
+            return await rl.get_rpm_settings()
+
+    monkeypatch.setattr(session, "get_async_db_context", _Ctx)
+    monkeypatch.setattr(rl, "load_rpm_settings", AsyncMock(return_value=RpmSettings(models={"big": 3})))
+    monkeypatch.setattr(rl, "_settings_cache", (RpmSettings(models={"big": 2}), float("-inf")))
+    monkeypatch.setattr(rl, "_SETTINGS_WAIT_S", 0.05)
+    results = await asyncio.wait_for(asyncio.gather(*[request() for _ in range(5)]), 5)
+    assert [r.models["big"] for r in results] == [3, 2, 2, 2, 2]  # the last known, not no limit
+    assert (await rl.get_rpm_settings()).models == {"big": 3}
+
+
+async def test_a_limit_saved_while_the_old_one_is_being_read_applies_at_once(unread, monkeypatch):
+    from contextlib import nullcontext
+
+    from backend.app.db import session
+
+    read, go_on = asyncio.Event(), asyncio.Event()
+    state = NS(limit=100)
+
+    async def load(db):
+        settings = RpmSettings(models={"big": state.limit})
+        read.set()
+        await go_on.wait()
+        return settings
+
+    monkeypatch.setattr(session, "get_async_db_context", nullcontext)
+    monkeypatch.setattr(rl, "load_rpm_settings", load)
+    before = asyncio.create_task(rl.get_rpm_settings())
+    await read.wait()
+    state.limit = 2
+    rl.reset_rpm_settings_cache()  # what the admin page does after saving
+    after = asyncio.create_task(rl.get_rpm_settings())
+    await asyncio.sleep(0)
+    go_on.set()
+    await before
+    assert (await after).models == {"big": 2}
 
 
 # --------------------------------------------------------------------------
@@ -840,7 +903,8 @@ async def test_configured_models_are_on_the_models_page_like_the_others(world, m
         # The switches for chat models would do nothing here.
         for form in ("toggle-multimodal", "toggle-thinking", "toggle-tools", "update-metadata"):
             assert (form in row) is (name == "Org/Big-Model"), (name, form)
-    assert page.count('<option value="clef"') == 0  # not an alias target: its endpoint resolves no aliases
+    # Speech endpoints resolve aliases, the decision and extraction ones do not.
+    assert '<option value="kokoro"' in page and '<option value="clef"' not in page
 
     for name, limit in (("clef", 5), ("clairic", 6), ("kokoro", 7), ("whisper-x", 8)):
         r = await w.routes.set_model_rpm_limit(NS(), model_name=name, rpm_limit=str(limit), db=w.db)
@@ -868,6 +932,34 @@ async def test_what_a_server_reports_is_not_listed_twice(world):
     # reports another one: without an entry its limit could not be set.
     models = await get_configured_models(world.db, speech, ["kokoro", "org/whisper-x-ct2"])
     assert list(models) == ["whisper-x"] and models["whisper-x"].servers[0].backend.name == "s1"
+    # Registered but never reached: speech still goes to the URL, as "kokoro".
+    models = await get_configured_models(world.db, speech, ["whisper-x"])
+    assert list(models) == ["kokoro", "tts-1", "tts-1-hd"]
+
+
+async def test_an_alias_of_a_speech_model_is_listed_as_that_model(world, monkeypatch):
+    """It counts as that model, so a limit saved on the alias would do nothing."""
+    from backend.app.core.telemetry import registry
+    from backend.app.db import crud
+    from backend.app.services.configured_models import get_configured_models
+
+    aliases = {"tts-1": "kokoro", "tts-1-hd": "kokoro", "whisper-large-v3-turbo": "whisper-x"}
+    monkeypatch.setattr(registry, "get_registry", lambda: NS(resolve_alias=lambda m: (aliases.get(m, m), None)))
+    await crud.set_config(world.db, "voice.tts_url", "http://t:8880")
+    await crud.set_config(world.db, "voice.stt_url", "http://s:8000")
+    assert list(await get_configured_models(world.db, [])) == ["kokoro", "whisper-x"]
+
+
+async def test_a_mistake_in_another_setting_does_not_take_the_models_page_down(world, monkeypatch):
+    from backend.app.db import crud
+
+    for key, value in {"decisions.fanout": "8x", "decisions.max_state_chars": [], "decisions.allowed_models": 5,
+                       "decisions.upstreams": {"clef": {"url": "https://d:8001"}, "bad": 7}, "extract.upstreams": "x",
+                       "voice.stt_url": "http://s:8000", "voice.stt_model": None}.items():
+        await crud.set_config(world.db, key, value)
+    await world.db.commit()
+    _, rows = await _models_page(world, monkeypatch)
+    assert list(rows) == ["clef", "Org/Big-Model", "whisper-large-v3-turbo"]
 
 
 async def test_a_limit_can_be_removed_after_its_model_is_gone(world):

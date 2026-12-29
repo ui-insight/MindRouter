@@ -1896,16 +1896,16 @@ async def admin_models(
 
     # Model aliases
     aliases = await crud.get_all_model_aliases(db)
-    model_names = sorted(grouped_models.keys())
 
     from backend.app.core.reasoning import FORWARD_HISTORY_DEFAULT, FORWARD_HISTORY_KEY
     forward_history = bool(await crud.get_config_json(db, FORWARD_HISTORY_KEY, FORWARD_HISTORY_DEFAULT))
 
     # Decision and extraction models, and speech models set only by URL, have no
-    # rows. List them with the others; after model_names, because their
-    # endpoints do not resolve aliases to them.
+    # rows. List them with the others. Only speech models can be an alias's
+    # target: the decision and extraction endpoints do not resolve aliases to them.
     from backend.app.services.configured_models import get_configured_models
     configured = await get_configured_models(db, all_backends, grouped_models)
+    model_names = sorted([*grouped_models, *(name for name, m in configured.items() if m.engine in ("tts", "stt"))])
     grouped_models = dict(sorted(
         {**grouped_models, **{name: _configured_model_rows(m) for name, m in configured.items()}}.items(),
         key=lambda item: item[0].casefold(),

@@ -1431,7 +1431,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                 </ol>
 
                 <h3>Admin Models Page</h3>
-                <p>The Models page at <code>/admin/models</code> provides comprehensive model management. Models are grouped by name (since the same model may appear on multiple backends) and presented with their current metadata and override status. Decision and extraction models, and speech models set only by URL, are listed too, with their servers and RPM limit; the other settings do not apply to them.</p>
+                <p>The Models page at <code>/admin/models</code> provides comprehensive model management. Models are grouped by name (since the same model may appear on multiple backends) and presented with their current metadata and override status. Decision and extraction models are listed too, with their servers and RPM limit; the other settings do not apply to them. So are the default speech models when their server is set only by URL.</p>
 
                 <h4>Capability Overrides</h4>
                 <p>MindRouter auto-detects model capabilities during discovery, but admins can override the detected values:</p>
@@ -1442,7 +1442,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                 </ul>
 
                 <h4>RPM Limit</h4>
-                <p>Open a model's row to set how many requests per minute each person may send to it. It applies on top of each person's aggregate limit. Blank or <code>0</code> removes it. The limit belongs to the model's name, so set it again if the model is renamed. Limits of models no server reports are kept and listed above the table, where they can be removed. See <a href="#rate-limiting">Rate Limiting</a>.</p>
+                <p>Open a model's row to set how many requests per minute each person may send to it. It applies on top of each person's aggregate limit. Blank or <code>0</code> removes it. The limit belongs to the model's name, so set it again if the model is renamed. Limits of models that are no longer in the table are kept and listed above it, where they can be removed. See <a href="#rate-limiting">Rate Limiting</a>.</p>
 
                 <h4>Metadata Overrides</h4>
                 <p>Admins can override any model metadata field across all instances of a model via the metadata edit form. Overridable fields:</p>
