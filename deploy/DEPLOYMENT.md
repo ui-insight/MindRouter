@@ -71,7 +71,7 @@ nano .env
 **Update these values in `.env`:**
 
 - `APP_BASE_URL`: your own public HTTPS origin, e.g. `https://mindrouter.example.com` (scheme and host, no trailing slash or path). Use the same origin in `CORS_ORIGINS`, and in `AZURE_AD_REDIRECT_URI` if you will use Azure sign-in.
-- `SECRET_KEY`: a generated secret (the app refuses to start with fewer than 32 characters).
+- `SECRET_KEY`: a generated secret (the app refuses to start with an example value or fewer than 32 characters).
 - `MYSQL_ROOT_PASSWORD`: a generated secret.
 - `MYSQL_PASSWORD`: a generated secret, and the **same** password inside `DATABASE_URL` and `ARCHIVE_DATABASE_URL`.
 - `REDIS_PASSWORD`: a generated secret. It appears only here: the stack builds the app's Redis URL from it.
@@ -782,6 +782,15 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 ```
 
 **Going back.** MariaDB cannot run an upgraded data directory on an older version, so going back means restoring the backup from step 1 into an empty data directory. Leave the upgraded one where it is: set `MARIADB_IMAGE_TAG` to the old version and `MARIADB_HOST_PATH` (and `ARCHIVE_DB_HOST_PATH`) to new, empty directories in `.env`, start the databases, restore the dumps as in Backup and Restore, then start the app.
+
+## Upgrading an install from before 2.9.140
+
+[Update Application](#update-application) works unchanged; there is no schema change. Check two things before you update:
+
+- **`SECRET_KEY` in `.env` must be your own.** The app now also refuses `your-secret-key-change-in-production`, which earlier versions of `.env.example` contained: anyone could sign a login cookie with it. The configuration check reports it. A new key logs everybody out once.
+- **If a severity is set to Block or Redact** (Admin → DLP), that now also applies to `/v1/responses`, `/v1/messages`, `/api/generate`, embeddings and the web chat. Requests that went through there before can now get a `422`. Alert-only installs see no change.
+
+The use agreement, the chat notice and blog posts are now shown without scripts, forms, embedded pages, videos and SVG drawings. Ordinary formatting, links, images and tables stay.
 
 ## Upgrading an install from before 2.9.139
 

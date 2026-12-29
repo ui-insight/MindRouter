@@ -140,26 +140,30 @@ def test_dev_env_example_documents_redis_password():
     assert "REDIS_PASSWORD=" in dev
 
 
-def test_dev_env_example_secret_key_is_not_a_bootable_placeholder():
-    """F-81b74c999e: .env.example must not carry a value the startup guard
-    accepts. An unedited quickstart copy has to fail fast, not boot with a
-    publicly known session-signing key."""
-    dev = _read(".env.example")
-    # The example carries an empty placeholder (the guard rejects empty and
-    # every built-in/example value), never a 32+ char literal that boots.
-    assert "SECRET_KEY=" in dev
-    line = [ln for ln in dev.splitlines() if ln.startswith("SECRET_KEY=")][0]
-    value = line.split("=", 1)[1].strip()
-    assert value == "", "SECRET_KEY example must be empty, not a bootable placeholder"
+# ---------------------------------------------------------------------------
+# The app does not start with a key that is public or too short
+# ---------------------------------------------------------------------------
 
 
-def test_startup_guard_rejects_every_shipped_placeholder():
-    """The guard in main.py lists every placeholder the repo ships, so a
-    deployment that keeps one is refused instead of booting."""
-    main_src = _read("backend/app/main.py")
-    for placeholder in (
-        "dev-secret-key-change-in-production",
-        "your-secret-key-change-in-production",
-        "CHANGE_THIS_SECRET_KEY",
-    ):
-        assert placeholder in main_src, f"guard must reject {placeholder}"
+def _shipped_keys():
+    import re
+
+    keys = {"dev-secret-key-change-in-production", "your-secret-key-change-in-production"}  # settings.py; .env.example until 2.9.139
+    for name in (".env.example", ".env.prod.example"):
+        keys.update(re.findall(r"^SECRET_KEY=(.*)$", _read(name), re.MULTILINE))
+    return sorted(keys)
+
+
+@pytest.mark.parametrize("key", [*_shipped_keys(), " your-secret-key-change-in-production ", "x" * 31, " " * 40])
+def test_the_app_refuses_an_example_or_short_key(monkeypatch, key):
+    from backend.app.settings import get_settings
+
+    monkeypatch.setattr(get_settings(), "secret_key", "k3" * 24)  # importing main starts the app
+    from backend.app.main import create_app
+
+    monkeypatch.setattr(get_settings(), "secret_key", key)
+    with pytest.raises(RuntimeError, match="Refusing to start: SECRET_KEY") as e:
+        create_app()
+    assert "token_urlsafe" in str(e.value)
+    monkeypatch.setattr(get_settings(), "secret_key", "x" * 32)
+    assert create_app().title

@@ -4421,11 +4421,25 @@ Content-Type: application/json
     "categories": ["social security number"]
   }
 }</code></pre>
-                <p class="text-muted"><small>Blocking is enforced on the chat/completions surfaces
-                   (<code>/v1/chat/completions</code>, <code>/v1/completions</code>, <code>/api/chat</code>) and on
-                   the System One endpoints (<a href="#decisions-api"><code>/v1/systemone</code></a> and
-                   <a href="#extract-api"><code>/v1/systemone/extract</code></a>), where the state and the
-                   caller's instructions are scanned, and for extractions from images the extracted values.
+                <p><strong>Where Block and Redact apply:</strong></p>
+                <ul>
+                    <li><strong>Chat and completions:</strong> <code>/v1/chat/completions</code>, <code>/v1/completions</code>,
+                        <code>/v1/responses</code>, <code>/v1/messages</code>, <code>/api/chat</code>,
+                        <code>/api/generate</code>, and the web chat. The whole conversation is scanned, so a
+                        block can be caused by an earlier turn, also one stored for <code>/v1/responses</code>.
+                        The web chat removes a blocked message, with its attachments, from the conversation.
+                        Text in images and in tool-call arguments is not scanned.</li>
+                    <li><strong>Embeddings:</strong> <code>/v1/embeddings</code> and <code>/api/embeddings</code>
+                        (prompt only).</li>
+                    <li><strong>System One:</strong> <a href="#decisions-api"><code>/v1/systemone</code></a> and
+                        <a href="#extract-api"><code>/v1/systemone/extract</code></a>, where the state and the
+                        caller's instructions are scanned, and for extractions from images the extracted values.</li>
+                    <li><strong>Not covered:</strong> rerank, score, tokenize, moderation, OCR, images, video, 3D
+                        and speech.</li>
+                </ul>
+                <p class="text-muted"><small><code>/v1/messages</code> puts the same fields in Anthropic's error
+                   shape: <code>"type": "error"</code> next to <code>error</code>, and
+                   <code>error.type</code> is <code>invalid_request_error</code>.
                    The inline scan reads the live request text, so prompt blocking works even when audit
                    content capture is disabled.</small></p>
 
