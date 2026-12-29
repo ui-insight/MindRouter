@@ -201,4 +201,4 @@ class TestSurface:
         """It shows plain text and never asks for word times."""
         src = (Path(__file__).resolve().parents[2] / "dashboard" / "chat.py").read_text()
         proxy = src[src.index('@chat_router.post("/chat/api/stt")'):]
-        assert 'data={"model": real_model_name(stt_model)}' in proxy and "timestamp_granularities" not in proxy
+        assert 'data={"model": stt_model}' in proxy and "timestamp_granularities" not in proxy

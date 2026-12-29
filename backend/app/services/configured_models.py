@@ -87,8 +87,8 @@ async def get_configured_models(
     for engine, url_key in ((BackendEngine.TTS, "voice.tts_url"), (BackendEngine.STT, "voice.stt_url")):
         servers = [ConfiguredServer(b.url, b) for b in backends if b.engine == engine]
         url = await crud.get_config_json(db, url_key, None)
-        if not servers and url:
-            servers = [ConfiguredServer(str(url))]
+        if url and normalize_server_url(str(url)) not in {normalize_server_url(s.url) for s in servers}:
+            servers.append(ConfiguredServer(str(url)))
         if engine == BackendEngine.TTS:
             names = TTS_NAMES
         else:

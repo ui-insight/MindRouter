@@ -47,6 +47,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.api.auth import authenticate_request
 from backend.app.api.voice_api import _check_quota
 from backend.app.core import redis_client
+from backend.app.core.client_ip import get_client_ip
 from backend.app.core.limit_errors import LimitExceeded
 from backend.app.core.rpm_limits import enforce_model_rpm
 from backend.app.core.scheduler.queue import JobModality
@@ -228,7 +229,7 @@ def _shape(wire: ExtractWire, requested) -> dict[str, Any]:
 
 def _origin(request: Request) -> dict[str, Any]:
     """Where the request came from, for the audit row (as every route records it)."""
-    return {"client_ip": request.client.host if request.client else None,
+    return {"client_ip": get_client_ip(request),
             "user_agent": request.headers.get("user-agent")}
 
 

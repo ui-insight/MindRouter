@@ -160,10 +160,10 @@ def test_every_kind_has_a_name_and_an_endpoint():
     assert set(ma.KINDS) == {m.value for m in Modality}
     text = {Modality.CHAT, Modality.COMPLETION, Modality.EMBEDDING, Modality.MULTIMODAL, Modality.RERANKING}
     assert set(SERVICE_MODALITIES) == set(Modality) - text
-    # The endpoints exist.
-    sources = "".join(p.read_text() for p in (_APP / "api").glob("*.py"))
+    from backend.app.main import app
+    paths = app.openapi()["paths"]
     for _what, endpoint in ma.KINDS.values():
-        assert re.search(rf'"(/v1)?{endpoint.removeprefix("/v1")}"', sources) or endpoint.startswith("/v1/audio/"), endpoint
+        assert "post" in paths.get(endpoint, {}), endpoint
 
 
 def test_the_answer_says_what_the_model_is_and_where_to_use_it():
@@ -193,6 +193,32 @@ def test_a_waiting_chat_request_never_falls_back_to_other_servers():
 
 def test_model_less_servers_stay_out_as_before():
     assert BackendEngine.DECISION in MODELLESS_ENGINES and BackendEngine.EXTRACT in MODELLESS_ENGINES
+
+
+async def test_a_backend_with_a_new_engine_is_asked_for_its_models_again(monkeypatch):
+    """The change deletes them, and nobody asked again until Refresh or a restart."""
+    from contextlib import asynccontextmanager
+    from backend.app.core.telemetry import registry as module
+
+    row = SimpleNamespace(url="http://s.test", engine=BackendEngine.VLLM, node_id=None, gpu_indices=None)
+
+    async def update(db, backend_id, **new):
+        return SimpleNamespace(**{**vars(row), **{k: v for k, v in new.items() if k in vars(row)}})
+
+    @asynccontextmanager
+    async def session():
+        yield None
+
+    registry = module.BackendRegistry()
+    monkeypatch.setattr(module, "get_async_db_context", session)
+    monkeypatch.setattr(module.crud, "get_backend_by_id", AsyncMock(return_value=row))
+    monkeypatch.setattr(module.crud, "update_backend", update)
+    monkeypatch.setattr(registry, "_bump_registry_version", AsyncMock())
+    registry._capabilities[7] = known = object()
+    await registry.update_backend(7, url="http://s.test", engine=BackendEngine.VLLM, max_concurrent=9)
+    assert registry._capabilities[7] is known               # the form sends every field each time
+    await registry.update_backend(7, url="http://s.test", engine=BackendEngine.TTS)
+    assert 7 not in registry._capabilities
 
 
 # -- the column ---------------------------------------------------------------
@@ -226,3 +252,21 @@ def test_going_back_leaves_no_row_the_old_version_cannot_read(monkeypatch):
     migration.downgrade()
     assert [sql.split()[1] for sql in ran] == ["requests", "models"]
     assert all("SET modality = 'chat' WHERE modality IN ('decision', 'extract')" in sql for sql in ran)
+
+
+async def test_a_persons_top_model_is_the_one_with_the_most_tokens():
+    """Read-aloud is one free request per sentence: by number it always won."""
+    from types import SimpleNamespace as Row
+    from backend.app.db import crud
+    asked = []
+
+    class Db:
+        async def execute(self, statement):
+            asked.append(str(statement))
+            rows = {1: [(5, 10000, 9000, 1000, 65)], 3: [(5, "qwen", 10000), (5, "kokoro", 0)]}.get(len(asked), [])
+            user = Row(id=5, username="u", full_name="U", group=None, is_active=True, account_type="person")
+            return Row(all=lambda: rows, scalars=lambda: Row(all=lambda: [user] if len(asked) == 2 else []))
+
+    top, = await crud.get_top_active_users(Db())
+    assert "sum(requests.total_tokens)" in asked[2] and "count(" not in asked[2]
+    assert top["top_model"] == "qwen"

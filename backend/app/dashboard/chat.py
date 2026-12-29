@@ -1371,7 +1371,8 @@ async def chat_tts_proxy(
         return await speech.speak(
             db, user=user, api_key=api_key, http_request=request, endpoint="/chat/api/tts", billed=False,
             payload={
-                "model": real_model_name(tts_provider),
+                # OpenedAI Speech lists its models under OpenAI's names.
+                "model": real_model_name("tts-1" if tts_provider == "openedai" else tts_provider),
                 "input": text,
                 "voice": tts_voice,
                 "speed": tts_speed,
@@ -1397,14 +1398,14 @@ async def chat_stt_proxy(
     if not stt_enabled:
         raise HTTPException(status_code=404, detail="STT is not enabled")
 
-    stt_model = await crud.get_config_json(db, "voice.stt_model", "whisper-large-v3-turbo")
+    stt_model = real_model_name(await crud.get_config_json(db, "voice.stt_model", None) or "whisper-large-v3-turbo")
     audio_data = await file.read()
 
     try:
         resp = await speech.transcribe(
             db, user=user, api_key=api_key, http_request=request, endpoint="/chat/api/stt", billed=False,
             file=(file.filename or "audio.webm", audio_data, file.content_type or "application/octet-stream"),
-            data={"model": real_model_name(stt_model)}, default=stt_model, timeout=120.0,
+            data={"model": stt_model}, default=stt_model, timeout=120.0,
         )
     except speech.UnknownModel as e:
         logger.warning("chat_stt_unknown_model", model=str(e))

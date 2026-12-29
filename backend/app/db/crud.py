@@ -4475,12 +4475,13 @@ async def get_top_active_users(
     )
     users_by_id = {u.id: u for u in user_result.scalars().all()}
 
-    # Top model per user in the window
+    # Top model per user in the window, by tokens like the table itself: read-aloud
+    # on the chat page is one request per sentence, and free.
     model_stmt = (
         select(
             Request.user_id,
             Request.model,
-            func.count(Request.id).label("cnt"),
+            func.coalesce(func.sum(Request.total_tokens), 0).label("cnt"),
         )
         .where(
             and_(

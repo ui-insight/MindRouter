@@ -88,13 +88,13 @@ for the full voice list.
 
 | Status | When |
 |--------|------|
-| `400` | `input` is empty/whitespace-only (`"No text provided"`). |
+| `400` | `input` is empty/whitespace-only (`"No text provided"`), or `response_format` is not a plain word such as `mp3`. |
 | `401` | Missing/invalid/inactive/expired API key. |
 | `404` | TTS is not enabled on this MindRouter instance (`"TTS is not enabled"`), or no TTS server has the model (`model_not_found`). |
 | `422` | `speed` outside `0.25`–`4.0`, or a malformed body. |
 | `429` | Token quota or RPM rate limit exceeded. |
 | `500` | No TTS server is configured. |
-| `502` | The TTS servers failed or timed out. Another server is tried first if there is one. |
+| `502` | The TTS servers failed (another one is tried first, if there is one), or one timed out (not tried again). |
 | `503` | All TTS servers stayed busy for 30 seconds, or are down. Retry after the seconds in `Retry-After`. |
 
 Note: these errors come before any audio. If a server breaks off in the middle, the

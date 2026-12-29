@@ -136,8 +136,9 @@ async def _configured(db, registry, wanted: set) -> dict:
     backends = await registry.get_all_backends()
     reported = {b.id: [m.name for m in await registry.get_backend_models(b.id)]
                 for b in backends if b.engine in (BackendEngine.TTS, BackendEngine.STT)}
+    listed = [name for b in backends if b.status == BackendStatus.HEALTHY for name in reported.get(b.id, ())]
     found = {}
-    for name, model in (await get_configured_models(db, backends, sum(reported.values(), []))).items():
+    for name, model in (await get_configured_models(db, backends, listed)).items():
         up = [s for s in model.servers if s.backend is None or (
             s.backend.status == BackendStatus.HEALTHY and not reported.get(s.backend.id))]
         if model.engine in wanted and up:
@@ -181,6 +182,12 @@ async def list_models(
     registry = get_registry()
     backends = await registry.get_healthy_backends()
 
+    # A 3D model may need its license accepted by an administrator first.
+    from backend.app.api.mesh_api import license_acceptance
+    from backend.app.services.mesh_models import model_gate
+
+    accepted = await license_acceptance(db) if "mesh" in wanted else {}
+
     # Collect models with their capabilities and backends
     model_data: dict = {}
 
@@ -193,7 +200,7 @@ async def list_models(
 
         for model in backend_models:
             kind = model_type(model)
-            if kind not in wanted:
+            if kind not in wanted or (kind == "mesh" and model_gate(model.name, accepted)):
                 continue
             if model.name not in model_data:
                 model_data[model.name] = {

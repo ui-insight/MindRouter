@@ -40,6 +40,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from backend.app.core import redis_client
+from backend.app.core.client_ip import get_client_ip
 from backend.app.core.scheduler.queue import JobModality
 from backend.app.core.scheduler.upstream_dispatch import (
     Claim,
@@ -64,6 +65,8 @@ CONNECT_TIMEOUT_SECONDS = 5.0
 # The longest gap between two pieces of audio.
 TTS_TIMEOUT_SECONDS = 30.0
 RETRY_AFTER_SECONDS = 30
+# How often a waiting request checks that its caller is still there.
+LEFT_POLL_SECONDS = 0.25
 
 _NO_ANSWER = (httpx.HTTPError, httpx.InvalidURL)
 
@@ -103,12 +106,15 @@ class _ServerFailed(Exception):
 
 
 def _bad_status(status: int, message: str, detail: str) -> _ServerFailed:
+    # 401, 403, 404: this server refuses our key or lost its model. It is idle,
+    # so without another try the scheduler would keep choosing it.
+    out_of_step = status in (401, 403, 404)
     if status in (502, 504):
         sick = True
     else:
-        sick = None if status >= 500 and status != 503 else False       # 503: busy
+        sick = None if out_of_step or status >= 500 and status != 503 else False       # 503: busy
     # 504: the next server would time out too.
-    return _ServerFailed(message, detail, retry=status >= 500 and status != 504, sick=sick)
+    return _ServerFailed(message, detail, retry=out_of_step or status >= 500 and status != 504, sick=sick)
 
 
 def _headers(api_key: Optional[str]) -> dict:
@@ -123,9 +129,13 @@ async def _report(report: Callable[[int], Awaitable[None]], backend_id: int) -> 
         logger.warning("speech_circuit_report_failed", backend_id=backend_id)
 
 
-async def _plan(db: Any, kind: _Kind, model: str) -> tuple[ServerPlan, str]:
+async def _plan(db: Any, kind: _Kind, model: str, default: Optional[str] = None) -> tuple[ServerPlan, str]:
     """(the servers that can take a request for ``model``, the name they use
-    for it). Raises UnknownModel, or an HTTP error when there is none."""
+    for it). Raises UnknownModel, or an HTTP error when there is none.
+
+    ``default``, the model an administrator configured, is asked for even when
+    no server listed it: servers are asked for their models only at
+    registration, on Refresh and at a restart, so a new one may be missing."""
     url = await crud.get_config_json(db, f"voice.{kind.name}_url", None)
     # One credential for all: backends have no column for it.
     api_key = await crud.get_config_json(db, f"voice.{kind.name}_api_key", None)
@@ -142,6 +152,8 @@ async def _plan(db: Any, kind: _Kind, model: str) -> tuple[ServerPlan, str]:
             servers.append((server_url, api_key))
     if url and normalize_server_url(str(url)) not in {normalize_server_url(row[1] or "") for row in rows}:
         servers.append((str(url), api_key))
+    if not servers and default and wanted == default.casefold():
+        servers = [(row[1], api_key) for row in rows]
     if not servers:
         raise UnknownModel(model)
 
@@ -158,9 +170,10 @@ async def _plan(db: Any, kind: _Kind, model: str) -> tuple[ServerPlan, str]:
 class _Call:
     """The bookkeeping of one request: its row, its slot on a server, its cost."""
 
-    def __init__(self, kind: _Kind, plan: ServerPlan, model: str, user: Any, api_key: Any, row: Any,
-                 cost: int, billed: bool):
-        self.kind, self.plan, self.model = kind, plan, model
+    def __init__(self, kind: _Kind, plan: ServerPlan, model: str, user: Any, api_key: Any, http_request: Any,
+                 row: Any, cost: int, billed: bool):
+        self.kind, self.plan, self.model, self.http_request = kind, plan, model, http_request
+        self.working = False        # a server has it; until then it waits
         self.user, self.api_key, self.row_id, self.row_uuid = user, api_key, row.id, row.request_uuid
         self.cost, self.tokens = cost, cost if billed else 0
         self.dispatch: Optional[UpstreamDispatch] = None
@@ -168,16 +181,16 @@ class _Call:
 
     @classmethod
     async def create(cls, db: Any, kind: _Kind, model: str, *, user: Any, api_key: Any, http_request: Request,
-                     endpoint: str, size: dict, billed: bool) -> "_Call":
-        plan, model = await _plan(db, kind, model)
+                     endpoint: str, size: dict, billed: bool, default: Optional[str] = None) -> "_Call":
+        plan, model = await _plan(db, kind, model, default)
         cost = int(await crud.get_config_json(db, f"voice_api.{kind.name}_quota_tokens", kind.default_cost))
         row = await crud.create_request(
             db=db, user_id=user.id, api_key_id=api_key.id, endpoint=endpoint, model=model, modality=kind.modality,
             parameters=size,
-            client_ip=http_request.client.host if http_request.client else None,
+            client_ip=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
         )
-        call = cls(kind, plan, model, user, api_key, row, cost, billed)
+        call = cls(kind, plan, model, user, api_key, http_request, row, cost, billed)
         # Before dialing out: an open transaction would keep a pooled connection
         # for as long as the server takes.
         await db.commit()
@@ -186,7 +199,41 @@ class _Call:
     async def run(self, send: Callable[[str, Optional[str]], Awaitable[Any]], *, hold: bool = False) -> Any:
         """The result of ``send(url, api_key)`` on the first server that
         answers. ``hold``: the slot is kept, and ``finish`` gives it back.
-        On failure the row is closed and an HTTP error raised."""
+        On failure the row is closed and an HTTP error raised.
+
+        The web server does not stop a request whose caller has left, so that is
+        checked here, or it would wait its turn and use a server for nobody (the
+        chat page sends one request per sentence, and Stop drops them all). Once
+        a server works on it, it runs to its end."""
+        work = asyncio.ensure_future(self._run(send, hold))
+        try:
+            while not (await asyncio.wait({work}, timeout=LEFT_POLL_SECONDS))[0]:
+                if not self.working and await self._caller_left() and not self.working:
+                    work.cancel()
+                    await asyncio.wait({work})
+        except asyncio.CancelledError:
+            work.cancel()
+            await _finish_anyway(self._drop(work))
+            raise
+        if work.cancelled():
+            raise HTTPException(status_code=499, detail="Client closed request")
+        return work.result()
+
+    async def _caller_left(self) -> bool:
+        is_disconnected = getattr(self.http_request, "is_disconnected", None)
+        try:
+            return bool(is_disconnected is not None and await is_disconnected())
+        except Exception:
+            return False
+
+    async def _drop(self, work: asyncio.Future) -> None:
+        """This request was cancelled from outside: nobody will use the answer."""
+        await asyncio.wait({work})
+        if not work.cancelled() and work.exception() is None:
+            await _close_quietly(work.result())
+            await self.finish("cancelled")
+
+    async def _run(self, send: Callable[[str, Optional[str]], Awaitable[Any]], hold: bool) -> Any:
         registry = get_registry()
         suspects: list[int] = []
 
@@ -194,6 +241,7 @@ class _Call:
             try:
                 result = await send(url.rstrip("/"), api_key)
             except _ServerFailed as e:
+                self.working = False
                 if backend_id is not None and e.sick:
                     await _report(registry.report_live_failure, backend_id)
                 elif backend_id is not None and e.sick is None:
@@ -236,8 +284,8 @@ class _Call:
                 headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
             ) from None
         except asyncio.CancelledError:
-            # The caller left. Nothing else closes a row that is still open.
-            await _finish_anyway(self._record("cancelled before the server answered", "499"))
+            # Nothing else closes a row that is still open.
+            await _finish_anyway(self._record("the caller left before a server answered", "499"))
             raise
         except Exception as e:
             logger.exception("speech_crashed", kind=self.kind.name, error_type=type(e).__name__)
@@ -255,6 +303,7 @@ class _Call:
         await self._record(error, "502" if error else None)
 
     async def _started(self, backend_id: Optional[int]) -> None:
+        self.working = True
         async with get_async_db_context() as db:
             await crud.update_request_started(db, self.row_id, backend_id=backend_id)
 
@@ -377,9 +426,14 @@ async def speak(db: Any, *, payload: dict, billed: bool = True, **who: Any) -> S
     call = await _Call.create(
         db, TTS, payload["model"], size={"input_chars": len(payload["input"])}, billed=billed, **who)
     payload = {**payload, "model": call.model}
-    audio = await call.run(lambda url, api_key: _open_audio(url, api_key, payload), hold=True)
     fmt = payload.get("response_format") or "mp3"
-    return SpeechResponse(call, audio, "audio/mpeg" if fmt == "mp3" else f"audio/{fmt}")
+    audio = await call.run(lambda url, api_key: _open_audio(url, api_key, payload), hold=True)
+    try:
+        return SpeechResponse(call, audio, "audio/mpeg" if fmt == "mp3" else f"audio/{fmt}")
+    except Exception:       # only the response gives the slot back
+        await _close_quietly(audio)
+        await call.finish("the response could not be built")
+        raise
 
 
 # -- speech to text -----------------------------------------------------------
@@ -419,7 +473,8 @@ async def _post_recording(url: str, api_key: Optional[str], file: tuple, data: d
             "The audio could not be decoded. It may be empty, truncated, or in an unsupported format — if you "
             "were recording, try a longer capture.", 400)
     if resp.status_code == 404:
-        raise _ServerFailed(f"STT service error: {resp.status_code}", unknown_stt_model(data["model"], default).detail, 400)
+        raise _ServerFailed(f"STT service error: {resp.status_code}", unknown_stt_model(data["model"], default).detail, 400,
+                            retry=True, sick=None)
     raise _bad_status(resp.status_code, f"STT service error: {resp.status_code}", "STT service error")
 
 
@@ -427,9 +482,10 @@ async def transcribe(db: Any, *, file: tuple, data: dict, default: str, timeout:
                      **who: Any) -> httpx.Response:
     """The server's answer for ``file`` (name, bytes, content type). ``data``:
     the other form fields (``model`` is the real name, not an alias);
-    ``default``: the configured model, for the error message. ``who``: user,
+    ``default``: the configured model, its real name too. ``who``: user,
     api_key, http_request, endpoint."""
-    call = await _Call.create(db, STT, data["model"], size={"audio_bytes": len(file[1])}, billed=billed, **who)
+    call = await _Call.create(
+        db, STT, data["model"], size={"audio_bytes": len(file[1])}, billed=billed, default=default, **who)
     data = {**data, "model": call.model}
     resp = await call.run(lambda url, api_key: _post_recording(url, api_key, file, data, timeout, default))
     await _finish_anyway(call.finish())

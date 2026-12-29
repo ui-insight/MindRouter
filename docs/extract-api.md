@@ -159,7 +159,9 @@ timing, status). `parameters` holds the shape: number of fields, the set of
 field types, state length, image and document counts, option flags, the
 requested model name, fallback and DLP outcome.
 
-The audit log shows these requests with the kind (`modality`) `extract`; before 2.9.139 it was `chat`.
+These requests are recorded with `modality` `extract` (`GET /api/admin/audit/{id}` returns it); before
+2.9.139 it was `chat`. On Admin > Audit, recognize them by their endpoint.
+
 **The audit log keeps the request and the answer under the same policy as LLM
 requests** (`AUDIT_LOG_ENABLED` with `AUDIT_LOG_PROMPTS` / `AUDIT_LOG_RESPONSES`,
 `services/systemone_audit.py`):

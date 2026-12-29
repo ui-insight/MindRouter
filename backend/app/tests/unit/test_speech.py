@@ -226,6 +226,22 @@ async def test_another_server_takes_over(monkeypatch, servers, broken):
     assert env.slots(55) == env.slots(57) == 0
 
 
+@pytest.mark.parametrize("ask,kind,ids", [(_say, "tts", (55, 57)), (_hear, "stt", (54, 58))])
+@pytest.mark.parametrize("status", [401, 403, 404])
+async def test_a_server_that_lost_its_model_or_our_key_is_passed_over(monkeypatch, servers, ask, kind, ids, status):
+    """It is idle, so it was chosen again and again while the other one worked."""
+    models = TTS_NAMES if kind == "tts" else [STT_MODEL]
+    env = make_voice_env(monkeypatch, upstream=servers, servers=[server(i, kind, models) for i in ids])
+    servers.answers[f"{kind}-{ids[0]}.test"] = status
+    for _ in range(3):
+        assert (await ask(env)).status_code == 200
+    assert set(env.failures) == {ids[0]}
+    servers.answers[f"{kind}-{ids[1]}.test"] = status       # both: it may be the request
+    env.failures.clear()
+    r = await ask(env)
+    assert r.status_code == (400 if (kind, status) == ("stt", 404) else 502) and env.failures == []
+
+
 @pytest.mark.parametrize("ask", [_say, _hear])
 @pytest.mark.parametrize("broken,detail", [(500, "error"), (502, "error"), (httpx.ConnectError("refused"), "unavailable"),
                                            (httpx.ReadTimeout("slow"), "timed out")])
@@ -293,11 +309,12 @@ async def test_audio_that_breaks_off_is_recorded_as_failed_and_free(env, servers
 # -- the caller leaves --------------------------------------------------------
 
 
-async def _call_app(env, leave):
-    """One speech request as the web server makes it; ``leave`` decides when
-    the caller is gone: at a message the app sends."""
+async def _call_app(env, leave, gone=None):
+    """One speech request as the web server makes it. The caller is gone at the
+    message for which ``leave`` is true, or when ``gone`` is set. The web server
+    only reports that: it does not cancel the request."""
     import json
-    gone, sent = asyncio.Event(), []
+    gone, sent = gone or asyncio.Event(), []
     body = [{"type": "http.request", "body": json.dumps({"input": "Hello"}).encode()}]
 
     async def receive():
@@ -346,20 +363,90 @@ async def test_a_response_that_is_never_sent_gives_the_slot_back(env):
     assert env.slots(55) == 0 and env.rows[0]["status"] == "completed"
 
 
-async def test_a_caller_who_leaves_the_queue_closes_the_row(monkeypatch, servers):
-    env = make_voice_env(monkeypatch, upstream=servers, servers=[server(54, "stt", [STT_MODEL], max_concurrent=1)])
-    servers.gate = asyncio.Event()
-    first = asyncio.create_task(_hear(env))
-    await _until(lambda: len(servers.requests) == 1)
-    second = asyncio.create_task(_hear(env))
+@pytest.mark.parametrize("how", ["leaves", "is cancelled"])
+async def test_a_caller_who_leaves_the_queue_uses_no_server(monkeypatch, servers, how):
+    """Stop on the chat page drops the requests for the remaining sentences.
+    They kept their turn, and everyone else waited behind them."""
+    env = make_voice_env(monkeypatch, upstream=servers, servers=[server(55, "tts", TTS_NAMES, max_concurrent=1)])
+    monkeypatch.setattr(env.speech, "LEFT_POLL_SECONDS", 0.02)
+    servers.gate, gone = asyncio.Event(), asyncio.Event()
+    first = asyncio.create_task(_say(env))
+    await _until(lambda: servers.streaming == 1)
+    second = asyncio.create_task(_call_app(env, lambda _message: False, gone))
     await _until(lambda: len(env.rows) == 2)
-    second.cancel()
-    await asyncio.gather(second, return_exceptions=True)
+    if how == "leaves":
+        gone.set()
+        assert (await asyncio.wait_for(second, 5))[0]["status"] == 499
+    else:
+        second.cancel()
+        await asyncio.gather(second, return_exceptions=True)
     await _until(lambda: env.rows[1]["status"] == "failed")
-    assert env.rows[1]["code"] == "499"
+    assert env.rows[1]["code"] == "499" and first.done() is False
     servers.gate.set()
-    assert (await first).status_code == 200 and env.slots(54) == 0
+    assert (await first).status_code == 200 and env.slots(55) == 0
+    assert len(servers.requests) == 1 and env.charged == [(1, 100)]
     assert await env.scheduler.router.queue.get_all_jobs() == []
+
+
+async def test_a_recording_a_server_works_on_is_finished(env, servers, monkeypatch):
+    """The server would work on for a while, beyond its limit."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(env.speech, "LEFT_POLL_SECONDS", 0.01)
+    servers.gate = asyncio.Event()
+    left = SimpleNamespace(client=None, headers={}, is_disconnected=AsyncMock(return_value=True))
+    task = asyncio.create_task(env.speech.transcribe(
+        AsyncMock(), user=SimpleNamespace(id=1), api_key=SimpleNamespace(id=2), endpoint=TRANSCRIPTIONS,
+        http_request=left, file=("a.mp3", b"x", "audio/mpeg"), data={"model": STT_MODEL}, default=STT_MODEL, timeout=9))
+    await _until(lambda: len(servers.requests) == 1)
+    await asyncio.sleep(0.05)
+    assert env.slots(54) == 1 and not task.done()
+    servers.gate.set()
+    await task
+    assert env.rows[0]["status"] == "completed" and env.charged == [(1, 200)] and env.slots(54) == 0
+
+
+async def test_a_cancelled_request_does_not_keep_what_it_got(env, servers):
+    """The server stops while the first audio arrives."""
+    from types import SimpleNamespace
+    call = env.speech._Call(env.speech.TTS, None, "kokoro", None, None, None,
+                            SimpleNamespace(id=1, request_uuid="u"), 100, True)
+    env.rows.append({})
+    closed = []
+
+    class Audio:
+        async def aclose(self):
+            closed.append(True)
+
+    async def answered():
+        return Audio()
+
+    await call._drop(asyncio.ensure_future(answered()))
+    assert closed == [True] and env.rows[0]["status"] == "failed" and env.charged == []
+
+
+async def test_a_format_that_cannot_be_a_header_is_refused_first(env, servers):
+    """It took a place that only the answer gives back, and then the answer
+    could not be built."""
+    r = await _say(env, response_format="\u97f3")
+    assert r.status_code == 400 and servers.requests == [] and env.rows == [] and env.slots(55) == 0
+
+
+async def test_a_response_that_cannot_be_built_gives_the_slot_back(env, servers):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    with pytest.raises(UnicodeEncodeError):
+        await env.speech.speak(
+            AsyncMock(), user=SimpleNamespace(id=1), api_key=SimpleNamespace(id=2), endpoint=SPEECH,
+            http_request=SimpleNamespace(client=None, headers={}),
+            payload={"model": "kokoro", "input": "Hi", "response_format": "\u97f3"})
+    assert env.slots(55) == 0 and servers.closed == 1 and env.rows[0]["status"] == "failed"
+
+
+async def test_the_callers_address_is_recorded_not_the_proxys(env):
+    async with client_for(env.app) as client:
+        await client.post(SPEECH, json={"input": "Hi"}, headers={"x-forwarded-for": "1.1.1.1, 192.0.2.7"})
+    assert env.rows[0]["client_ip"] == "192.0.2.7"
 
 
 # -- which server -------------------------------------------------------------
@@ -383,6 +470,15 @@ async def test_only_servers_with_the_model_are_asked(monkeypatch, servers):
     for _ in range(3):
         assert (await _hear(env, model="Systran/small")).status_code == 200
     assert set(servers.hosts) == {"stt-58.test"}
+
+
+async def test_the_configured_model_is_asked_for_even_if_no_server_listed_it(monkeypatch, servers):
+    """A server is asked for its models only now and then: one installed since
+    then, and set on Admin > Voice Config, stopped all transcription."""
+    env = make_voice_env(monkeypatch, upstream=servers, servers=[server(54, "stt", ["Systran/small"])])
+    assert (await _hear(env)).status_code == (await _hear(env, "/chat/api/stt")).status_code == 200
+    assert [row["model"] for row in env.rows] == [STT_MODEL] * 2
+    assert (await _hear(env, model="made/up")).status_code == 400 and len(servers.requests) == 2
 
 
 async def test_a_server_that_lists_no_models_is_asked(monkeypatch, servers):
@@ -444,6 +540,11 @@ async def test_the_chat_page_is_scheduled_and_recorded_but_not_charged(env, serv
     assert [(row["endpoint"], row["model"], row["backend_id"], row["status"], row["tokens"]) for row in env.rows] == [
         ("/chat/api/tts", "kokoro", 55, "completed", 0), ("/chat/api/stt", STT_MODEL, 54, "completed", 0)]
     assert env.charged == [] and env.quota_check.await_count == 0 and env.slots(55) == env.slots(54) == 0
+
+
+async def test_the_openedai_provider_means_its_model(env, servers):
+    env.config["voice.tts_provider"] = "openedai"
+    assert (await _say(env, "/chat/api/tts")).status_code == 200 and env.rows[0]["model"] == "tts-1"
 
 
 async def test_the_chat_page_hears_about_failures(env, servers):

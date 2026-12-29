@@ -605,7 +605,7 @@ Key nginx parameters in the production config that operators may need to adjust:
 | `proxy_send_timeout` | `780s` | Timeout for sending data to the proxied server |
 | `proxy_connect_timeout` | `60s` | Timeout for establishing a connection to the backend |
 
-The shipped `780s` read/send timeouts cover the app's worst case: a wait for a free backend (`BACKEND_REQUEST_TIMEOUT` / 2, 150s by default) plus either `BACKEND_RETRY_MAX_ATTEMPTS` (default 3) attempts of `BACKEND_REQUEST_TIMEOUT_PER_ATTEMPT` (default 180s), or one image job of `BACKEND_IMAGE_REQUEST_TIMEOUT` (default 600s). If you raise those settings, raise `proxy_read_timeout` to stay ahead of them; otherwise nginx cuts the connection before the backend answers.
+The shipped `780s` read/send timeouts cover the app's worst case: a wait for a free backend (`BACKEND_REQUEST_TIMEOUT` / 2, 150s by default) plus either `BACKEND_RETRY_MAX_ATTEMPTS` (default 3) attempts of `BACKEND_REQUEST_TIMEOUT_PER_ATTEMPT` (default 180s), or one image job of `BACKEND_IMAGE_REQUEST_TIMEOUT` (default 600s). A transcription can wait 120s and then take 600s. If you raise those settings, raise `proxy_read_timeout` to stay ahead of them; otherwise nginx cuts the connection before the backend answers.
 
 After editing `nginx/nginx.conf`, apply it with `docker compose -f docker-compose.prod.yml exec nginx nginx -s reload`.
 
@@ -788,8 +788,8 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 [Update Application](#update-application) works unchanged, and the schema change takes no noticeable time. If you use speech, check three things:
 
 - **Max Concurrent of the speech servers** (Admin → Backends) now applies. Before, speech requests ignored it. Requests above it wait, and get a `503` after 30 seconds (text to speech) or 120 (speech to text).
-- **Disabling every registered speech server now stops speech**, also when `voice.tts_url` or `voice.stt_url` names one of them.
-- **A text-to-speech request for a model no server has** now gets a `404`. Before, the name was passed on, and a server that ignores it answered.
+- **Disabling every registered speech server now stops speech**, also when `voice.tts_url` or `voice.stt_url` names one of them. If the setting names a server that is not registered, speech continues there: clear the setting, or switch speech off on Admin → Chat Config.
+- **A text-to-speech request for a model no server has** now gets a `404`. Before, the name was passed on, and a server that ignores it answered. With the provider `openedai` (Admin → Chat Config), read-aloud now asks for `tts-1`, so a server must have that model.
 
 **If a speech, image or video server was saved on Admin → Backends in an earlier version**, check its engine: the form could not show these engines and saved them as Ollama.
 

@@ -865,6 +865,10 @@ class BackendRegistry:
                 stub.url = new_url
                 stub.engine = new_engine
                 self._adapters[backend_id] = self._create_adapter(stub)
+                if new_engine != old_engine or new_url != old_url:
+                    # Its models were deleted, or may be others: ask the server
+                    # again at its next health check.
+                    self._capabilities.pop(backend_id, None)
 
             # Reconcile node-backend mapping if node_id changed
             clear_fields = set(kwargs.get("_clear_fields", []))

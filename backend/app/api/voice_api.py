@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.auth import authenticate_request
 from backend.app.api.model_availability import model_availability, openai_error
+from backend.app.core.client_ip import get_client_ip
 from backend.app.core.quota_budget import effective_token_budget, token_quota_exceeded
 from backend.app.core.rpm_limits import enforce_rpm, real_model_name
 from backend.app.core.telemetry.registry import get_registry
@@ -46,6 +47,7 @@ router = APIRouter(prefix="/v1/audio", tags=["voice"])
 # otherwise let a hostile model name become stored XSS in admin request views.
 # This is a FORMAT check only; services/speech.py checks that a server has it.
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:/\-]{1,128}$")
+_AUDIO_FORMAT_RE = re.compile(r"^[A-Za-z0-9_\-]{1,16}\Z")
 
 
 def _validate_model_format(model: str) -> None:
@@ -105,7 +107,7 @@ async def _record_and_complete(
         endpoint=endpoint,
         model=model,
         modality=modality,
-        client_ip=http_request.client.host if http_request.client else None,
+        client_ip=get_client_ip(http_request),
         user_agent=http_request.headers.get("user-agent"),
     )
 
@@ -149,6 +151,9 @@ async def tts_speech(
     await _check_quota(db, user, api_key, model=model)
 
     _validate_model_format(body.model)
+    # It becomes part of the answer's Content-Type.
+    if body.response_format and not _AUDIO_FORMAT_RE.match(body.response_format):
+        raise HTTPException(status_code=400, detail="Invalid response_format")
 
     if not body.input.strip():
         raise HTTPException(status_code=400, detail="No text provided")
@@ -258,13 +263,12 @@ async def stt_transcriptions(
     """
     user, api_key = auth
 
-    stt_default = await crud.get_config_json(db, "voice.stt_model", "whisper-large-v3-turbo")
+    stt_default = real_model_name(await crud.get_config_json(db, "voice.stt_model", None) or "whisper-large-v3-turbo")
     requested_model = (model or "").strip()
     if not requested_model or requested_model.lower() in _STT_MODEL_ALIASES:
         stt_model = stt_default
     else:
-        stt_model = requested_model
-    stt_model = real_model_name(stt_model)
+        stt_model = real_model_name(requested_model)
 
     await _check_quota(db, user, api_key, model=stt_model)
 

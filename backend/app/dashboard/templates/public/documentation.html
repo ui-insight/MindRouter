@@ -334,7 +334,7 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
 
                 <h3>Model Name Matching</h3>
                 <p>Model names in requests are matched <strong>exactly</strong> against the model catalog. There is no prefix matching and no fuzzy matching &mdash; the <code>model</code> field must exactly match either a model name or a configured alias as listed by <code>/v1/models</code> or <code>/api/tags</code>.</p>
-                <p><strong>Aliases</strong> are resolved on every inference endpoint (chat completions, completions, embeddings, rerank, score, tokenize, OCR, images, video, Ollama, Anthropic, and Responses). Alias entries are listed alongside real models in <code>/v1/models</code> and <code>/api/tags</code>, inheriting the target's metadata and adding <code>"is_alias": true</code> and <code>"alias_target": "&lt;real model name&gt;"</code>. Aliases are administrator-defined (Admin &gt; Models, stored in the <code>model_aliases</code> table), so the set published on any given deployment is purely a matter of local configuration. A common convention is to name them for an intent rather than a model version &mdash; for example <code>default-llm</code>, <code>default-llm-large</code>, <code>default-agent</code>, <code>default-coder</code>, <code>default-embedding</code> &mdash; so clients can pin a role and let the operator repoint it as models are upgraded.</p>
+                <p><strong>Aliases</strong> are resolved on every inference endpoint (chat completions, completions, embeddings, rerank, score, tokenize, OCR, images, video, speech, transcription, Ollama, Anthropic, and Responses). Alias entries are listed alongside real models in <code>/v1/models</code> and <code>/api/tags</code>, inheriting the target's metadata and adding <code>"is_alias": true</code> and <code>"alias_target": "&lt;real model name&gt;"</code>. Aliases are administrator-defined (Admin &gt; Models, stored in the <code>model_aliases</code> table), so the set published on any given deployment is purely a matter of local configuration. A common convention is to name them for an intent rather than a model version &mdash; for example <code>default-llm</code>, <code>default-llm-large</code>, <code>default-agent</code>, <code>default-coder</code>, <code>default-embedding</code> &mdash; so clients can pin a role and let the operator repoint it as models are upgraded.</p>
 
                 <h3>OpenAI-Compatible Endpoints</h3>
                 <p>These endpoints accept and return data in the OpenAI API format. Any OpenAI-compatible client or SDK can be pointed at MindRouter by changing the base URL.</p>
@@ -2019,7 +2019,7 @@ curl -X PATCH https://mindrouter.example.edu/api/admin/users/42 \
                 <p>Once streaming has begun and the first chunk has been sent to the client, a backend failure <strong>terminates the SSE stream immediately</strong> with no error event. The client receives an abrupt end-of-stream. Retries are not possible after the first chunk because the response format has already been committed.</p>
                             <h3>Silence Limits on a Stream</h3>
                 <p>A streamed response is watched for silence with two separate limits. Before the <strong>first byte</strong> arrives the limit is <code>BACKEND_REQUEST_TIMEOUT_PER_ATTEMPT</code> (180 s): a backend that says nothing at all is treated as hung, and the request is retried on another replica. Once the stream <strong>has started</strong>, the limit is <code>BACKEND_STREAM_IDLE_TIMEOUT</code> (600 s). The second is longer on purpose: some model servers send a tool call only when it is complete (Kimi K3 on vLLM does), so an agent writing a large file through one tool call produces minutes of silence in the middle of a healthy response. A stream that exceeds either limit ends with an error that says which one was hit.</p>
-                <p>Two other timeouts can cut a silent stream first: a node's own proxy in front of a backend (commonly <code>proxy_read_timeout 300s</code>), and the front proxy between clients and MindRouter (720 s in the shipped <code>nginx/nginx.conf</code>). Raise the node proxy's value for backends that serve such models.</p>
+                <p>Two other timeouts can cut a silent stream first: a node's own proxy in front of a backend (commonly <code>proxy_read_timeout 300s</code>), and the front proxy between clients and MindRouter (780 s in the shipped <code>nginx/nginx.conf</code>). Raise the node proxy's value for backends that serve such models.</p>
             </section>
 
             <hr>
@@ -3515,14 +3515,15 @@ Hello from MindRouter!</code></pre>
                         <tr><th>HTTP Status</th><th>Condition</th></tr>
                     </thead>
                     <tbody>
-                        <tr><td><code>400</code></td><td>Empty or blank input text (TTS)</td></tr>
-                        <tr><td><code>404</code></td><td>TTS or STT is not enabled by the admin</td></tr>
+                        <tr><td><code>400</code></td><td>Empty or blank input text (TTS); empty or unreadable audio, or an unknown model (STT)</td></tr>
+                        <tr><td><code>404</code></td><td>TTS or STT is not enabled by the admin, or no TTS server has the model</td></tr>
                         <tr><td><code>429</code></td><td>User's token quota exceeded or RPM rate limit hit</td></tr>
-                        <tr><td><code>500</code></td><td>TTS/STT service URL not configured</td></tr>
-                        <tr><td><code>502</code></td><td>Upstream TTS/STT service returned an error, timed out, or is unreachable</td></tr>
+                        <tr><td><code>500</code></td><td>No TTS/STT server is configured</td></tr>
+                        <tr><td><code>502</code></td><td>The TTS/STT servers returned an error, timed out, or are unreachable</td></tr>
+                        <tr><td><code>503</code></td><td>All TTS/STT servers stayed busy (30 seconds for TTS, 120 for STT) or are down; see <code>Retry-After</code></td></tr>
                     </tbody>
                 </table>
-                <p>Failed requests are recorded with the error message but do not deduct tokens from the user's quota.</p>
+                <p>Requests that fail once accepted are recorded with the error message but do not deduct tokens from the user's quota. Requests refused at once (400, 404, 429, 500, or 503 because no server is up) are not recorded.</p>
             </section>
 
             <hr>
@@ -4035,7 +4036,7 @@ Hello from MindRouter!</code></pre>
                         <tr><td><code>MAX_REQUEST_SIZE</code></td><td>int</td><td><code>52428800</code></td><td><strong>Inert.</strong> Defined in <code>settings.py</code> but nothing in the application reads it, so the app enforces no global body limit. The effective limit is the reverse proxy's <code>client_max_body_size</code> (<code>50m</code> in <code>nginx/nginx.conf</code>); raise that, not this.</td></tr>
                         <tr><td><code>BACKEND_REQUEST_TIMEOUT</code></td><td>int</td><td><code>300</code></td><td>Total request timeout (seconds)</td></tr>
                         <tr><td><code>BACKEND_REQUEST_TIMEOUT_PER_ATTEMPT</code></td><td>int</td><td><code>180</code></td><td>Per-attempt timeout (seconds, high for large model prefills). For a streamed response this bounds the wait for the first byte only</td></tr>
-                        <tr><td><code>BACKEND_STREAM_IDLE_TIMEOUT</code></td><td>int</td><td><code>600</code></td><td>How long a stream may stay silent after it has started (seconds). Keep it below the front proxy's <code>proxy_read_timeout</code> (720 s)</td></tr>
+                        <tr><td><code>BACKEND_STREAM_IDLE_TIMEOUT</code></td><td>int</td><td><code>600</code></td><td>How long a stream may stay silent after it has started (seconds). Keep it below the front proxy's <code>proxy_read_timeout</code> (780 s)</td></tr>
                         <tr><td><code>BACKEND_RETRY_MAX_ATTEMPTS</code></td><td>int</td><td><code>3</code></td><td>Max total retry attempts</td></tr>
                         <tr><td><code>STRUCTURED_OUTPUT_RETRY_ON_INVALID</code></td><td>bool</td><td><code>true</code></td><td>Retry on invalid structured output</td></tr>
                     </tbody>

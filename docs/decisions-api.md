@@ -343,7 +343,9 @@ Every request writes a `requests` row (`endpoint`, model, backend, token
 counts, timings, status). Its `parameters` column holds the request's shape
 (question count and types, state length, the requested model name).
 
-The audit log shows these requests with the kind (`modality`) `decision`; before 2.9.139 it was `chat`.
+These requests are recorded with `modality` `decision` (`GET /api/admin/audit/{id}` returns it); before
+2.9.139 it was `chat`. On Admin > Audit, recognize them by their endpoint.
+
 **The audit log keeps the request and the answer under the same policy as LLM
 requests** (`AUDIT_LOG_ENABLED` with `AUDIT_LOG_PROMPTS` /
 `AUDIT_LOG_RESPONSES`, `services/systemone_audit.py`): the caller's original

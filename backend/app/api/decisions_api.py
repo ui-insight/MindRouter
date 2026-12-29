@@ -48,6 +48,7 @@ from backend.app.api.auth import authenticate_request
 from backend.app.api.model_availability import AVAILABLE, model_availability, openai_error
 from backend.app.api.voice_api import _check_quota
 from backend.app.core import redis_client
+from backend.app.core.client_ip import get_client_ip
 from backend.app.core.limit_errors import LimitExceeded
 from backend.app.core.rpm_limits import enforce_model_rpm
 from backend.app.core.scheduler.queue import JobModality
@@ -390,7 +391,7 @@ async def systemone(
                 **dlp_params,
                 **({"fallback_from": fallback["requested"], "fallback_reason": fallback["reason"]} if fallback else {}),
             },
-            client_ip=request.client.host if request.client else None,
+            client_ip=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
         )
 
@@ -656,7 +657,7 @@ async def _record_dlp_block(db, user, api_key, request, endpoint, model, block, 
         db_request = await crud.create_request(
             db=db, user_id=user.id, api_key_id=api_key.id, endpoint=endpoint, model=model,
             modality=Modality.DECISION, parameters=parameters, messages=messages,
-            client_ip=request.client.host if request.client else None,
+            client_ip=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
         )
         await crud.update_request_failed(

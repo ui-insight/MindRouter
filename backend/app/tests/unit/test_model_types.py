@@ -28,7 +28,7 @@ from backend.app.db import crud
 from backend.app.db.models import Backend, BackendEngine, BackendStatus, Modality
 
 ON = {"voice.tts_enabled": True, "voice.stt_enabled": True, "mesh.enabled": True, "decisions.enabled": True,
-      "extract.enabled": True}
+      "extract.enabled": True, "mesh.license_acceptance": {"hunyuan3d21": {"accepted_by": "admin"}}}
 UPSTREAMS = {
     "decisions.upstreams": {"clef": {"url": "http://decision-78.test", "api_key": "secret-1", "images": True}},
     "extract.upstreams": {"clairic": {"url": "http://extract-21.test", "api_key": "secret-2"}},
@@ -56,7 +56,7 @@ def site(monkeypatch):
                                       ("bge-rank", Modality.RERANKING)]),
             2: (_backend(2, "diffusion"), [("flux", Modality.IMAGE_GENERATION)]),
             3: (_backend(3, "video"), [("ltx", Modality.VIDEO_GENERATION)]),
-            4: (_backend(4, "mesh"), [("hunyuan", Modality.MESH_GENERATION)]),
+            4: (_backend(4, "mesh"), [("tencent/Hunyuan3D-2.1", Modality.MESH_GENERATION)]),
             55: (_backend(55, "tts"), [("kokoro", Modality.TTS)]),
             54: (_backend(54, "stt"), [("whisper", Modality.STT)]),
             78: (_backend(78, "decision"), []),
@@ -114,7 +114,7 @@ async def test_all_lists_every_kind_with_its_endpoint(site):
     assert {name: (m["type"], m["endpoint"]) for name, m in models.items() if m["type"] not in models_api.TEXT_TYPES} == {
         "kokoro": ("tts", "/v1/audio/speech"), "my-voice": ("tts", "/v1/audio/speech"),
         "whisper": ("stt", "/v1/audio/transcriptions"), "flux": ("image", "/v1/images/generations"),
-        "ltx": ("video", "/v1/videos"), "hunyuan": ("mesh", "/v1/meshes"),
+        "ltx": ("video", "/v1/videos"), "tencent/Hunyuan3D-2.1": ("mesh", "/v1/meshes"),
         "clef": ("decision", "/v1/systemone"), "clairic": ("extract", "/v1/systemone/extract")}
     assert models["clef"]["backends"] == ["decision-78"] and models["kokoro"]["backends"] == ["tts-55"]
     # No claim they cannot keep: a chat client reads these.
@@ -126,7 +126,7 @@ async def test_all_lists_every_kind_with_its_endpoint(site):
 
 
 @pytest.mark.parametrize("kind,names", [
-    ("tts", {"kokoro", "my-voice"}), ("decision", {"clef"}), ("CHAT", {"qwen", "old", "default-llm"}), ("mesh", {"hunyuan"})])
+    ("tts", {"kokoro", "my-voice"}), ("decision", {"clef"}), ("CHAT", {"qwen", "old", "default-llm"}), ("mesh", {"tencent/Hunyuan3D-2.1"})])
 async def test_one_kind(site, kind, names):
     assert set(await site.ask(f"?type={kind}")) == names
 
@@ -138,7 +138,7 @@ async def test_an_unknown_kind_is_a_400_that_names_them(site):
 
 @pytest.mark.parametrize("key,gone", [
     ("voice.tts_enabled", {"kokoro", "my-voice"}), ("voice.stt_enabled", {"whisper"}), ("img.enabled", {"flux"}),
-    ("vid.enabled", {"ltx"}), ("mesh.enabled", {"hunyuan"}), ("decisions.enabled", {"clef"}),
+    ("vid.enabled", {"ltx"}), ("mesh.enabled", {"tencent/Hunyuan3D-2.1"}), ("decisions.enabled", {"clef"}),
     ("extract.enabled", {"clairic"})])
 async def test_what_is_switched_off_is_not_listed(site, key, gone):
     before = set(await site.ask("?type=all"))
@@ -162,10 +162,26 @@ async def test_speech_set_by_its_url_alone_is_listed(site):
 
 
 async def test_a_speech_server_that_reports_nothing_has_the_configured_model(site):
-    """One that reports other names does not: a request for it is a 400."""
+    """One that reports other names probably does not."""
     assert "whisper-large-v3-turbo" not in await site.ask("?type=stt")
     site.servers[54] = (site.servers[54][0], [])
     assert set(await site.ask("?type=stt")) == {"whisper-large-v3-turbo"}
+
+
+async def test_speech_through_an_unregistered_url_is_listed_next_to_registered_servers(site):
+    """It answers when they cannot."""
+    site.config["voice.tts_url"] = "http://spare.test"
+    site.servers[55][0].status = BackendStatus.UNHEALTHY
+    assert set(await site.ask("?type=tts")) == {"kokoro", "tts-1", "tts-1-hd", "my-voice"}
+    site.config["voice.tts_url"] = "http://TTS-55.test/"        # the server that is down
+    assert await site.ask("?type=tts") == {}
+    site.config["voice.stt_url"] = "http://spare.test"
+    assert set(await site.ask("?type=stt")) == {"whisper", "whisper-large-v3-turbo"}
+
+
+async def test_a_3d_model_that_waits_for_its_license_is_not_listed(site):
+    del site.config["mesh.license_acceptance"]
+    assert await site.ask("?type=mesh") == {}
 
 
 async def test_the_anthropic_list_keeps_its_own_meaning_of_type(site):

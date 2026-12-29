@@ -303,7 +303,7 @@ Common HTTP status codes:
 
 > **Parsing errors:** branch on the HTTP status code, not on the body shape. Outside `/v1/responses` and `/v1/conversations`, `detail` may hold either a string or an `{"error": {...}}` object, so an OpenAI SDK that expects `error.message` at the top level will not find it and may surface the error as an opaque unknown-format failure.
 
-> **Model names are exact match, except for aliases.** MindRouter does not support prefix matching or fuzzy matching -- the `model` field must exactly match either a model name or a configured alias as shown in `/v1/models` or `/api/tags`. Aliases are resolved on every inference endpoint (chat completions, completions, embeddings, rerank, score, tokenize, OCR, images, Ollama, Anthropic, Responses, and video). Alias entries are listed alongside real models in `/v1/models` and `/api/tags`, tagged with `"is_alias": true` and `"alias_target": "<real model name>"`. Aliases are administrator-defined (Admin > Models) and stored in the `model_aliases` table, so the set available on any given deployment is entirely a matter of local configuration. A common convention is to name them for an intent rather than a model version -- for example `default-llm`, `default-llm-large`, `default-agent`, `default-coder`, `default-vision`, `default-embedding` -- so that clients can pin a role and let the operator repoint it as models are upgraded.
+> **Model names are exact match, except for aliases.** MindRouter does not support prefix matching or fuzzy matching -- the `model` field must exactly match either a model name or a configured alias as shown in `/v1/models` or `/api/tags`. Aliases are resolved on every inference endpoint (chat completions, completions, embeddings, rerank, score, tokenize, OCR, images, speech, transcription, Ollama, Anthropic, Responses, and video). Alias entries are listed alongside real models in `/v1/models` and `/api/tags`, tagged with `"is_alias": true` and `"alias_target": "<real model name>"`. Aliases are administrator-defined (Admin > Models) and stored in the `model_aliases` table, so the set available on any given deployment is entirely a matter of local configuration. A common convention is to name them for an intent rather than a model version -- for example `default-llm`, `default-llm-large`, `default-agent`, `default-coder`, `default-vision`, `default-embedding` -- so that clients can pin a role and let the operator repoint it as models are upgraded.
 
 ### OpenAI-Compatible Endpoints
 
@@ -734,7 +734,7 @@ This endpoint accepts and returns data in the Anthropic Messages API format. Ant
 |--------|------|------|-------------|
 | POST | `/anthropic/v1/messages` | API Key | Anthropic Messages API (streaming and non-streaming) |
 | POST | `/v1/messages` | API Key | Same handler, also mounted at the OpenAI base path for clients that append `/v1/messages` to a bare host |
-| GET | `/anthropic/v1/models` | API Key | Model list served at the Anthropic base path (delegates to `/v1/models`; identical response body) |
+| GET | `/anthropic/v1/models` | API Key | Model list served at the Anthropic base path (the text models of `/v1/models`; `type` is always `"model"`, as in Anthropic's list, and `?type=` has no effect) |
 
 #### Messages
 
@@ -881,7 +881,7 @@ The transcription endpoint is designed for short-to-medium audio clips (up to ~1
 | Constraint | Value | Impact |
 |------------|-------|--------|
 | Upload size limit | 50 MB (nginx `client_max_body_size`) | A 1-hour MP3 at 128 kbps is ~57 MB -- over the limit. WAV files are much larger. |
-| Proxy timeout | 600 seconds (10 min, set in `voice_api.py`) | Generous, so the upload size cap usually binds first -- but a very long file can still exceed it. The bundled nginx allows `proxy_read_timeout 720s`, so this application timeout fires first. |
+| Proxy timeout | 600 seconds (10 min, set in `voice_api.py`) | Generous, so the upload size cap usually binds first -- but a very long file can still exceed it. The bundled nginx allows `proxy_read_timeout 780s`, so this application timeout fires first. |
 | Memory buffering | Entire file read into RAM | Large uploads spike container memory since the file is fully buffered before forwarding. |
 | No chunking | Single request per file | There is no server-side segmentation -- one file = one request to the upstream STT service. |
 | Flat quota cost | Same cost regardless of duration | A 1-hour file costs the same 200 tokens as a 5-second clip. |
@@ -2004,9 +2004,11 @@ Both endpoints require API key authentication and deduct a configurable fixed to
 **Which server answers.** Speech servers registered as `tts` or `stt` backends are scheduled like chat servers (`services/speech.py`, `core/scheduler/upstream_dispatch.py`):
 
 - The request goes to the least busy healthy server that has the model. *Max Concurrent* of the backend applies across all workers, where a worker sees another's requests after a quarter of a second at most, so a sudden burst can exceed it by a few. A text-to-speech request keeps its place until the last audio is sent.
+- The configured speech-to-text model (`voice.stt_model`) is asked for even if no server listed it: servers are asked for their models at registration, on Refresh and at a restart, so a newly installed one may be missing from the list.
 - When all are busy the request waits its turn by fair share, up to 30 seconds for text to speech and 120 for speech to text, then gets a `503` with `Retry-After`.
 - When a server fails before it has sent any audio, another one is tried. A timeout is not tried again.
-- `voice.tts_url` / `voice.stt_url` is one more server, used when no registered one is available. If it names a registered server, that server's state counts: **when every speech server is disabled or down, speech is off**, whatever the setting says.
+- A caller who leaves while waiting leaves the queue, and is not charged.
+- `voice.tts_url` / `voice.stt_url` is one more server, used when no registered one is available. If it names a registered server, that server's state counts: **when every registered speech server is disabled or down and the setting names one of them or none, speech is off**. A server that is not registered keeps answering.
 
 **What is recorded.** Each request is in the audit log from the moment it waits, with its model, server, time and outcome, also from the chat page (`/chat/api/tts`, `/chat/api/stt`), which does not count toward limits or quota. The text and the audio are not stored, only their size (`input_chars`, `audio_bytes`).
 
@@ -2045,13 +2047,13 @@ The Voice API does not perform any audio processing itself -- it forwards reques
 
 **STT upload constraints:**
 - **50 MB** maximum upload size (the reverse proxy's `client_max_body_size`, set to `50m` in the bundled `nginx/nginx.conf`)
-- **600-second** (10-minute) proxy timeout to the upstream Whisper service, set in `voice_api.py`. The bundled nginx sets `proxy_read_timeout 720s`, so the application timeout is the one that fires first.
+- **600-second** (10-minute) proxy timeout to the upstream Whisper service, set in `voice_api.py`. The bundled nginx sets `proxy_read_timeout 780s`, so the application timeout is the one that fires first.
 - The entire audio file is buffered in memory before forwarding
 - No server-side audio segmentation or chunking
 
 The 50 MB upload cap, not the timeout, is what usually binds: 50 MB is roughly 52 minutes of 128 kbps MP3 (a one-hour file at that bitrate is about 57 MB), and higher bitrates or uncompressed WAV reach it far sooner. Within that size, a request survives up to 10 minutes of upstream transcription. Clients should still split long audio into chunks -- it keeps each upload well under both ceilings, avoids buffering a large file in RAM, and gives per-segment error recovery. See [STT Limitations & Long Audio](#stt-limitations--long-audio) in the API Reference for code examples.
 
-**Quota model:** Both TTS and STT use a flat per-request token cost regardless of input size. Admins can adjust the cost via the Voice API Config page. A failed request is free. Text to speech is charged when the audio ends, or when the caller stops listening.
+**Quota model:** Both TTS and STT use a flat per-request token cost regardless of input size. Admins can adjust the cost via the Voice API Config page. A failed request is free, and so is one whose caller left while it waited. Text to speech is charged when the audio ends, or when the caller stops listening.
 
 ### DB Config Keys
 
@@ -2384,7 +2386,7 @@ Colors, organization name, and logo selections are `branding.*` rows in `app_con
 | `MAX_REQUEST_SIZE` | int | `52428800` | Defined in `settings.py`, but **nothing in the application reads it** -- the app enforces no global body limit. The real ceiling is the reverse proxy: `client_max_body_size 50m` in the bundled `nginx/nginx.conf`, which is what returns `413` |
 | `BACKEND_REQUEST_TIMEOUT` | int | `300` | Total request timeout (seconds) |
 | `BACKEND_REQUEST_TIMEOUT_PER_ATTEMPT` | int | `180` | Per-attempt timeout (seconds). For a streamed response this bounds the wait for the **first byte** only |
-| `BACKEND_STREAM_IDLE_TIMEOUT` | int | `600` | How long a stream may stay silent **after it has started** (seconds). Longer than the first-byte limit because a model whose server sends a tool call only once it is complete (Kimi K3 on vLLM) is silent for as long as the call takes to write. Keep it below the front proxy's `proxy_read_timeout` (720 s); a node's own proxy in front of a backend may cut the connection sooner |
+| `BACKEND_STREAM_IDLE_TIMEOUT` | int | `600` | How long a stream may stay silent **after it has started** (seconds). Longer than the first-byte limit because a model whose server sends a tool call only once it is complete (Kimi K3 on vLLM) is silent for as long as the call takes to write. Keep it below the front proxy's `proxy_read_timeout` (780 s); a node's own proxy in front of a backend may cut the connection sooner |
 | `BACKEND_RETRY_MAX_ATTEMPTS` | int | `3` | Max total retry attempts |
 | `MODEL_LOOKUP_RETRY_ATTEMPTS` | int | `2` | When a configured model has no healthy backend, how many more times routing looks before answering 503 + `Retry-After` (0 = answer at once). Unknown model names are a 404 without waiting |
 | `MODEL_LOOKUP_RETRY_PAUSE_SECONDS` | float | `2.0` | Pause between those looks |
