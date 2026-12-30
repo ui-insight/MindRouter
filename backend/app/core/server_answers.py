@@ -108,11 +108,12 @@ async def answer_lines(
     response: httpx.Response, max_bytes: int = 64 * 1024, max_lines: int = 5_000_000
 ) -> AsyncIterator[str]:
     """The lines of a streamed answer. Raises BadAnswer when one is longer than
-    `max_bytes`, which httpx would collect without limit, or when there are more
-    than `max_lines`."""
+    `max_bytes`, which httpx would collect without limit, or comes in too many
+    pieces, or when there are more than `max_lines`."""
     if _is_compressed(response):
         raise BadAnswer(COMPRESSED)  # a few KB can unpack to gigabytes
-    rest, count = b"", 0
+    rest, count, pieces = b"", 0, 0
+    max_pieces = 100 + max_bytes // 500
     async for chunk in response.aiter_bytes():
         *lines, rest = (rest + chunk).split(b"\n")
         count += max(len(lines), 1)
@@ -122,6 +123,9 @@ async def answer_lines(
             yield line.decode("utf-8", "replace").strip()
         if len(rest) > max_bytes:
             raise BadAnswer(f"a line larger than {max_bytes} bytes")
+        pieces = 0 if lines else pieces + 1
+        if pieces > max_pieces:
+            raise BadAnswer(f"a line in more than {max_pieces} pieces")
     if rest:
         yield rest.decode("utf-8", "replace").strip()
 

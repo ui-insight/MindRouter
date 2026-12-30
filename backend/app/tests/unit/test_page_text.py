@@ -119,8 +119,12 @@ def test_an_answer_cannot_bring_its_own_styles_forms_or_ids():
         assert rule in rules
     # Bootstrap's classes would do what styles are forbidden for
     assert "filter(c => c.startsWith('language-'))" in chat
-    # A drawing or a formula can be larger than its box
+    # A drawing or a formula can be larger than its box. The box is as wide as the
+    # message, or the first digits of a list that starts at 1969 would be cut off.
     assert re.search(r"\.message-content \{[^}]*overflow-x: auto;[^}]*overflow-y: hidden;", chat)
+    for side in ("1.5rem", "0.6rem"):
+        assert re.search(r"\.message \{[^}]*padding: [\d.]+rem %s;" % side, chat)
+        assert re.search(r"\.message-content \{[^}]*padding: 0\.5rem %s;\s+margin: -0\.5rem -%s;" % (side, side), chat)
     assert "if (node.nodeName === 'INPUT' && node.getAttribute('type') !== 'checkbox') { node.remove(); return; }" in chat
     # Older versions let crafted HTML through; the checksum keeps the file as it was tested.
     version, integrity = re.search(r'dompurify@([\d.]+)/dist/purify\.min\.js" integrity="(sha384-[^"]+)" crossorigin="anonymous"', chat).groups()

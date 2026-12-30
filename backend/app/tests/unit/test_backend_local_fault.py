@@ -248,6 +248,11 @@ async def test_the_log_says_once_why_a_server_became_unhealthy(reg_mod, tmodels,
     r._adapters[8] = _StubAdapter(health)
     backend.status = reg_mod.BackendStatus.UNHEALTHY
     await failed_checks()
+    # And when the reason is another one, for example after a change of the address
+    r._adapters[8] = _StubAdapter(tmodels.BackendHealth(is_healthy=False, status_code=503))
+    for _ in range(2):
+        await r._check_backend_health(8)
+    assert [kw["error"] for _, kw in logged] == ["Connection timeout", "HTTP 503"]
 
 
 @pytest.mark.asyncio
@@ -280,7 +285,7 @@ async def test_a_slow_first_discovery_runs_only_once_at_a_time(reg_mod, tmodels,
 
 
 @pytest.mark.asyncio
-async def test_what_the_old_address_said_is_dropped(reg_mod, monkeypatch):
+async def test_what_a_replaced_connection_said_is_dropped_and_asked_again(reg_mod, monkeypatch):
     from types import SimpleNamespace
 
     r, db, _ = _registry_with(reg_mod, monkeypatch)
@@ -288,10 +293,11 @@ async def test_what_the_old_address_said_is_dropped(reg_mod, monkeypatch):
 
     class Old:
         async def discover_capabilities(self):
-            r._adapters[8] = new  # the address is changed while the old server is asked
+            r._adapters[8] = new  # a new address or a reload while the server is asked
             return SimpleNamespace(models=[], engine_version="1", is_healthy=True)
 
     r._adapters[8] = Old()
+    r._capabilities[8] = "what an earlier discovery found"  # would keep the next poll from asking
     await r._discover_backend(8)
     assert 8 not in r._capabilities and db.entered == 0
 

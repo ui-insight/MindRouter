@@ -445,3 +445,13 @@ async def test_lines_are_split_across_pieces():
     response = httpx.Response(200, content=pieces())
     with pytest.raises(sa.BadAnswer, match="more than 2 lines"):
         [line async for line in sa.answer_lines(response, max_lines=2)]
+
+    async def bytewise(length):
+        for _ in range(3):
+            for _ in range(length):
+                yield b"x"
+            yield b"\n"
+
+    assert [line async for line in sa.answer_lines(httpx.Response(200, content=bytewise(102)), 1000)] == ["x" * 102] * 3
+    with pytest.raises(sa.BadAnswer, match="a line in more than 102 pieces"):
+        [line async for line in sa.answer_lines(httpx.Response(200, content=bytewise(103)), 1000)]

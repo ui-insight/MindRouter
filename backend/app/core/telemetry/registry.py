@@ -123,7 +123,7 @@ class BackendRegistry:
         self._adapters: Dict[int, OllamaAdapter | VLLMAdapter] = {}
         self._capabilities: Dict[int, BackendCapabilities] = {}
         self._first_discoveries: set[int] = set()  # backend ids, while running
-        self._unhealthy_logged: set[int] = set()  # backend ids, until healthy again
+        self._unhealthy_logged: Dict[int, str] = {}  # the last reason, until healthy again
         self._telemetry: Dict[int, TelemetrySnapshot] = {}
         self._lock = asyncio.Lock()
         # Bound concurrent capability discovery: a fresh worker otherwise fires
@@ -1333,7 +1333,7 @@ class BackendRegistry:
 
             self._sweep_local_faults.discard(backend_id)
             if health.is_healthy:
-                self._unhealthy_logged.discard(backend_id)
+                self._unhealthy_logged.pop(backend_id, None)
 
             # Update database
             async with get_async_db_context() as db:
@@ -1377,13 +1377,14 @@ class BackendRegistry:
                         if next_status is not None:
                             # Failed requests or a discovery may have set the status
                             # already, without a reason in the log.
-                            if backend_id not in self._unhealthy_logged:
-                                self._unhealthy_logged.add(backend_id)
+                            reason = health.error_message or f"HTTP {health.status_code}"
+                            if self._unhealthy_logged.get(backend_id) != reason:
+                                self._unhealthy_logged[backend_id] = reason
                                 logger.warning(
                                     "backend_unhealthy",
                                     backend_id=backend_id,
                                     name=backend.name,
-                                    error=health.error_message or f"HTTP {health.status_code}",
+                                    error=reason,
                                 )
                             await crud.update_backend_status(
                                 db=db,
@@ -1442,7 +1443,11 @@ class BackendRegistry:
 
             async with self._lock:
                 if self._adapters.get(backend_id) is not adapter:
-                    return  # its address changed meanwhile: these are not its models
+                    # Replaced meanwhile, by a new address or a reload, and its client
+                    # closed: the answers may be another server's, or incomplete. The
+                    # next health check asks again.
+                    self._capabilities.pop(backend_id, None)
+                    return
                 self._capabilities[backend_id] = caps
 
             # Update database with discovered info.  Retry on deadlock —

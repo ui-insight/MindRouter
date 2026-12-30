@@ -125,11 +125,14 @@ async def test_send_one_without_logo_is_plain_alternative(monkeypatch):
         async def send_message(self, msg):
             captured["msg"] = msg
 
-    html = es._wrap_html("<p>hi</p>", base_url="https://x")
+    html = es._wrap_html("<p>R&amp;D &#x27;code&#x27; &lt;b&gt;</p>", base_url="https://x")
     await es._send_one(FakeSMTP(), "a@x", "b@y", "S", html)
     msg = captured["msg"]
     assert msg.get_content_type() == "multipart/alternative"
     assert not any(p.get_content_type().startswith("image/") for p in msg.walk())
+    parts = {p.get_content_type(): p.get_payload(decode=True).decode() for p in msg.walk() if not p.is_multipart()}
+    assert "R&D 'code' <b>" in parts["text/plain"]  # characters, not their HTML codes
+    assert "R&amp;D &#x27;code&#x27; &lt;b&gt;" in parts["text/html"]
 
 
 # ---------------------------------------------------------------------------
