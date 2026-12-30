@@ -273,7 +273,8 @@
             const badge = document.createElement('span');
             badge.className = 'badge bg-primary d-flex align-items-center gap-1';
             badge.dataset.userId = newUser.id;
-            badge.innerHTML = newUser.username + ' <button type="button" class="btn-close btn-close-white" style="font-size:0.5rem;" aria-label="Remove"></button>';
+            badge.textContent = newUser.username + ' ';
+            badge.insertAdjacentHTML('beforeend', '<button type="button" class="btn-close btn-close-white" style="font-size:0.5rem;" aria-label="Remove"></button>');
             badge.querySelector('.btn-close').addEventListener('click', () => {
                 selectedUserIds.delete(String(newUser.id));
                 badge.remove();

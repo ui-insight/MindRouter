@@ -322,7 +322,7 @@ class TestGetGpuInfo:
         body = b"\x1b[2Jcleared\r\nnext line " + b"x" * 5000
         await _ask(_http(body, "500 Internal Server Error"))
         logged = logger.warning.call_args.kwargs["body"]
-        assert logged.startswith("[2Jclearednext line xxx")
+        assert logged.startswith("[2Jcleared next line xxx")
         assert len(logged) == 200
 
 
@@ -385,7 +385,7 @@ class TestUntrustedValues:
 
         assert power({"instantaneous_watts": 850, "average_watts": -3}).instantaneous_watts == 850
         assert power({"instantaneous_watts": 850, "average_watts": -3}).average_watts is None
-        assert power({"error": "ipmitool\nfailed" * 100}).error == ("ipmitoolfailed" * 100)[:200]
+        assert power({"error": "ipmitool\nfailed" * 100}).error == ("ipmitool failed" * 100)[:200]
         assert power(None) is power({}) is power("850 W") is power([850]) is None
 
 

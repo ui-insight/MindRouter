@@ -150,6 +150,13 @@
     .message-content {
         font-size: 0.95rem;
         line-height: 1.6;
+        /* Nothing in an answer reaches beyond it: a drawing or a formula could
+           cover the messages around it. The box takes in the side padding of
+           .message, where the longer numbers of a list stand. */
+        overflow-x: auto;
+        overflow-y: hidden;
+        padding: 0.5rem 1.5rem;
+        margin: -0.5rem -1.5rem;
     }
     .message-content p:last-child { margin-bottom: 0; }
 
@@ -727,7 +734,7 @@
         .chat-header { padding: 0.4rem 0.5rem; gap: 0.4rem; flex-wrap: wrap; }
         .chat-main { max-width: 100vw; overflow-x: hidden; }
         .message { padding: 0.5rem 0.6rem; max-width: 100%; box-sizing: border-box; }
-        .message-content { overflow-wrap: break-word; word-break: break-word; }
+        .message-content { overflow-wrap: break-word; word-break: break-word; padding: 0.5rem 0.6rem; margin: -0.5rem -0.6rem; }
         .chat-input-area { padding: 0.4rem 0.5rem calc(0.75rem + env(safe-area-inset-bottom, 0px)); }
         .chat-input-wrapper { padding: 0.5rem; border-radius: 0.75rem; }
         .chat-input-row textarea { min-height: 2.8rem; font-size: 16px; }
@@ -949,7 +956,7 @@
 {% block extra_js %}
 <script src="https://cdn.jsdelivr.net/npm/marked@12.0.0/marked.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/highlight.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/dompurify@3.0.8/dist/purify.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dompurify@3.5.2/dist/purify.min.js" integrity="sha384-Zde7GXYEqivtf6MDEdlJYlSvFw8HvMuFNe97MxA/ZaALvsMNSB/+vUheqcIZyTlL" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"></script>
 <script>
@@ -1398,11 +1405,42 @@ document.addEventListener('mr-theme-changed', function(e) {
         return div;
     }
 
+    // What an answer may contain is stricter than DOMPurify's own rules. It must
+    // not cover the page or ask for a password, so no styles, no classes (Bootstrap's
+    // would do the same) and no form fields. Nor may it have ids or data attributes
+    // that this page's own scripts would find: ids get the prefix "user-content-".
+    const ANSWER_HTML = {
+        FORBID_TAGS: ['style', 'form', 'dialog', 'button', 'select', 'textarea'],
+        FORBID_ATTR: ['style', 'for', 'popover', 'popovertarget'],
+        ALLOW_DATA_ATTR: false,
+        SANITIZE_NAMED_PROPS: true,
+    };
+    DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+        if (data.attrName !== 'class') return;
+        // marked marks the language of a code block with a class
+        data.attrValue = data.attrValue.split(/\s+/).filter(c => c.startsWith('language-')).join(' ');
+        data.keepAttr = data.attrValue !== '';
+    });
+    DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+        // Of the input fields only the boxes of a task list stay
+        if (node.nodeName === 'INPUT' && node.getAttribute('type') !== 'checkbox') { node.remove(); return; }
+        // Links, image maps and SVG parts that point to an id follow it to its new
+        // name. DOMPurify leaves a name alone that has the prefix already.
+        const inSvg = node.namespaceURI === 'http://www.w3.org/2000/svg';
+        for (const { name, value } of [...(node.attributes || [])]) {
+            if (['href', 'xlink:href', 'usemap'].includes(name)) {
+                if (/^#(?!user-content-)./.test(value)) node.setAttribute(name, '#user-content-' + value.slice(1));
+            } else if (inSvg && /url\(\s*["']?#/.test(value)) {
+                node.setAttribute(name, value.replace(/(url\(\s*["']?#)(?!user-content-)/g, '$1user-content-'));
+            }
+        }
+    });
+
     function renderContent(role, content) {
         if (role === 'user') return escapeHtml(content || '').replace(/\n/g, '<br>');
         const protected_ = protectMath(content || '');
         const html = marked.parse(protected_);
-        return DOMPurify.sanitize(html);
+        return DOMPurify.sanitize(html, ANSWER_HTML);
         // Note: %%MATH%% tokens remain in the HTML — they are restored
         // in the DOM (via restoreMathInDom) after innerHTML is set.
     }
@@ -1502,7 +1540,7 @@ document.addEventListener('mr-theme-changed', function(e) {
         if (!_streamRenderedEl) return;
         const protected_ = protectMath(_streamFullContent || '');
         const html = marked.parse(protected_);
-        _streamRenderedEl.innerHTML = DOMPurify.sanitize(html);
+        _streamRenderedEl.innerHTML = DOMPurify.sanitize(html, ANSWER_HTML);
         restoreMathInDom(_streamRenderedEl);
         renderMath(_streamRenderedEl);
         if (_streamTailEl) {
@@ -1794,7 +1832,7 @@ document.addEventListener('mr-theme-changed', function(e) {
     function escapeHtml(text) {
         const div = document.createElement('div');
         div.textContent = text;
-        return div.innerHTML;
+        return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');  // also used in attributes
     }
 
     // ---------------------------------------------------------------

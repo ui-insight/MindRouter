@@ -39,6 +39,14 @@ from typing import Optional
 
 import httpx
 
+from backend.app.core.server_answers import (
+    Answer,
+    BadAnswer,
+    error_text,
+    fetch,
+    server_client,
+    text,
+)
 from backend.app.core.telemetry.models import (
     ERROR_KIND_TIMEOUT,
     BackendCapabilities,
@@ -72,10 +80,7 @@ class DlpAdapter:
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client."""
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(
-                base_url=self.base_url,
-                timeout=self.timeout,
-            )
+            self._client = server_client(base_url=self.base_url, timeout=self.timeout)
         return self._client
 
     async def close(self) -> None:
@@ -99,7 +104,7 @@ class DlpAdapter:
         try:
             client = await self._get_client()
 
-            response = await client.get("/healthz")
+            response = await fetch(client, "GET", "/healthz", timeout=self.timeout)
             latency_ms = (time.monotonic() - start_time) * 1000
 
             if response.status_code == 200:
@@ -124,7 +129,7 @@ class DlpAdapter:
                 error_message=f"HTTP {response.status_code}",
             )
 
-        except httpx.TimeoutException:
+        except (httpx.TimeoutException, TimeoutError):
             latency_ms = (time.monotonic() - start_time) * 1000
             return BackendHealth(
                 is_healthy=False,
@@ -137,7 +142,7 @@ class DlpAdapter:
             return BackendHealth(
                 is_healthy=False,
                 latency_ms=latency_ms,
-                error_message=str(e),
+                error_message=error_text(e),
                 error_kind=classify_transport_error(e),
             )
 
@@ -160,12 +165,12 @@ class DlpAdapter:
 
         try:
             client = await self._get_client()
-            response = await client.get("/healthz")
+            response = await fetch(client, "GET", "/healthz", timeout=self.timeout)
 
             if response.status_code == 200:
                 caps.is_healthy = self._is_warm(response)
                 body = self._json(response)
-                caps.engine_version = body.get("model") or None
+                caps.engine_version = text(body.get("model"), 50)
                 if not caps.is_healthy:
                     caps.error_message = "not warm (model loading)"
             else:
@@ -173,9 +178,9 @@ class DlpAdapter:
                 caps.error_message = f"HTTP {response.status_code}"
 
         except Exception as e:
-            logger.warning("dlp_capability_discovery_failed", error=str(e))
+            logger.warning("dlp_capability_discovery_failed", error=error_text(e))
             caps.is_healthy = False
-            caps.error_message = str(e)
+            caps.error_message = error_text(e)
 
         return caps
 
@@ -196,26 +201,26 @@ class DlpAdapter:
         snapshot = TelemetrySnapshot(backend_id=backend_id)
         try:
             client = await self._get_client()
-            response = await client.get("/healthz")
+            response = await fetch(client, "GET", "/healthz", timeout=self.timeout)
             snapshot.is_healthy = (
                 response.status_code == 200 and self._is_warm(response)
             )
         except Exception as e:
-            logger.debug("dlp_telemetry_failed", error=str(e))
+            logger.debug("dlp_telemetry_failed", error=error_text(e))
             snapshot.is_healthy = False
 
         return snapshot
 
     @staticmethod
-    def _json(response: httpx.Response) -> dict:
+    def _json(response: Answer) -> dict:
         """Parse a JSON body, tolerating a non-JSON response."""
+        response.refuse_compressed()
         try:
-            data = response.json()
-            return data if isinstance(data, dict) else {}
-        except Exception:
+            return response.json_object()
+        except BadAnswer:
             return {}
 
     @classmethod
-    def _is_warm(cls, response: httpx.Response) -> bool:
+    def _is_warm(cls, response: Answer) -> bool:
         """True only when the /healthz body explicitly reports warm is True."""
         return cls._json(response).get("warm") is True

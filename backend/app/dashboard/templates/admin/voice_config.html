@@ -159,7 +159,7 @@
 (function() {
     var sel = document.getElementById('default_voice');
     if (!sel) return;
-    var current = '{{ default_voice or "af_heart" }}';
+    var current = {{ (default_voice or 'af_heart')|tojson }};
     fetch('/api/tts-voices')
         .then(function(r) { return r.json(); })
         .then(function(data) {

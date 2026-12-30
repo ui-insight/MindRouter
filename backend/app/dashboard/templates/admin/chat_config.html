@@ -312,7 +312,7 @@
 (function() {
     var sel = document.getElementById('tts_voice');
     if (!sel) return;
-    var current = '{{ tts_voice or "af_heart" }}';
+    var current = {{ (tts_voice or 'af_heart')|tojson }};
     fetch('/api/tts-voices')
         .then(function(r) { return r.json(); })
         .then(function(data) {

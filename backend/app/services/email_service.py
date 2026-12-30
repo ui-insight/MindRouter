@@ -478,7 +478,7 @@ async def _send_one(
     same way.
     """
     # Plain text fallback (strip tags crudely)
-    plain = re.sub(r"<[^>]+>", "", html_body)
+    plain = _html.unescape(re.sub(r"<[^>]+>", "", html_body))
     plain = re.sub(r"\n{3,}", "\n\n", plain).strip()
 
     inline: Dict[str, Tuple[bytes, str]] = dict(inline_attachments or {})

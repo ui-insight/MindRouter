@@ -108,7 +108,9 @@ Manages backend discovery, health, and telemetry. The registry operates on a **N
 **Backend Adapters:**
 - `OllamaAdapter` - Polls `/api/tags`, `/api/ps`, `/api/version`
 - `VLLMAdapter` - Polls `/v1/models`, `/health`, `/metrics`
-- `SidecarClient` - Polls node's `/gpu-info` for GPU hardware metrics, and checks the size, duration and values of the answer
+- `SidecarClient` - Polls node's `/gpu-info` for GPU hardware metrics
+
+All of them read answers through `core/server_answers.py`, which limits the size and duration of an answer and checks its values. New code that asks a server about itself should use it too.
 
 ### 4a. GPU Sidecar Agent
 

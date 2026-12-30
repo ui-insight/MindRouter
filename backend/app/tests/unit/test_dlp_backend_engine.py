@@ -94,16 +94,18 @@ COLD_BODY = {
 
 
 def _mock_client(*, status_code=200, json_body=None, exc=None):
-    """Build an AsyncMock httpx client whose .get returns/raises as configured."""
-    client = AsyncMock()
-    client.is_closed = False
-    if exc is not None:
-        client.get = AsyncMock(side_effect=exc)
-    else:
-        resp = MagicMock()
-        resp.status_code = status_code
-        resp.json = MagicMock(return_value=json_body if json_body is not None else {})
-        client.get = AsyncMock(return_value=resp)
+    """A real httpx client whose server answers or fails as configured.
+    `client.requests` holds what it was asked."""
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if exc is not None:
+            raise exc
+        return httpx.Response(status_code, json=json_body if json_body is not None else {})
+
+    client = httpx.AsyncClient(base_url="https://dlp-node:8001", transport=httpx.MockTransport(handler))
+    client.requests = requests
     return client
 
 
@@ -139,7 +141,9 @@ class TestDlpHealthCheck:
         assert health.is_healthy is True
         assert health.status_code == 200
         # /healthz, not /health.
-        a._client.get.assert_awaited_once_with("/healthz")
+        (request,) = a._client.requests
+        assert (request.method, request.url.path) == ("GET", "/healthz")
+        assert "authorization" not in request.headers
 
     @pytest.mark.asyncio
     async def test_200_not_warm_is_unhealthy(self):
@@ -245,8 +249,7 @@ class TestDlpGetTelemetry:
         assert snap.gpu_utilization is None
         assert snap.gpu_memory_used_gb is None
         # Never probes the key-protected /stats endpoint.
-        for call in a._client.get.await_args_list:
-            assert call.args[0] != "/stats"
+        assert {r.url.path for r in a._client.requests} == {"/healthz"}
 
     @pytest.mark.asyncio
     async def test_cold_snapshot_unhealthy(self):

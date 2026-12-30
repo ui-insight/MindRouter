@@ -19,7 +19,7 @@
 
 import importlib.util
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -34,15 +34,18 @@ def _adapter(url="https://aspen4.example.edu:8001/"):
 
 
 def _client(*, status_code=200, body=None, exc=None, not_json=False):
-    client = AsyncMock()
-    client.is_closed = False
-    if exc is not None:
-        client.get = AsyncMock(side_effect=exc)
-        return client
-    resp = MagicMock()
-    resp.status_code = status_code
-    resp.json = MagicMock(side_effect=ValueError("not json")) if not_json else MagicMock(return_value=body)
-    client.get = AsyncMock(return_value=resp)
+    """A real httpx client whose server answers or fails as asked for.
+    `client.requests` holds what it was asked."""
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if exc is not None:
+            raise exc
+        return httpx.Response(status_code, text="not json") if not_json else httpx.Response(status_code, json=body)
+
+    client = httpx.AsyncClient(base_url="https://aspen4.example.edu:8001", transport=httpx.MockTransport(handler))
+    client.requests = requests
     return client
 
 
@@ -52,7 +55,9 @@ class TestHealth:
         a._client = _client(body={"status": "ok"})
         health = await a.health_check()
         assert health.is_healthy is True and health.status_code == 200
-        a._client.get.assert_awaited_once_with("/health")
+        (request,) = a._client.requests
+        assert (request.method, request.url.path) == ("GET", "/health")
+        assert "authorization" not in request.headers
         assert a.base_url == "https://aspen4.example.edu:8001"          # trailing slash stripped
 
     async def test_loading_is_not_healthy(self):

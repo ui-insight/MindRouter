@@ -115,7 +115,8 @@
                         </form>
                         {% endif %}
                         <form method="POST" action="/admin/nodes/{{ item.node.id }}/remove" class="d-inline"
-                              onsubmit="return confirm('Remove node {{ item.node.name }}? This will delete all GPU device records. Backends must be removed first.')">
+                              data-name="{{ item.node.name }}"
+                              onsubmit="return confirm('Remove node ' + this.dataset.name + '? This will delete all GPU device records. Backends must be removed first.')">
                             <button type="submit" class="btn btn-sm btn-outline-danger" title="Remove node">
                                 <i class="bi bi-trash"></i> Remove
                             </button>

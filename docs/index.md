@@ -1333,6 +1333,7 @@ The chat interface supports:
 - **Web search toggle** -- when enabled, queries are sent to the Brave Search API and results are injected into the system message as context before the LLM generates its response (requires `BRAVE_SEARCH_API_KEY` configuration)
 - Code syntax highlighting
 - LaTeX rendering
+- Answers are cleaned with DOMPurify before the page shows them: scripts, styles and form fields in them are removed
 - Conversation renaming and deletion (individual messages cannot be edited or deleted)
 
 ---
@@ -1554,6 +1555,8 @@ Node: gpu-server-1 (4x A100-80GB, sidecar at :8007)
 | **Matting server** (`matting`) | `GET /health` (200, and not reporting `loading` or `unhealthy`; it answers 503 `unhealthy` when its model is stuck on a picture) | None: serves no chat models; reached by the images API for `background: "transparent"` via `img.matting_url` (same URL) | Sidecar GPU data only |
 | **Mesh** (`mesh`) | `GET /health` (fallback: `GET /v1/models`) | `GET /v1/models` | Sidecar GPU data only |
 | **Extraction server** (`extract`) | `GET /health` (200, and not reporting `loading`) | None: serves no chat models; reached through `/v1/systemone/extract` via `extract.upstreams` (same URL) | Sidecar GPU data only |
+
+**What MindRouter accepts from a model server:** The answers to these regular questions are checked like any other input. MindRouter reads at most 4 MB per answer, uncompressed and within `BACKEND_HEALTH_TIMEOUT` (1 MB and 15 seconds for the details of one Ollama model, 60 seconds for those of all models of a server), and at most 1,000 models per server. A model name is taken unchanged, or left out when it is not text, is longer than 200 characters or contains control characters (`vllm_models_skipped` or `ollama_models_skipped` in the app's log). Other text is cut to the length of its column, and a number outside its possible range is stored as missing (as 0 for running and waiting requests). These limits do not apply to the answers to users' requests.
 
 The `BackendEngine` enum has exactly these eleven values. The registry builds an `OllamaAdapter` for `ollama` backends, a `DlpAdapter` for `dlp`, a `DecisionAdapter` for `extract` (migration 092: the Clairic extraction server in `clairic_service/`, skipped by `/v1/systemone/extract` when unhealthy; see [extract-api.md](extract-api.md)), for `decision` (migration 087: a System One decision server such as Clef, monitored like any backend and skipped by `/v1/systemone` when unhealthy; see [decisions-api.md](decisions-api.md)) and for `matting` (migration 089: the background-removal server in `matting_service/`, skipped by the images API when unhealthy, in which case callers get the opaque picture; see [images-api.md](images-api.md#transparent-backgrounds)), and a `VLLMAdapter` for every other engine, so diffusion, video, mesh and voice servers must expose the same OpenAI-compatible `/health` and `/v1/models` surface as vLLM. Discovery then assigns modality by engine before looking at the model name: every model found on a `diffusion` backend becomes `IMAGE_GENERATION`, every model on a `video` backend becomes `VIDEO_GENERATION`, every model on a `mesh` backend (the image-to-3D `mesh-worker/`, reached through `/v1/meshes`; see [mesh-api.md](mesh-api.md)) becomes `MESH_GENERATION`, every model on a `tts` backend becomes `TTS`, and every model on an `stt` backend becomes `STT`.
 
@@ -2381,7 +2384,7 @@ Colors, organization name, and logo selections are `branding.*` rows in `app_con
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `BACKEND_POLL_INTERVAL` | int | `30` | Health check interval (seconds) |
-| `BACKEND_HEALTH_TIMEOUT` | int | `5` | Health check timeout (seconds) |
+| `BACKEND_HEALTH_TIMEOUT` | int | `5` | Time for one whole answer to a health check, or to a question about models or metrics (seconds) |
 | `BACKEND_UNHEALTHY_THRESHOLD` | int | `3` | Failed checks before marking unhealthy |
 | `BACKEND_CIRCUIT_BREAKER_THRESHOLD` | int | `3` | Failures before circuit opens |
 | `BACKEND_CIRCUIT_BREAKER_RECOVERY_SECONDS` | int | `30` | Circuit breaker recovery time |
@@ -2654,7 +2657,7 @@ The repository ships **two different Compose stacks**, and they get their config
 
 Consequences worth knowing:
 
-- `docker-compose.yml` currently forwards the database/Redis/secret basics, all SSO variables (including the `SAML_SP_*` key pair), `APP_BASE_URL`, `BRAVE_SEARCH_API_KEY`, OTel, MCP, `RESPONSES_API_ENABLED`, `RUN_MIGRATIONS`, the `AUDIT_LOG_*` capture toggles, and the full `VIDEO_*` and `BRANDING_*` blocks. Settings **not** in that list -- `THINKING_OFF_BY_DEFAULT`, `FIELD_VALIDATION`, the `SCHEDULER_*` and `BACKEND_*` tunables, the `RESPONSES_STORE_*` / `CONVERSATIONS_*` caps -- run at their `settings.py` defaults under that stack until a passthrough line is added.
+- `docker-compose.yml` currently forwards the database/Redis/secret basics, all SSO variables (including the `SAML_SP_*` key pair), `APP_BASE_URL`, `BRAVE_SEARCH_API_KEY`, OTel, MCP, `RESPONSES_API_ENABLED`, `RUN_MIGRATIONS`, the `AUDIT_LOG_*` capture toggles, `BACKEND_HEALTH_TIMEOUT` and five more `BACKEND_*` tunables, and the full `VIDEO_*` and `BRANDING_*` blocks. Settings **not** in that list -- `THINKING_OFF_BY_DEFAULT`, `FIELD_VALIDATION`, the `SCHEDULER_*` and the other `BACKEND_*` tunables, the `RESPONSES_STORE_*` / `CONVERSATIONS_*` caps -- run at their `settings.py` defaults under that stack until a passthrough line is added.
 - `APP_BASE_URL` is forwarded with an **empty** default (`${APP_BASE_URL:-}`), so an unset value does not fall back to the `settings.py` placeholder; the app sees an empty string and refuses SSO logins until it is set.
 - Both files sit in the same directory, so Compose gives them the same project name, and their services have the same names. On a host deployed from the guide, a bare `docker compose up -d` (without `COMPOSE_FILE`) therefore **replaces** the running production containers with `docker-compose.yml`'s definitions; it does not start a second stack. Pass `-f docker-compose.prod.yml` on every command, or keep `COMPOSE_FILE=docker-compose.prod.yml` in `.env` (as `.env.prod.example` does).
 - Secrets belong only in the host `.env` (or a legacy `.env.prod`). Never commit them.

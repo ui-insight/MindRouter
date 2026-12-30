@@ -694,7 +694,7 @@ docker compose -f docker-compose.prod.yml ps
 
 The schema command exits with status 0 when the database matches the new image, 1 when migrations are still pending (or there is no schema), 5 when a newer release migrated the database, and 6 when it cannot reach the database. The app runs the same check at startup and logs `schema_current`, or an error (`schema_behind`, `schema_missing`, `schema_ahead`) that names the revisions and the fix; `/readyz` reports it as `"schema": false`.
 
-Read the release notes before upgrading, and see [Upgrading an install from before 2.9.143](#upgrading-an-install-from-before-29143), [before 2.9.142](#upgrading-an-install-from-before-29142), [before 2.9.141](#upgrading-an-install-from-before-29141), [before 2.9.140](#upgrading-an-install-from-before-29140), [before 2.9.139](#upgrading-an-install-from-before-29139), [before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
+Read the release notes before upgrading, and see [Upgrading an install from before 2.9.144](#upgrading-an-install-from-before-29144), [before 2.9.143](#upgrading-an-install-from-before-29143), [before 2.9.142](#upgrading-an-install-from-before-29142), [before 2.9.141](#upgrading-an-install-from-before-29141), [before 2.9.140](#upgrading-an-install-from-before-29140), [before 2.9.139](#upgrading-an-install-from-before-29139), [before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
 
 Going back to a version before 2.9.139 needs a step first: see [Upgrading an install from before 2.9.139](#upgrading-an-install-from-before-29139), or [before 2.9.138](#upgrading-an-install-from-before-29138) when going back that far.
 
@@ -782,6 +782,18 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 ```
 
 **Going back.** MariaDB cannot run an upgraded data directory on an older version, so going back means restoring the backup from step 1 into an empty data directory. Leave the upgraded one where it is: set `MARIADB_IMAGE_TAG` to the old version and `MARIADB_HOST_PATH` (and `ARCHIVE_DB_HOST_PATH`) to new, empty directories in `.env`, start the databases, restore the dumps as in Backup and Restore, then start the app.
+
+## Upgrading an install from before 2.9.144
+
+[Update Application](#update-application) works unchanged; there is no schema change, and nothing to set. The sidecars do not need an update; the version mismatch that Admin → Nodes then shows is harmless.
+
+- **What a model server reports about itself is checked,** as for sidecars since 2.9.143. MindRouter reads at most 4 MB per answer (1 MB for the details of one Ollama model) and takes at most 1,000 models per server, and `BACKEND_HEALTH_TIMEOUT` (5 seconds) is now the time for a whole answer, not for each part of it. Compressed answers are refused; MindRouter does not ask for them. Answers to users' requests have no new limits.
+- **When a server becomes unhealthy, the app's log says why** (`backend_unhealthy`). If that is a timeout after the update, raise `BACKEND_HEALTH_TIMEOUT`. If models are missing, look for `models_skipped` and `get_models_failed`. `ollama_show_timeout` means that the models are there, but the details of some, such as tools and vision, are missing until the next refresh.
+- **Pages show names, titles, file names and error messages as plain text.** Reload pages that were open during the update.
+- **An answer on the chat page can no longer contain its own styles, classes or form fields.** Text, tables, task lists, code, formulas and images look the same.
+- **Links of a model** (Admin → Models) must start with `http://`, `https://` or `/`; others are no longer saved or shown.
+- **An uploaded SVG logo** is downloaded when somebody opens its address directly. On the pages it looks the same.
+- The chat page loads DOMPurify 3.5.2 from `cdn.jsdelivr.net`, with a checksum. If you serve these libraries from a mirror, add this version there.
 
 ## Upgrading an install from before 2.9.143
 

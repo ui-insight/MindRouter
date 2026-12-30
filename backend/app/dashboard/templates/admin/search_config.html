@@ -115,7 +115,7 @@
                                 <div class="list-group list-group-flush small">
                                     {% for r in test_results %}
                                     <div class="list-group-item px-0">
-                                        <a href="{{ r.url }}" target="_blank" class="text-decoration-none fw-semibold">{{ r.title }}</a>
+                                        {% if (r.url or '').startswith(('https://', 'http://')) %}<a href="{{ r.url }}" target="_blank" rel="noopener" class="text-decoration-none fw-semibold">{{ r.title }}</a>{% else %}<span class="fw-semibold">{{ r.title }}</span>{% endif %}
                                         <br><span class="text-muted">{{ r.snippet[:200] }}</span>
                                     </div>
                                     {% endfor %}

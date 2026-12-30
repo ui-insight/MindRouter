@@ -157,7 +157,8 @@
                         </form>
                         {% endif %}
                         <form method="POST" action="/admin/backends/{{ item.backend.id }}/remove" class="d-inline"
-                              onsubmit="return confirm('Remove backend {{ item.backend.name }}? This will delete all associated model records.')">
+                              data-name="{{ item.backend.name }}"
+                              onsubmit="return confirm('Remove backend ' + this.dataset.name + '? This will delete all associated model records.')">
                             <button type="submit" class="btn btn-sm btn-outline-danger" title="Remove backend">
                                 <i class="bi bi-trash"></i> Remove
                             </button>
