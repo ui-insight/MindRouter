@@ -4834,6 +4834,27 @@ async def import_config_tables(db: AsyncSession, data: dict) -> dict:
 # Admin Audit Log
 # ---------------------------------------------------------------------------
 
+# Fields of an audit entry whose text is a credential.
+_SECRET_AUDIT_FIELD_RE = re.compile(
+    r"password|secret|credential|(api|sidecar)_key", re.IGNORECASE
+)
+
+
+def _hide_secrets(value):
+    """An audit value without credentials: the log is kept for good, and
+    read-only auditors see it. That a key was set stays visible."""
+    if isinstance(value, dict):
+        return {
+            k: "[hidden]"
+            if isinstance(v, str) and v and _SECRET_AUDIT_FIELD_RE.search(str(k))
+            else _hide_secrets(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_hide_secrets(v) for v in value]
+    return value
+
+
 async def log_admin_action(
     db: AsyncSession,
     user_id: int,
@@ -4851,8 +4872,8 @@ async def log_admin_action(
         action=action,
         entity_type=entity_type,
         entity_id=str(entity_id) if entity_id is not None else None,
-        before_value=before_value,
-        after_value=after_value,
+        before_value=_hide_secrets(before_value),
+        after_value=_hide_secrets(after_value),
         ip_address=ip_address,
         detail=detail,
     )

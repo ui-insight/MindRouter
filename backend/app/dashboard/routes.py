@@ -2640,11 +2640,14 @@ async def edit_node(
 
         registry = get_registry()
         await registry.update_node(node_id, **kwargs)
+        after_value = {"name": name, "hostname": hostname_val, "sidecar_url": sidecar_url_val}
+        if "sidecar_key" in kwargs:
+            after_value["sidecar_key"] = "[hidden]"  # that it changed, not the key
         async with get_async_db_context() as audit_db:
             await crud.log_admin_action(
                 audit_db, user_id=user_id, action="node.edit",
                 entity_type="node", entity_id=str(node_id),
-                after_value={"name": name, "hostname": hostname_val, "sidecar_url": sidecar_url_val},
+                after_value=after_value,
                 ip_address=get_client_ip(request),
             )
             await audit_db.commit()

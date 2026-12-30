@@ -754,6 +754,7 @@ Each backend's telemetry (utilization, memory) is aggregated only from its assig
 - All admin actions are audited
 - Request/response content logged for compliance review
 - GPU sidecar endpoints are authenticated via shared secret key (`X-Sidecar-Key` header, constant-time comparison)
+- Sidecar answers are untrusted input: limited in size and time, checked value by value, and escaped on the pages
 - Sidecar containers bind to localhost only; nginx reverse proxy handles external access on port 8007
 - Docker daemon on GPU nodes uses 10.x.x.x address space to avoid routing collisions with campus/institutional networks
 

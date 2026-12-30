@@ -694,7 +694,7 @@ docker compose -f docker-compose.prod.yml ps
 
 The schema command exits with status 0 when the database matches the new image, 1 when migrations are still pending (or there is no schema), 5 when a newer release migrated the database, and 6 when it cannot reach the database. The app runs the same check at startup and logs `schema_current`, or an error (`schema_behind`, `schema_missing`, `schema_ahead`) that names the revisions and the fix; `/readyz` reports it as `"schema": false`.
 
-Read the release notes before upgrading, and see [Upgrading an install from before 2.9.142](#upgrading-an-install-from-before-29142), [before 2.9.141](#upgrading-an-install-from-before-29141), [before 2.9.140](#upgrading-an-install-from-before-29140), [before 2.9.139](#upgrading-an-install-from-before-29139), [before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
+Read the release notes before upgrading, and see [Upgrading an install from before 2.9.143](#upgrading-an-install-from-before-29143), [before 2.9.142](#upgrading-an-install-from-before-29142), [before 2.9.141](#upgrading-an-install-from-before-29141), [before 2.9.140](#upgrading-an-install-from-before-29140), [before 2.9.139](#upgrading-an-install-from-before-29139), [before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
 
 Going back to a version before 2.9.139 needs a step first: see [Upgrading an install from before 2.9.139](#upgrading-an-install-from-before-29139), or [before 2.9.138](#upgrading-an-install-from-before-29138) when going back that far.
 
@@ -782,6 +782,34 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 ```
 
 **Going back.** MariaDB cannot run an upgraded data directory on an older version, so going back means restoring the backup from step 1 into an empty data directory. Leave the upgraded one where it is: set `MARIADB_IMAGE_TAG` to the old version and `MARIADB_HOST_PATH` (and `ARCHIVE_DB_HOST_PATH`) to new, empty directories in `.env`, start the databases, restore the dumps as in Backup and Restore, then start the app.
+
+## Upgrading an install from before 2.9.143
+
+[Update Application](#update-application) works unchanged; there is no schema change, and nothing to set. The sidecars do not need an update; the version mismatch that Admin → Nodes then shows is harmless.
+
+- **What a sidecar reports is checked.** MindRouter accepts at most 1 MB of data per answer, allows `SIDECAR_TIMEOUT` for all of it, and takes at most 64 GPUs per node. A value that cannot be a measurement, such as a utilization above 100 %, is shown as missing. If a node has no GPU data after the update, look for messages that start with `sidecar_` in the app's log.
+- **Database errors no longer show the values of the failed statement,** in the log or on a page: a value can be a prompt or a key. `DATABASE_ECHO=true`, which logs every statement for debugging, shows them again.
+- **The admin audit log no longer contains keys.** Before, setting a node's `sidecar_key` with `PATCH /api/admin/nodes/{id}` stored the new key there as readable text, also for read-only auditors. Changes on the Nodes page did not.
+
+If you have set keys through the API, look for them in the log:
+
+```bash
+docker compose -f docker-compose.prod.yml exec -T mariadb sh -c \
+  'exec mariadb -uroot -p"$MYSQL_ROOT_PASSWORD" mindrouter' <<'EOF'
+SELECT id, timestamp, entity_id AS node_id FROM admin_audit_log
+WHERE action = 'node.update' AND JSON_VALUE(after_value, '$.sidecar_key') <> '[hidden]';
+EOF
+```
+
+If this lists any entries, give these nodes a new key, on the server and on Admin → Nodes. Then remove the old keys from the log:
+
+```bash
+docker compose -f docker-compose.prod.yml exec -T mariadb sh -c \
+  'exec mariadb -uroot -p"$MYSQL_ROOT_PASSWORD" mindrouter' <<'EOF'
+UPDATE admin_audit_log SET after_value = JSON_REPLACE(after_value, '$.sidecar_key', '[hidden]')
+WHERE action = 'node.update' AND JSON_VALUE(after_value, '$.sidecar_key') <> '[hidden]';
+EOF
+```
 
 ## Upgrading an install from before 2.9.142
 

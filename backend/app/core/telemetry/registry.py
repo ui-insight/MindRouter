@@ -302,22 +302,8 @@ class BackendRegistry:
 
     async def force_online(self) -> None:
         """Force the system back online - reload backends and restart polling."""
+        await self._reload_registry()
         self._force_offline = False
-
-        # Close existing adapters and sidecar clients
-        for adapter in self._adapters.values():
-            await adapter.close()
-        for client in self._sidecar_clients.values():
-            await client.close()
-
-        self._adapters.clear()
-        self._sidecar_clients.clear()
-        self._node_backends.clear()
-        self._backend_gpu_indices.clear()
-        self._node_sidecar_data.clear()
-
-        # Reload from DB
-        await self._load_backends_from_db()
 
         # Restart poll loop
         if self._poll_task is None or self._poll_task.done():
@@ -1121,28 +1107,37 @@ class BackendRegistry:
             return VLLMAdapter(backend.url, timeout=timeout)
 
     async def _load_backends_from_db(self) -> None:
-        """Load existing backends and nodes from database on startup."""
+        """Load the backends and nodes from the database, in place of those in
+        memory. When that fails, the ones in memory stay as they are."""
         async with get_async_db_context() as db:
             backends = await crud.get_all_backends(db=db)
             nodes = await crud.get_all_nodes(db=db)
 
         # Create sidecar clients per node
-        for node in nodes:
-            if node.sidecar_url:
-                self._sidecar_clients[node.id] = SidecarClient(
-                    node.sidecar_url,
-                    timeout=self._settings.sidecar_timeout,
-                    sidecar_key=node.sidecar_key,
-                )
+        sidecar_clients = {
+            node.id: SidecarClient(
+                node.sidecar_url,
+                timeout=self._settings.sidecar_timeout,
+                sidecar_key=node.sidecar_key,
+            )
+            for node in nodes
+            if node.sidecar_url
+        }
 
         # Create adapters and build node-backend mappings
+        adapters = {b.id: self._create_adapter(b) for b in backends}
+        node_backends: Dict[int, set] = {}
+        gpu_indices: Dict[int, Optional[list]] = {}
         for backend in backends:
-            adapter = self._create_adapter(backend)
-            self._adapters[backend.id] = adapter
-
             if backend.node_id:
-                self._node_backends.setdefault(backend.node_id, set()).add(backend.id)
-                self._backend_gpu_indices[backend.id] = backend.gpu_indices
+                node_backends.setdefault(backend.node_id, set()).add(backend.id)
+                gpu_indices[backend.id] = backend.gpu_indices
+
+        self._adapters = adapters
+        self._sidecar_clients = sidecar_clients
+        self._node_backends = node_backends
+        self._backend_gpu_indices = gpu_indices
+        self._node_sidecar_data = {}
 
         logger.info(
             "loaded_backends",
@@ -1151,26 +1146,13 @@ class BackendRegistry:
             sidecar_count=len(self._sidecar_clients),
         )
 
-    def get_sidecar_client(self, node_id: int) -> Optional[SidecarClient]:
-        """Get the sidecar client for a given node, if one exists."""
-        return self._sidecar_clients.get(node_id)
-
     async def _reload_registry(self) -> None:
         """Reload all backends/nodes from DB when another worker has mutated the registry."""
-        # Close existing adapters and sidecar clients
-        for adapter in self._adapters.values():
-            await adapter.close()
-        for client in self._sidecar_clients.values():
+        async with self._lock:
+            old = [*self._adapters.values(), *self._sidecar_clients.values()]
+            await self._load_backends_from_db()
+        for client in old:
             await client.close()
-
-        self._adapters.clear()
-        self._sidecar_clients.clear()
-        self._node_backends.clear()
-        self._backend_gpu_indices.clear()
-        self._node_sidecar_data.clear()
-
-        # Reload from DB
-        await self._load_backends_from_db()
 
     async def _bump_registry_version(self) -> None:
         """Bump the registry version so other workers know to reload."""
@@ -1207,10 +1189,11 @@ class BackendRegistry:
                             old=self._registry_version,
                             new=db_version,
                         )
-                        self._registry_version = db_version
                         await self._reload_registry()
+                        # Only now: after a failure the next round tries again.
+                        self._registry_version = db_version
                 except Exception as e:
-                    logger.debug("registry_version_check_error", error=str(e))
+                    logger.warning("registry_reload_failed", error=str(e))
 
                 # Refresh model alias cache periodically
                 try:

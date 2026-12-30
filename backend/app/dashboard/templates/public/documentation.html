@@ -1574,7 +1574,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                     <li><strong>Admin API</strong> (<code>/api/admin/...</code>) &mdash; All mutating endpoints (create, update, delete, enable, disable, drain, register, refresh, etc.) log actions automatically.</li>
                     <li><strong>Dashboard UI</strong> (<code>/admin/...</code>) &mdash; All admin form submissions and action buttons (toggle controls, pull/delete models, approve/deny requests, update settings, etc.) log actions automatically.</li>
                 </ul>
-                <p>Before/after JSON snapshots capture the entity state around each mutation. Create actions record only <code>after_value</code>, delete actions record only <code>before_value</code>, and updates capture both.</p>
+                <p>Before/after JSON snapshots capture the entity state around each mutation. Create actions record only <code>after_value</code>, delete actions record only <code>before_value</code>, and updates capture both. A key or password in them is stored as <code>[hidden]</code>.</p>
 
                 <h4>Viewer</h4>
                 <p>The Admin Audit page at <code>/admin/admin-audit</code> provides a paginated, filterable table of all admin actions. Filters include:</p>
@@ -2949,6 +2949,8 @@ Anthropic Request --&gt; AnthropicInTranslator --&gt; CanonicalChatRequest
                 </ul>
                 <p><strong>Authentication:</strong> Requires <code>SIDECAR_SECRET_KEY</code> env var. All requests must include <code>X-Sidecar-Key</code> header (constant-time comparison).</p>
 
+                <p><strong>What MindRouter accepts:</strong> A sidecar runs on another machine, so its answer is checked like any other input. MindRouter accepts at most 1&nbsp;MB of data, uncompressed and within <code>SIDECAR_TIMEOUT</code> (after a timeout it asks once more), and at most 64 GPUs per node, each with its own index from 0 to 63. A value outside its possible range is stored as missing, text is cut to the length of its column, and control characters are removed. An answer that is not usable at all counts as a failed poll (<code>sidecar_bad_answer</code> in the app's log). These checks cannot tell whether a plausible value is true.</p>
+
                 <p><strong>Prerequisites:</strong> Each GPU node must have NVIDIA drivers and the
                 <a href="https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html">NVIDIA Container Toolkit</a>
                 installed so Docker can access GPUs via <code>--gpus all</code>:</p>
@@ -3742,7 +3744,7 @@ Hello from MindRouter!</code></pre>
                         <tr><td><code>DATABASE_URL</code></td><td>str</td><td><code>mysql+pymysql://...</code></td><td>MariaDB/MySQL connection string</td></tr>
                         <tr><td><code>DATABASE_POOL_SIZE</code></td><td>int</td><td><code>30</code></td><td>Connection pool size</td></tr>
                         <tr><td><code>DATABASE_MAX_OVERFLOW</code></td><td>int</td><td><code>20</code></td><td>Max overflow connections beyond pool</td></tr>
-                        <tr><td><code>DATABASE_ECHO</code></td><td>bool</td><td><code>false</code></td><td>Log SQL queries</td></tr>
+                        <tr><td><code>DATABASE_ECHO</code></td><td>bool</td><td><code>false</code></td><td>Log SQL queries with their values, which can be prompts and keys. For debugging only. When off, database errors do not show values either</td></tr>
                         <tr><td><code>ARCHIVE_DATABASE_URL</code></td><td>str</td><td><code>None</code></td><td>Archive MariaDB connection string (optional — enables <a href="#data-retention">tiered archival</a>)</td></tr>
                     </tbody>
                 </table>
@@ -4087,7 +4089,7 @@ Hello from MindRouter!</code></pre>
                         <tr><th>Variable</th><th>Type</th><th>Default</th><th>Description</th></tr>
                     </thead>
                     <tbody>
-                        <tr><td><code>SIDECAR_TIMEOUT</code></td><td>int</td><td><code>15</code></td><td>Sidecar HTTP call timeout (seconds)</td></tr>
+                        <tr><td><code>SIDECAR_TIMEOUT</code></td><td>int</td><td><code>15</code></td><td>Time for one whole answer of a sidecar (seconds)</td></tr>
                     </tbody>
                 </table>
 

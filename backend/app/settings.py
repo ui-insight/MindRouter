@@ -400,7 +400,7 @@ class Settings(BaseSettings):
     audit_log_responses: bool = True
 
     # Telemetry & GPU Metrics (retention is set on Admin -> Retention, not here)
-    sidecar_timeout: int = 15  # seconds for sidecar HTTP calls
+    sidecar_timeout: int = 15  # seconds for one whole answer of a sidecar
 
     # Observability
     metrics_enabled: bool = True

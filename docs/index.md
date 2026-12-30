@@ -1224,7 +1224,7 @@ The admin dashboard has a persistent sidebar with links to all admin pages:
 | API Keys | `/admin/api-keys` | All API keys across users, status filtering, search |
 | Requests | `/admin/requests` | Pending API key, service key, and quota increase requests, approve/deny |
 | Audit Log | `/admin/audit` | Inference request history with filtering and search |
-| Admin Audit | `/admin/admin-audit` | Log of administrative actions -- who changed what, when, and from which IP |
+| Admin Audit | `/admin/admin-audit` | Log of administrative actions -- who changed what, when, and from which IP. A key or password in a recorded value is stored as `[hidden]` |
 | DLP | `/admin/dlp` | Data-loss-prevention scanner configuration and alert review (filter by severity, scanner, text; acknowledge alerts). Three scanners: regex/keyword (always available), GLiNER NER (local model, downloaded on first scan), and an optional LLM contextual scanner that dispatches directly to a backend serving the model you name — no API key, and scans create no request records and consume no quota. Alert rows store **masked** snippets, never the verbatim match; open the linked request for full context. Alerts are governed by the `DLP Alerts (days)` retention setting (default 0 = keep forever). Requires content capture: see `AUDIT_LOG_ENABLED` below. Each severity can also **Block** (`422`) or **Redact** a prompt before it is sent: on all chat, completion and embedding addresses (OpenAI, Anthropic and Ollama style), the web chat, and System One. Not on rerank, score, tokenize, moderation, OCR, images, video, 3D and speech. |
 | Conversations | `/admin/conversations` | Browse and search all user conversations, view messages, export |
 | Chat Config | `/admin/chat-config` | Configure core models, default model, system prompt, max_tokens, temperature, thinking mode, voice TTS/STT settings |
@@ -1799,6 +1799,8 @@ Each GPU node runs a lightweight FastAPI sidecar agent (`sidecar/gpu_agent.py`) 
 
 **Authentication:** Requires `SIDECAR_SECRET_KEY` env var. All requests must include `X-Sidecar-Key` header (constant-time comparison).
 
+**What MindRouter accepts:** A sidecar runs on another machine, so its answer is checked like any other input. MindRouter accepts at most 1 MB of data, uncompressed and within `SIDECAR_TIMEOUT` (after a timeout it asks once more), and at most 64 GPUs per node, each with its own index from 0 to 63. A value outside its possible range is stored as missing, text is cut to the length of its column, and control characters are removed. An answer that is not usable at all counts as a failed poll (`sidecar_bad_answer` in the app's log). These checks cannot tell whether a plausible value is true.
+
 **Deployment options:**
 
 1. **Docker Compose** -- `docker compose --profile gpu up gpu-sidecar`
@@ -2138,7 +2140,7 @@ Per-model and per-feature runtime tunables (chat defaults, voice, video presets 
 | `DATABASE_URL` | str | `mysql+pymysql://...` | MariaDB/MySQL connection string |
 | `DATABASE_POOL_SIZE` | int | `30` | Connection pool size **per uvicorn worker**. Keep `UVICORN_WORKERS × (DATABASE_POOL_SIZE + DATABASE_MAX_OVERFLOW)` well under MariaDB `max_connections` (512); production uses 8 × (20 + 25) = 360 |
 | `DATABASE_MAX_OVERFLOW` | int | `20` | Max overflow connections beyond pool, per worker |
-| `DATABASE_ECHO` | bool | `false` | Log SQL queries |
+| `DATABASE_ECHO` | bool | `false` | Log SQL queries with their values, which can be prompts and keys. For debugging only. When off, database errors do not show values either |
 | `ARCHIVE_DATABASE_URL` | str | `None` | Optional second database for tiered retention: archived requests and chats, and 5-minute telemetry averages. Archival is skipped entirely when unset |
 
 ### Cache
@@ -2440,7 +2442,7 @@ Colors, organization name, and logo selections are `branding.*` rows in `app_con
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `SIDECAR_TIMEOUT` | int | `15` | Sidecar HTTP call timeout (seconds) |
+| `SIDECAR_TIMEOUT` | int | `15` | Time for one whole answer of a sidecar (seconds) |
 | `GPU_AGENT_HOST` | str | `0.0.0.0` | Bind address for sidecar HTTP server |
 | `GPU_AGENT_PORT` | int | `8007` | Port for sidecar HTTP server |
 
