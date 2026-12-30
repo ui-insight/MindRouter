@@ -21,6 +21,7 @@
                 {% elif success == 'brought_online' %}Node brought online. Backends re-enabled.
                 {% elif success == 'taken_offline' %}Node taken offline. All backends disabled.
                 {% elif success == 'force_drained' %}Remaining requests force-cancelled.
+                {% elif success == 'keys' %}Key saved. All MindRouter processes use it within five minutes.
                 {% else %}Operation completed successfully.{% endif %}
                 <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
             </div>
@@ -60,6 +61,7 @@
                                 <label for="reg_sidecar_key" class="form-label">Sidecar Secret Key</label>
                                 <input type="password" class="form-control" id="reg_sidecar_key" name="sidecar_key"
                                        placeholder="Paste the SIDECAR_SECRET_KEY value">
+                                <div class="form-text">Leave empty when the sidecar uses the server key (https only).</div>
                             </div>
                         </div>
                         <button type="submit" class="btn btn-primary">
@@ -218,10 +220,12 @@
                                     <span class="badge bg-secondary">None</span>
                                     {% endif %}
                                 </dd>
-                                <dt class="col-6">Key:</dt>
+                                <dt class="col-6">Sidecar key:</dt>
                                 <dd class="col-6">
                                     {% if item.node.sidecar_key %}
                                     <span class="badge bg-success">Configured</span>
+                                    {% elif item.node.server_key %}
+                                    <span class="badge bg-secondary">Server key</span>
                                     {% else %}
                                     <span class="badge bg-secondary">None</span>
                                     {% endif %}
@@ -263,6 +267,67 @@
                             <p class="text-muted small">No GPU devices discovered yet</p>
                             {% endif %}
                         </div>
+                    </div>
+
+                    <!-- Server key -->
+                    <div class="border-top pt-3 server-key" data-node-id="{{ item.node.id }}" data-node-name="{{ item.node.name }}">
+                        <h6>
+                            <i class="bi bi-key"></i> Server key
+                            {% if item.node.server_key %}
+                            <span class="badge bg-primary ms-1">Set</span>
+                            {% else %}
+                            <span class="badge bg-secondary ms-1">Not set</span>
+                            {% endif %}
+                        </h6>
+                        <p class="small text-muted mb-2">
+                            MindRouter sends this key with every request to this server. It protects the server only
+                            once the server asks for it: press Check to see. <a href="/documentation#server-keys">How to set up the server</a>
+                        </p>
+                        {% if not is_read_only %}
+                        <button type="button" class="btn btn-sm btn-outline-primary btn-key-new">
+                            {% if item.node.server_key %}Replace key{% else %}Create key{% endif %}
+                        </button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary btn-key-check">Check</button>
+                        {% if item.node.server_key %}
+                        <button type="button" class="btn btn-sm btn-outline-danger btn-key-remove" data-field="server_key">Remove key</button>
+                        {% endif %}
+
+                        <div class="card card-body bg-body-secondary mt-3 d-none key-editor">
+                            <div class="input-group mb-2">
+                                <input type="text" class="form-control font-monospace key-value"
+                                       autocomplete="off" spellcheck="false" aria-label="New server key">
+                                <button type="button" class="btn btn-outline-secondary btn-key-copy">Copy</button>
+                            </div>
+                            <ol class="small mb-2">
+                                {% if item.node.server_key %}
+                                <li>Copy this new key and add it on the server, next to the old one.</li>
+                                <li>Save here. MindRouter tests the key first and does not save one that the server refuses.</li>
+                                <li>If the sidecar uses this key too, give it the new one as well.</li>
+                                <li>Wait five minutes, then delete the old key on the server.</li>
+                                {% else %}
+                                <li>Copy this key now: MindRouter does not show it again.</li>
+                                <li>Save here. MindRouter sends it from now on, and a server that does not know it ignores it.</li>
+                                <li>Set up the server to ask for the key.</li>
+                                {% endif %}
+                                <li>Press Check.</li>
+                            </ol>
+                            <div>
+                                <button type="button" class="btn btn-sm btn-primary btn-key-save">Save key</button>
+                                <button type="button" class="btn btn-sm btn-secondary btn-key-cancel">Cancel</button>
+                            </div>
+                        </div>
+                        {% endif %}
+                        <div class="small mt-2 key-result" role="status"></div>
+
+                        {% if item.node.server_key and item.node.sidecar_key %}
+                        <p class="small mt-2 mb-0">
+                            The sidecar still has a key of its own. To use one key for everything, restart the sidecar
+                            with the server key as <code>SIDECAR_SECRET_KEY</code>, then remove the old one here.
+                            {% if not is_read_only %}
+                            <button type="button" class="btn btn-sm btn-outline-danger btn-key-remove ms-1" data-field="sidecar_key">Remove sidecar key</button>
+                            {% endif %}
+                        </p>
+                        {% endif %}
                     </div>
 
                 </div>
@@ -315,6 +380,104 @@
                     }
                 })
                 .catch(function(err) { alert('Request failed: ' + err); });
+        });
+    });
+
+    // Server keys. A key is made here, in the browser, and never comes back
+    // from MindRouter. What servers report is only ever set as text.
+    function newKey() {
+        var bytes = crypto.getRandomValues(new Uint8Array(20));
+        return Array.from(bytes, function(b) { return b.toString(16).padStart(2, '0'); }).join('');
+    }
+
+    function post(url, body) {
+        return fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body || {})
+        }).then(function(r) {
+            return r.json().catch(function() { return { ok: false, error: 'HTTP ' + r.status }; });
+        }).then(function(data) {
+            if (!data.ok) throw new Error(data.error || 'Unknown error');
+            return data;
+        });
+    }
+
+    function line(style, label, text) {
+        var row = document.createElement('div'), badge = document.createElement('span');
+        badge.className = 'badge me-2 ' + style;
+        badge.textContent = label;
+        row.append(badge, text);
+        return row;
+    }
+
+    function describe(a, keySet) {
+        var where = a.name + ' (' + a.url + ') ';
+        var unsent = keySet && !a.key_sent ? ' The server key is not sent there: the address is not https, or another node has the same one.' : '';
+        if (a.result === 'protected') return line('bg-success', 'Protected', where + 'lets MindRouter in and refuses the same request without a key.' + unsent);
+        if (a.result === 'open') return line('bg-warning text-dark', 'No key needed', where + 'also answers MindRouter without a key. It is open to everybody, or lets in MindRouter\'s address: that cannot be seen from here.' + unsent);
+        if (a.result === 'refused') return line('bg-danger', 'Refused', where + 'does not let MindRouter in.' + (unsent || (a.key_sent ? ' It does not accept this key, or not the address of MindRouter. Its gate log says which.' : ' It asks for a key, and none is set here.')));
+        return line('bg-secondary', 'No answer', where + 'could not be reached.');
+    }
+
+    document.querySelectorAll('.server-key').forEach(function(box) {
+        var url = '/admin/nodes/' + box.dataset.nodeId;
+        var editor = box.querySelector('.key-editor'), input = box.querySelector('.key-value');
+        var result = box.querySelector('.key-result');
+        if (!editor) return;   // read only
+
+        function busy(work) {
+            var buttons = box.querySelectorAll('button');
+            buttons.forEach(function(b) { b.disabled = true; });
+            result.textContent = 'Asking the server\u2026';
+            return work.catch(function(err) {
+                result.replaceChildren(line('bg-danger', 'Error', err.message));
+            }).finally(function() {
+                buttons.forEach(function(b) { b.disabled = false; });
+            });
+        }
+
+        function save(body) {
+            busy(post(url + '/keys', body).then(function() {
+                window.location.href = '/admin/nodes?success=keys';
+            }));
+        }
+
+        box.querySelector('.btn-key-new').addEventListener('click', function() {
+            if (!input.value) input.value = newKey();   // the one shown may be on the server already
+            result.textContent = '';
+            editor.classList.remove('d-none');
+        });
+        box.querySelector('.btn-key-cancel').addEventListener('click', function() {
+            input.value = '';
+            editor.classList.add('d-none');
+        });
+        box.querySelector('.btn-key-copy').addEventListener('click', function() {
+            var button = this;
+            input.select();
+            // Without https the browser has no clipboard; the key is selected then.
+            navigator.clipboard?.writeText(input.value).then(function() {
+                button.textContent = 'Copied';
+                setTimeout(function() { button.textContent = 'Copy'; }, 2000);
+            });
+        });
+        box.querySelector('.btn-key-save').addEventListener('click', function() {
+            save({ server_key: input.value.trim() });
+        });
+        box.querySelectorAll('.btn-key-remove').forEach(function(button) {
+            button.addEventListener('click', function() {
+                var what = this.dataset.field === 'server_key' ? 'server key' : 'sidecar key';
+                if (!confirm('Remove the ' + what + ' of "' + box.dataset.nodeName + '"?')) return;
+                var body = {};
+                body[this.dataset.field] = null;
+                save(body);
+            });
+        });
+        box.querySelector('.btn-key-check').addEventListener('click', function() {
+            busy(post(url + '/check-key').then(function(data) {
+                if (!data.addresses.length) { result.textContent = 'This node has no address to check yet.'; return; }
+                result.replaceChildren.apply(result, data.addresses.map(function(a) { return describe(a, data.server_key_set); }));
+            }));
         });
     });
 

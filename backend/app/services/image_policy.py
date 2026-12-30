@@ -26,6 +26,7 @@ import re
 
 import httpx
 
+from backend.app.core import server_keys
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.db.models import BackendEngine
 from backend.app.logging_config import get_logger
@@ -333,7 +334,7 @@ async def _call_judge(
     verify_tls = bool(getattr(settings, "internal_tls_verify", True))
 
     timeout = httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0)
-    async with httpx.AsyncClient(timeout=timeout, verify=verify_tls) as client:
+    async with server_keys.client(timeout=timeout, verify=verify_tls) as client:
         resp = await client.post(url, json=payload)
         resp.raise_for_status()
         data = resp.json()

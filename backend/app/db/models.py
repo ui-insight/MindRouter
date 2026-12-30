@@ -614,7 +614,10 @@ class Node(Base, TimestampMixin):
         Enum(NodeStatus, values_callable=_enum_values), nullable=False, default=NodeStatus.UNKNOWN
     )
 
-    # Sidecar authentication
+    # What MindRouter shows to everything on this server, sidecar included
+    # (core/server_keys.py). Plain text, because it is sent; never shown again.
+    server_key: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    # A separate key for the sidecar, from before server_key existed
     sidecar_key: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
 
     # Hardware info (populated by sidecar)

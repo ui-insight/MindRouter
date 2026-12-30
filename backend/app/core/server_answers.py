@@ -24,6 +24,8 @@ from typing import Any, AsyncIterator, Optional
 
 import httpx
 
+from backend.app.core import server_keys
+
 # Of body. The largest honest ones, a model's details from Ollama and the
 # metrics of a vLLM server, are around 100 KB.
 MAX_ANSWER_BYTES = 4 * 1024 * 1024
@@ -38,11 +40,15 @@ class BadAnswer(Exception):
     """The server answered, but not with something MindRouter can use."""
 
 
-def server_client(headers: Optional[dict] = None, **kwargs) -> httpx.AsyncClient:
+def server_client(
+    headers: Optional[dict] = None, *, stored_key: bool = True, **kwargs
+) -> httpx.AsyncClient:
     """A client for status requests. It asks for uncompressed answers, so the
     size limit counts what is really read, and takes no cookies: they would
-    pile up as long as the client lives."""
-    return httpx.AsyncClient(
+    pile up as long as the client lives. With ``stored_key=False`` the server
+    sees only the key in ``headers``, if any, to try one out."""
+    make = server_keys.client if stored_key else httpx.AsyncClient
+    return make(
         headers={"Accept-Encoding": "identity", **(headers or {})},
         cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
         # A time limit that ends while a connection is being made can leave a dead

@@ -47,6 +47,7 @@ async def export_data():
                 "hostname": n.hostname,
                 "sidecar_url": n.sidecar_url,
                 "sidecar_key": n.sidecar_key,
+                "server_key": n.server_key,
                 "gpu_count": n.gpu_count,
                 "driver_version": n.driver_version,
                 "cuda_version": n.cuda_version,
@@ -101,6 +102,7 @@ async def import_data(filepath: str):
                     hostname=ndata.get("hostname"),
                     sidecar_url=ndata.get("sidecar_url"),
                     sidecar_key=ndata.get("sidecar_key"),
+                    server_key=ndata.get("server_key"),
                 )
                 if ndata.get("gpu_count"):
                     await crud.update_node_hardware(

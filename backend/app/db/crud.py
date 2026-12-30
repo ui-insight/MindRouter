@@ -1433,6 +1433,7 @@ async def create_node(
     hostname: Optional[str] = None,
     sidecar_url: Optional[str] = None,
     sidecar_key: Optional[str] = None,
+    server_key: Optional[str] = None,
 ) -> Node:
     """Create a new node."""
     node = Node(
@@ -1440,6 +1441,7 @@ async def create_node(
         hostname=hostname,
         sidecar_url=sidecar_url,
         sidecar_key=sidecar_key,
+        server_key=server_key,
         status=NodeStatus.UNKNOWN,
     )
     db.add(node)
@@ -1799,6 +1801,7 @@ async def update_node(
     hostname: Optional[str] = None,
     sidecar_url: Optional[str] = None,
     sidecar_key: Optional[str] = None,
+    server_key: Optional[str] = None,
     _clear_fields: Optional[list] = None,
 ) -> Optional[Node]:
     """Update editable fields on a node.
@@ -1827,6 +1830,10 @@ async def update_node(
         node.sidecar_key = sidecar_key
     elif "sidecar_key" in clear:
         node.sidecar_key = None
+    if server_key is not None:
+        node.server_key = server_key
+    elif "server_key" in clear:
+        node.server_key = None
 
     await db.flush()
     return node
@@ -4642,11 +4649,9 @@ def _row_to_dict(row) -> dict:
 _SECRET_TABLE_COLUMNS = {
     "users": {"password_hash"},
     "api_keys": {"key_hash", "key_sha256"},
-    # sidecar_key is a PLAINTEXT shared secret, not a hash: it authenticates
-    # every GPU node's sidecar (X-Sidecar-Key) and gates /ollama/pull and
-    # /ollama/delete.  Every other surface returns only `sidecar_key_set: bool`;
-    # this export was the one place emitting the raw value.
-    "nodes": {"sidecar_key"},
+    # PLAINTEXT shared secrets, not hashes: they open the inference server and
+    # its sidecar.  Every other surface returns only whether they are set.
+    "nodes": {"sidecar_key", "server_key"},
 }
 
 # app_config values that are secrets.  Deliberately NOT matching bare "token":
@@ -4836,7 +4841,7 @@ async def import_config_tables(db: AsyncSession, data: dict) -> dict:
 
 # Fields of an audit entry whose text is a credential.
 _SECRET_AUDIT_FIELD_RE = re.compile(
-    r"password|secret|credential|(api|sidecar)_key", re.IGNORECASE
+    r"password|secret|credential|(api|server|sidecar)_key", re.IGNORECASE
 )
 
 

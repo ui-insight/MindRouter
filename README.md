@@ -639,7 +639,7 @@ First, create the sidecar configuration directory and env file (once per node):
 
 ```bash
 sudo mkdir -p /etc/mindrouter
-python3 -c "import secrets; print('SIDECAR_SECRET_KEY=' + secrets.token_hex(32))" | sudo tee /etc/mindrouter/sidecar.env
+python3 -c "import secrets; print('SIDECAR_SECRET_KEY=' + secrets.token_hex(20))" | sudo tee /etc/mindrouter/sidecar.env
 sudo chmod 600 /etc/mindrouter/sidecar.env
 ```
 
@@ -696,6 +696,7 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Sidecar-Key $http_x_sidecar_key;
+        proxy_set_header X-MindRouter-Server-Key "";
         proxy_connect_timeout 5s;
         proxy_read_timeout 10s;
     }
@@ -751,6 +752,7 @@ Each backend's telemetry (utilization, memory) is aggregated only from its assig
 - API keys are stored hashed (Argon2)
 - Role-based access control (RBAC)
 - Requests-per-minute limits per person (see [Rate Limiting](docs/index.md#rate-limiting))
+- Optional key per inference server, so that only MindRouter can use it (see [docs/server-keys.md](docs/server-keys.md))
 - All admin actions are audited
 - Request/response content logged for compliance review
 - GPU sidecar endpoints are authenticated via shared secret key (`X-Sidecar-Key` header, constant-time comparison)

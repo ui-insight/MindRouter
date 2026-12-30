@@ -30,6 +30,7 @@ from backend.app.core.server_answers import (
     text,
     whole_number,
 )
+from backend.app.core.server_keys import REFUSED, ServerRefused
 from backend.app.core.telemetry.models import (
     ERROR_KIND_TIMEOUT,
     BackendCapabilities,
@@ -162,6 +163,8 @@ class VLLMAdapter:
 
             caps.is_healthy = True
 
+        except ServerRefused:
+            raise  # nothing was learned, so nothing may be remembered
         except Exception as e:
             logger.warning("vllm_capability_discovery_failed", error=error_text(e))
             caps.is_healthy = False
@@ -236,6 +239,8 @@ class VLLMAdapter:
 
         try:
             response = await self._get(client, "/v1/models")
+            if response.status_code in REFUSED:
+                raise ServerRefused(f"HTTP {response.status_code}")
             if response.status_code != 200:
                 return models
 
@@ -294,6 +299,8 @@ class VLLMAdapter:
                     )
                 )
 
+        except ServerRefused:
+            raise  # not the same as a server without models
         except Exception as e:
             logger.warning("vllm_get_models_failed", url=self.base_url, error=error_text(e))
 

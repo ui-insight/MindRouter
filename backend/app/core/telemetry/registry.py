@@ -21,6 +21,7 @@ from typing import Collection, Dict, List, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.core import server_keys
 from backend.app.core.telemetry.adapters.decision import DecisionAdapter
 from backend.app.core.telemetry.adapters.dlp import DlpAdapter
 from backend.app.core.telemetry.adapters.ollama import OllamaAdapter
@@ -185,12 +186,13 @@ class BackendRegistry:
 
     async def start(self) -> None:
         """Start the registry and begin polling."""
-        # Load existing backends from database
-        await self._load_backends_from_db()
-
-        # Capture current registry version for cross-worker sync
+        # Capture current registry version for cross-worker sync. Before loading:
+        # a change made meanwhile is then loaded with the next poll.
         async with get_async_db_context() as db:
             self._registry_version = await crud.get_registry_version(db)
+
+        # Load existing backends from database
+        await self._load_backends_from_db()
 
         # Load persisted latency EMAs and reset stale failure counters.
         # On a fresh restart every backend gets a clean slate — the first
@@ -388,11 +390,7 @@ class BackendRegistry:
                     async with get_async_db_context() as db_session:
                         node = await crud.get_node_by_id(db_session, node_id)
                     if node and node.sidecar_url:
-                        self._sidecar_clients[node_id] = SidecarClient(
-                            node.sidecar_url,
-                            timeout=self._settings.sidecar_timeout,
-                            sidecar_key=node.sidecar_key,
-                        )
+                        self._sidecar_clients[node_id] = self._sidecar_client(node)
 
         await self._bump_registry_version()
 
@@ -755,6 +753,7 @@ class BackendRegistry:
         hostname: Optional[str] = None,
         sidecar_url: Optional[str] = None,
         sidecar_key: Optional[str] = None,
+        server_key: Optional[str] = None,
     ) -> Node:
         """Register a new physical node."""
         async with get_async_db_context() as db:
@@ -764,15 +763,12 @@ class BackendRegistry:
                 hostname=hostname,
                 sidecar_url=sidecar_url,
                 sidecar_key=sidecar_key,
+                server_key=server_key,
             )
 
         async with self._lock:
             if sidecar_url:
-                self._sidecar_clients[node.id] = SidecarClient(
-                    sidecar_url,
-                    timeout=self._settings.sidecar_timeout,
-                    sidecar_key=sidecar_key,
-                )
+                self._sidecar_clients[node.id] = self._sidecar_client(node)
 
         await self._bump_registry_version()
         logger.info("node_registered", node_id=node.id, name=name)
@@ -877,11 +873,7 @@ class BackendRegistry:
                         async with get_async_db_context() as db:
                             node = await crud.get_node_by_id(db, new_node_id)
                         if node and node.sidecar_url:
-                            self._sidecar_clients[new_node_id] = SidecarClient(
-                                node.sidecar_url,
-                                timeout=self._settings.sidecar_timeout,
-                                sidecar_key=node.sidecar_key,
-                            )
+                            self._sidecar_clients[new_node_id] = self._sidecar_client(node)
 
             # Reconcile gpu_indices if changed
             if "gpu_indices" in kwargs or "gpu_indices" in clear_fields:
@@ -899,7 +891,8 @@ class BackendRegistry:
     async def update_node(self, node_id: int, **kwargs) -> "Node":
         """Update a node's editable fields and reconcile in-memory state.
 
-        Supported kwargs: name, hostname, sidecar_url, sidecar_key, _clear_fields.
+        Supported kwargs: name, hostname, sidecar_url, sidecar_key, server_key,
+        _clear_fields.
         """
         async with self._lock:
             # Persist to DB
@@ -907,25 +900,19 @@ class BackendRegistry:
                 node = await crud.update_node(db, node_id, **kwargs)
                 if not node:
                     raise ValueError(f"Node {node_id} not found")
-                new_sidecar_url = node.sidecar_url
-                new_sidecar_key = node.sidecar_key
+                new_client = self._sidecar_client(node) if node.sidecar_url else None
 
             # Reconcile sidecar client if url or key changed
-            clear_fields = set(kwargs.get("_clear_fields", []))
-            sidecar_changed = (
-                "sidecar_url" in kwargs or "sidecar_key" in kwargs
-                or "sidecar_url" in clear_fields or "sidecar_key" in clear_fields
+            sidecar_changed = bool(
+                {"sidecar_url", "sidecar_key", "server_key"}
+                & {*kwargs, *kwargs.get("_clear_fields", [])}
             )
             if sidecar_changed:
                 old_client = self._sidecar_clients.pop(node_id, None)
                 if old_client:
                     await old_client.close()
-                if new_sidecar_url:
-                    self._sidecar_clients[node_id] = SidecarClient(
-                        new_sidecar_url,
-                        timeout=self._settings.sidecar_timeout,
-                        sidecar_key=new_sidecar_key,
-                    )
+                if new_client:
+                    self._sidecar_clients[node_id] = new_client
                 self._node_sidecar_data.pop(node_id, None)
 
         await self._bump_registry_version()
@@ -1108,20 +1095,24 @@ class BackendRegistry:
             # /v1/models and /health endpoints, so VLLMAdapter works for both.
             return VLLMAdapter(backend.url, timeout=timeout)
 
+    def _sidecar_client(self, node: Node) -> SidecarClient:
+        return SidecarClient(
+            node.sidecar_url,
+            timeout=self._settings.sidecar_timeout,
+            sidecar_key=server_keys.sidecar_key(node),
+        )
+
     async def _load_backends_from_db(self) -> None:
         """Load the backends and nodes from the database, in place of those in
         memory. When that fails, the ones in memory stay as they are."""
         async with get_async_db_context() as db:
             backends = await crud.get_all_backends(db=db)
             nodes = await crud.get_all_nodes(db=db)
+        server_keys.table.replace(nodes, backends)
 
         # Create sidecar clients per node
         sidecar_clients = {
-            node.id: SidecarClient(
-                node.sidecar_url,
-                timeout=self._settings.sidecar_timeout,
-                sidecar_key=node.sidecar_key,
-            )
+            node.id: self._sidecar_client(node)
             for node in nodes
             if node.sidecar_url
         }
@@ -1157,10 +1148,14 @@ class BackendRegistry:
             await client.close()
 
     async def _bump_registry_version(self) -> None:
-        """Bump the registry version so other workers know to reload."""
+        """Bump the registry version so other workers know to reload. This one
+        will not, so the servers' keys are read again here."""
         async with get_async_db_context() as db:
             await crud.bump_registry_version(db)
             await db.commit()
+            server_keys.table.replace(
+                await crud.get_all_nodes(db=db), await crud.get_all_backends(db=db)
+            )
         self._registry_version += 1
 
     async def _poll_loop(self) -> None:

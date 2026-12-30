@@ -18,12 +18,12 @@ import asyncio
 import json
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 
 import httpx
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import Request
@@ -43,12 +43,14 @@ from backend.app.core.server_answers import (
     server_client,
     text,
 )
+from backend.app.core.server_keys import REFUSED
 from backend.app.db import crud
 from backend.app.db.models import ApiKeyStatus, BackendEngine, BackendStatus, Group, RequestStatus, User, UserRole
 from backend.app.db.session import get_async_db, get_async_db_context
 from backend.app.logging_config import get_logger
 from backend.app.security.api_keys import generate_api_key
 from backend.app.security.password_hash import hash_password
+from backend.app.services import server_key_check
 from backend.app.settings import get_settings
 
 logger = get_logger(__name__)
@@ -195,12 +197,17 @@ class _PullRetryable(Exception):
 
 
 # Request/Response models
+# A line end from a file would make every request with the key fail.
+_Key = Annotated[str, StringConstraints(strip_whitespace=True)]
+
+
 class NodeRegisterRequest(BaseModel):
     """Request to register a new node."""
     name: str = Field(..., min_length=1, max_length=100)
     hostname: Optional[str] = None
     sidecar_url: Optional[str] = None
-    sidecar_key: Optional[str] = None
+    server_key: Optional[_Key] = None
+    sidecar_key: Optional[_Key] = None
 
 
 class NodeResponse(BaseModel):
@@ -209,6 +216,7 @@ class NodeResponse(BaseModel):
     name: str
     hostname: Optional[str]
     sidecar_url: Optional[str]
+    server_key_set: bool = False
     sidecar_key_set: bool = False
     status: str
     gpu_count: Optional[int]
@@ -218,6 +226,22 @@ class NodeResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+    @classmethod
+    def of(cls, node: Any) -> "NodeResponse":
+        return cls(
+            id=node.id,
+            name=node.name,
+            hostname=node.hostname,
+            sidecar_url=node.sidecar_url,
+            server_key_set=bool(node.server_key),
+            sidecar_key_set=bool(node.sidecar_key),
+            status=node.status.value,
+            gpu_count=node.gpu_count,
+            driver_version=node.driver_version,
+            cuda_version=node.cuda_version,
+            sidecar_version=node.sidecar_version,
+        )
 
 
 class BackendRegisterRequest(BaseModel):
@@ -276,7 +300,8 @@ class NodeUpdateRequest(BaseModel):
     name: Optional[str] = Field(None, min_length=1, max_length=100)
     hostname: Optional[str] = None
     sidecar_url: Optional[str] = None
-    sidecar_key: Optional[str] = None
+    server_key: Optional[_Key] = None
+    sidecar_key: Optional[_Key] = None
 
 
 class QueueStats(BaseModel):
@@ -645,7 +670,9 @@ async def ollama_delete(
     if resp.status_code == 404:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Model not found on this backend")
     if resp.status_code != 200:
-        raise HTTPException(status_code=resp.status_code, detail=f"Ollama delete failed: {said or 'no reason given'}")
+        # 401 or 403 is about MindRouter's key, not the caller's.
+        code = status.HTTP_502_BAD_GATEWAY if resp.status_code in REFUSED else resp.status_code
+        raise HTTPException(status_code=code, detail=f"Ollama delete failed: {said or 'no reason given'}")
 
     # Refresh all Ollama backends on this node (they share a models folder)
     await _refresh_node_ollama_backends(backend.node_id)
@@ -812,6 +839,8 @@ async def update_node(
     if clear_fields:
         kwargs["_clear_fields"] = clear_fields
 
+    await _check_key_change(db, node, kwargs)
+
     registry = get_registry()
     try:
         updated = await registry.update_node(node_id, **kwargs)
@@ -845,21 +874,17 @@ async def update_node(
         )
         await audit_db.commit()
 
-    return NodeResponse(
-        id=updated.id,
-        name=updated.name,
-        hostname=updated.hostname,
-        sidecar_url=updated.sidecar_url,
-        sidecar_key_set=bool(updated.sidecar_key),
-        status=updated.status.value,
-        gpu_count=updated.gpu_count,
-        driver_version=updated.driver_version,
-        cuda_version=updated.cuda_version,
-        sidecar_version=updated.sidecar_version,
-    )
+    return NodeResponse.of(updated)
 
 
 # Node Management
+async def _check_key_change(db: AsyncSession, node: Any, changes: dict) -> None:
+    try:
+        await server_key_check.check_change(db, node, changes)
+    except server_key_check.KeyNotSaved as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+
+
 @router.post("/nodes/register", response_model=NodeResponse)
 async def register_node(
     http_request: Request,
@@ -875,12 +900,15 @@ async def register_node(
             detail=f"Node with name '{request.name}' already exists",
         )
 
+    await _check_key_change(db, None, {"server_key": request.server_key})
+
     registry = get_registry()
     node = await registry.register_node(
         name=request.name,
         hostname=request.hostname,
         sidecar_url=request.sidecar_url,
         sidecar_key=request.sidecar_key,
+        server_key=request.server_key,
     )
 
     logger.info(
@@ -902,18 +930,7 @@ async def register_node(
         )
         await audit_db.commit()
 
-    return NodeResponse(
-        id=node.id,
-        name=node.name,
-        hostname=node.hostname,
-        sidecar_url=node.sidecar_url,
-        sidecar_key_set=bool(node.sidecar_key),
-        status=node.status.value,
-        gpu_count=node.gpu_count,
-        driver_version=node.driver_version,
-        cuda_version=node.cuda_version,
-        sidecar_version=node.sidecar_version,
-    )
+    return NodeResponse.of(node)
 
 
 @router.get("/nodes", response_model=List[NodeResponse])
@@ -923,21 +940,27 @@ async def list_nodes(
 ):
     """List all nodes."""
     nodes = await crud.get_all_nodes(db)
-    return [
-        NodeResponse(
-            id=n.id,
-            name=n.name,
-            hostname=n.hostname,
-            sidecar_url=n.sidecar_url,
-            sidecar_key_set=bool(n.sidecar_key),
-            status=n.status.value,
-            gpu_count=n.gpu_count,
-            driver_version=n.driver_version,
-            cuda_version=n.cuda_version,
-            sidecar_version=n.sidecar_version,
+    return [NodeResponse.of(n) for n in nodes]
+
+
+@router.post("/nodes/{node_id}/check-key")
+async def check_node_key(
+    node_id: int,
+    admin: User = Depends(require_admin()),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Ask every address of a node whether it lets MindRouter in, and whether it
+    also answers without the key."""
+    node = await crud.get_node_by_id(db, node_id)
+    if not node:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Node not found",
         )
-        for n in nodes
-    ]
+    return {
+        "server_key_set": bool(node.server_key),
+        "addresses": await server_key_check.check(db, node),
+    }
 
 
 @router.delete("/nodes/{node_id}")

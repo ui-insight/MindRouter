@@ -46,6 +46,7 @@ from typing import Any
 
 import httpx
 
+from backend.app.core import server_keys
 from backend.app.logging_config import get_logger
 from backend.app.services.decisions.systemone import SystemOneValidationError
 from backend.app.services.decisions.upstream import _detail_text, parse_replicas
@@ -220,7 +221,7 @@ class ExtractUpstreamBackend:
             except asyncio.TimeoutError:
                 raise ExtractBackendError(f"extraction model '{upstream.name}' is busy", 503) from None
         try:
-            async with httpx.AsyncClient(timeout=timeout, verify=verify) as client:
+            async with server_keys.client(timeout=timeout, verify=verify) as client:
                 resp = await client.post(f"{upstream.url}/v1/extract", json=body, headers=headers)
         except httpx.TimeoutException as e:
             logger.warning("extract_upstream_timeout", upstream=upstream.name)

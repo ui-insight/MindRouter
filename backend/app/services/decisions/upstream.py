@@ -52,6 +52,7 @@ from typing import Any
 
 import httpx
 
+from backend.app.core import server_keys
 from backend.app.logging_config import get_logger
 from backend.app.settings import get_settings
 
@@ -302,7 +303,7 @@ class SystemOneUpstreamBackend:
 
         gate = contextlib.nullcontext() if concurrency is None else self._gate(upstream.name, concurrency)
         try:
-            async with gate, httpx.AsyncClient(timeout=timeout, verify=verify) as client:
+            async with gate, server_keys.client(timeout=timeout, verify=verify) as client:
                 resp = await client.post(f"{upstream.url}/v1/systemone", json=payload, headers=headers)
         except httpx.HTTPError as e:
             logger.warning("decision_upstream_unreachable", upstream=upstream.name, error=str(e)[:200])

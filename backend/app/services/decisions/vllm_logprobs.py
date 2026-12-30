@@ -81,6 +81,7 @@ from typing import Any
 
 import httpx
 
+from backend.app.core import server_keys
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.db.models import BackendEngine
 from backend.app.logging_config import get_logger
@@ -106,8 +107,9 @@ _TOKEN_ID_PREFIX = "token_id:"
 # comes after this, in the API layer.
 _MAX_REPLICAS = 2
 # A replica answering one of these is not working for this request; another
-# replica may be. 4xx are about the request and would fail anywhere.
-_RETRY_STATUSES = frozenset({500, 502, 503, 504})
+# replica may be. So is one that refuses MindRouter. Other 4xx are about the
+# request and would fail anywhere.
+_RETRY_STATUSES = frozenset({500, 502, 503, 504}) | server_keys.REFUSED
 # Transport failures that mean the replica itself is gone or going: it could
 # not be reached, or it dropped the connection (restarted, killed). A read or
 # write TIMEOUT is not here: that request already waited its minute on this
@@ -226,7 +228,7 @@ class VLLMLogprobsBackend:
         max_n = max(len(q.options) for q in request.questions)
         backend_gate = self._backend_gate(backend.id, backend_concurrency)
 
-        async with httpx.AsyncClient(timeout=timeout, verify=verify) as client:
+        async with server_keys.client(timeout=timeout, verify=verify) as client:
             try:
                 label_ids = await self._get_label_ids(client, backend.url, model, max_n)
                 request_gate = asyncio.Semaphore(max(1, fanout))
