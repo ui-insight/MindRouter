@@ -212,6 +212,91 @@ async def test_unclassified_failure_still_charges_a_strike(reg_mod, tmodels, mon
 
 
 @pytest.mark.asyncio
+async def test_the_log_says_once_why_a_server_became_unhealthy(reg_mod, tmodels, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    health = tmodels.BackendHealth(is_healthy=False, error_message="Connection timeout")
+    r, _, crud = _registry_with(
+        reg_mod, monkeypatch, adapters={8: _StubAdapter(health)}, backend_unhealthy_threshold=3
+    )
+    backend = SimpleNamespace(name="gpu-1", status=reg_mod.BackendStatus.HEALTHY, consecutive_failures=0)
+    logged = []
+    monkeypatch.setattr(reg_mod, "logger", SimpleNamespace(warning=lambda event, **kw: logged.append((event, kw))))
+
+    async def get_backend_by_id(db, backend_id):
+        return backend
+
+    async def update_backend_status(**kw):
+        backend.status = kw["status"]
+
+    crud.get_backend_by_id, crud.update_backend_status = get_backend_by_id, update_backend_status
+    async def failed_checks():
+        logged.clear()
+        for failures in (0, 1, 2, 3):
+            backend.consecutive_failures = failures
+            await r._check_backend_health(8)
+            assert bool(logged) is (failures >= 2)
+        assert logged == [("backend_unhealthy", {"backend_id": 8, "name": "gpu-1", "error": "Connection timeout"})]
+
+    await failed_checks()
+    # Again after a recovery, also when failed requests set the status first
+    r._adapters[8] = _StubAdapter(tmodels.BackendHealth(is_healthy=True))
+    monkeypatch.setattr(r, "_first_discovery", lambda backend_id: asyncio.sleep(0))
+    monkeypatch.setattr(r, "_collect_telemetry", lambda backend_id: asyncio.sleep(0))
+    await r._check_backend_health(8)
+    r._adapters[8] = _StubAdapter(health)
+    backend.status = reg_mod.BackendStatus.UNHEALTHY
+    await failed_checks()
+
+
+@pytest.mark.asyncio
+async def test_a_slow_first_discovery_runs_only_once_at_a_time(reg_mod, tmodels, monkeypatch):
+    import asyncio
+
+    r, _, _ = _registry_with(
+        reg_mod, monkeypatch, adapters={8: _StubAdapter(tmodels.BackendHealth(is_healthy=True))}
+    )
+    started, finish = [], asyncio.Event()
+
+    async def discover(backend_id):
+        started.append(backend_id)
+        await finish.wait()
+
+    async def nothing(backend_id):
+        return None
+
+    monkeypatch.setattr(r, "_discover_backend", discover)
+    monkeypatch.setattr(r, "_collect_telemetry", nothing)
+    for _ in range(3):
+        await r._check_backend_health(8)
+        await asyncio.sleep(0)
+    assert started == [8]
+    finish.set()
+    await asyncio.sleep(0.01)
+    await r._check_backend_health(8)  # it found nothing, so the next poll tries again
+    await asyncio.sleep(0)
+    assert started == [8, 8]
+
+
+@pytest.mark.asyncio
+async def test_what_the_old_address_said_is_dropped(reg_mod, monkeypatch):
+    from types import SimpleNamespace
+
+    r, db, _ = _registry_with(reg_mod, monkeypatch)
+    new = SimpleNamespace()
+
+    class Old:
+        async def discover_capabilities(self):
+            r._adapters[8] = new  # the address is changed while the old server is asked
+            return SimpleNamespace(models=[], engine_version="1", is_healthy=True)
+
+    r._adapters[8] = Old()
+    await r._discover_backend(8)
+    assert 8 not in r._capabilities and db.entered == 0
+
+
+@pytest.mark.asyncio
 async def test_setting_restores_old_behaviour(reg_mod, tmodels, monkeypatch):
     """backend_local_fault_trips_health=True brings back the pre-fix path."""
     health = tmodels.BackendHealth(

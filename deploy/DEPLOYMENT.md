@@ -787,9 +787,10 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 
 [Update Application](#update-application) works unchanged; there is no schema change, and nothing to set. The sidecars do not need an update; the version mismatch that Admin → Nodes then shows is harmless.
 
-- **What a model server reports about itself is checked,** as for sidecars since 2.9.143. MindRouter reads at most 4 MB per answer and takes at most 1,000 models per server, and `BACKEND_HEALTH_TIMEOUT` (5 seconds) is now the time for a whole answer, not for each part of it. If a model or server is missing after the update, look in the app's log for `models_skipped`, `get_models_failed` and `ollama_show_timeout`. If a server needs longer, raise `BACKEND_HEALTH_TIMEOUT`. Answers to users' requests have no new limits.
+- **What a model server reports about itself is checked,** as for sidecars since 2.9.143. MindRouter reads at most 4 MB per answer (1 MB for the details of one Ollama model) and takes at most 1,000 models per server, and `BACKEND_HEALTH_TIMEOUT` (5 seconds) is now the time for a whole answer, not for each part of it. Compressed answers are refused; MindRouter does not ask for them. Answers to users' requests have no new limits.
+- **When a server becomes unhealthy, the app's log says why** (`backend_unhealthy`). If that is a timeout after the update, raise `BACKEND_HEALTH_TIMEOUT`. If models are missing, look for `models_skipped` and `get_models_failed`. `ollama_show_timeout` means that the models are there, but the details of some, such as tools and vision, are missing until the next refresh.
 - **Pages show names, titles, file names and error messages as plain text.** Reload pages that were open during the update.
-- **An answer on the chat page can no longer contain its own styles or forms.** Text, tables, code, formulas and images look the same.
+- **An answer on the chat page can no longer contain its own styles, classes or form fields.** Text, tables, task lists, code, formulas and images look the same.
 - **Links of a model** (Admin → Models) must start with `http://`, `https://` or `/`; others are no longer saved or shown.
 - **An uploaded SVG logo** is downloaded when somebody opens its address directly. On the pages it looks the same.
 - The chat page loads DOMPurify 3.5.2 from `cdn.jsdelivr.net`, with a checksum. If you serve these libraries from a mirror, add this version there.

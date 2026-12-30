@@ -298,8 +298,8 @@
                                 {% endif %}
                             </td>
                             <td class="text-center">
-                                {% if first.model_url %}
-                                <a href="{{ first.model_url }}" target="_blank" rel="noopener" class="text-decoration-none" onclick="event.stopPropagation()">
+                                {% if first.model_url|safe_link %}
+                                <a href="{{ first.model_url|safe_link }}" target="_blank" rel="noopener" class="text-decoration-none" onclick="event.stopPropagation()">
                                     <i class="bi bi-box-arrow-up-right"></i>
                                 </a>
                                 {% else %}

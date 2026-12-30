@@ -214,6 +214,7 @@ class DlpAdapter:
     @staticmethod
     def _json(response: Answer) -> dict:
         """Parse a JSON body, tolerating a non-JSON response."""
+        response.refuse_compressed()
         try:
             return response.json_object()
         except BadAnswer:

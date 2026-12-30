@@ -295,7 +295,7 @@ class VLLMAdapter:
                 )
 
         except Exception as e:
-            logger.warning("vllm_get_models_failed", error=error_text(e))
+            logger.warning("vllm_get_models_failed", url=self.base_url, error=error_text(e))
 
         return models
 

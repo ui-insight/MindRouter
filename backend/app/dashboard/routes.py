@@ -130,6 +130,7 @@ templates.env.globals["version"] = get_settings().app_version
 # through each route. See backend/app/services/branding.py.
 from backend.app.services import branding as branding_service  # noqa: E402
 templates.env.globals["branding"] = branding_service.get_branding
+templates.env.filters["safe_link"] = branding_service.safe_link
 # base.html gates the Images nav link on image_access(user): the flag is
 # tri-state, so a raw truthiness test hides the link from every inheriting
 # user. Nav visibility only — the routes re-resolve against the database.

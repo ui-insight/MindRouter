@@ -54,6 +54,7 @@ _MAX_DEFAULT_CTX = 32768
 _SHOW_CONCURRENCY = 8
 _SHOW_SECONDS = 15.0
 _SHOW_ALL_SECONDS = 60.0
+_SHOW_MAX_BYTES = 1024 * 1024  # the largest honest ones are around 100 KB
 
 
 class OllamaAdapter:
@@ -324,7 +325,7 @@ class OllamaAdapter:
                         model.feed_forward_length = arch_fields.get("feed_forward_length")
 
         except Exception as e:
-            logger.warning("ollama_get_models_failed", error=error_text(e))
+            logger.warning("ollama_get_models_failed", url=self.base_url, error=error_text(e))
 
         return models
 
@@ -367,7 +368,8 @@ class OllamaAdapter:
         """
         try:
             response = await fetch(
-                client, "POST", "/api/show", json={"name": model_name}, timeout=_SHOW_SECONDS
+                client, "POST", "/api/show", json={"name": model_name},
+                timeout=_SHOW_SECONDS, max_bytes=_SHOW_MAX_BYTES,
             )
             if response.status_code == 200:
                 data = response.json_object()
@@ -409,7 +411,7 @@ class OllamaAdapter:
         """
         if not isinstance(parameters, str):
             return None
-        for line in parameters.splitlines():
+        for line in parameters[:65536].splitlines():
             parts = line.split()
             if len(parts) >= 2 and parts[0] == "num_ctx":
                 try:
@@ -430,7 +432,7 @@ class OllamaAdapter:
         column, becomes None.
         """
         if isinstance(value, list):
-            numbers = [n for n in map(OllamaAdapter._as_int, value) if n is not None]
+            numbers = [n for n in map(OllamaAdapter._as_int, value[:1000]) if n is not None]
             return max(numbers, default=None)
         return whole_number(value, 0, MAX_COLUMN_INT) if isinstance(value, int) else None
 
@@ -442,7 +444,7 @@ class OllamaAdapter:
         e.g. "qwen3.context_length", "qwen3.embedding_length". Every value
         is an int or None, even when Ollama reports a per-layer list.
         """
-        arch = model_info.get("general.architecture", "")
+        arch = text(model_info.get("general.architecture"), 100) or ""
         fields = {
             "context_length": "context_length",
             "embedding_length": "embedding_length",

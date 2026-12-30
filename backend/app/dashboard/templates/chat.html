@@ -150,6 +150,12 @@
     .message-content {
         font-size: 0.95rem;
         line-height: 1.6;
+        /* Nothing in an answer reaches beyond it: a drawing or a formula could
+           cover the messages around it. The padding leaves room at the edges. */
+        overflow-x: auto;
+        overflow-y: hidden;
+        padding: 0.5rem 0;
+        margin: -0.5rem 0;
     }
     .message-content p:last-child { margin-bottom: 0; }
 
@@ -1398,15 +1404,36 @@ document.addEventListener('mr-theme-changed', function(e) {
         return div;
     }
 
-    // What an answer may contain beyond DOMPurify's own rules: no styles and no
-    // forms (an answer could cover the page or ask for a password), and no ids or
-    // data attributes that this page's own scripts would find.
+    // What an answer may contain is stricter than DOMPurify's own rules. It must
+    // not cover the page or ask for a password, so no styles, no classes (Bootstrap's
+    // would do the same) and no form fields. Nor may it have ids or data attributes
+    // that this page's own scripts would find: ids get the prefix "user-content-".
     const ANSWER_HTML = {
-        FORBID_TAGS: ['style', 'form'],
-        FORBID_ATTR: ['style'],
+        FORBID_TAGS: ['style', 'form', 'dialog', 'button', 'select', 'textarea'],
+        FORBID_ATTR: ['style', 'for', 'popover', 'popovertarget'],
         ALLOW_DATA_ATTR: false,
         SANITIZE_NAMED_PROPS: true,
     };
+    DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+        if (data.attrName !== 'class') return;
+        // marked marks the language of a code block with a class
+        data.attrValue = data.attrValue.split(/\s+/).filter(c => c.startsWith('language-')).join(' ');
+        data.keepAttr = data.attrValue !== '';
+    });
+    DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+        // Of the input fields only the boxes of a task list stay
+        if (node.nodeName === 'INPUT' && node.getAttribute('type') !== 'checkbox') { node.remove(); return; }
+        // Links, image maps and SVG parts that point to an id follow it to its new
+        // name. DOMPurify leaves a name alone that has the prefix already.
+        const inSvg = node.namespaceURI === 'http://www.w3.org/2000/svg';
+        for (const { name, value } of [...(node.attributes || [])]) {
+            if (['href', 'xlink:href', 'usemap'].includes(name)) {
+                if (/^#(?!user-content-)./.test(value)) node.setAttribute(name, '#user-content-' + value.slice(1));
+            } else if (inSvg && /url\(\s*["']?#/.test(value)) {
+                node.setAttribute(name, value.replace(/(url\(\s*["']?#)(?!user-content-)/g, '$1user-content-'));
+            }
+        }
+    });
 
     function renderContent(role, content) {
         if (role === 'user') return escapeHtml(content || '').replace(/\n/g, '<br>');

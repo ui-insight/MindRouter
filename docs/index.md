@@ -1333,6 +1333,7 @@ The chat interface supports:
 - **Web search toggle** -- when enabled, queries are sent to the Brave Search API and results are injected into the system message as context before the LLM generates its response (requires `BRAVE_SEARCH_API_KEY` configuration)
 - Code syntax highlighting
 - LaTeX rendering
+- Answers are cleaned with DOMPurify before the page shows them: scripts, styles and form fields in them are removed
 - Conversation renaming and deletion (individual messages cannot be edited or deleted)
 
 ---
@@ -1555,7 +1556,7 @@ Node: gpu-server-1 (4x A100-80GB, sidecar at :8007)
 | **Mesh** (`mesh`) | `GET /health` (fallback: `GET /v1/models`) | `GET /v1/models` | Sidecar GPU data only |
 | **Extraction server** (`extract`) | `GET /health` (200, and not reporting `loading`) | None: serves no chat models; reached through `/v1/systemone/extract` via `extract.upstreams` (same URL) | Sidecar GPU data only |
 
-**What MindRouter accepts from a model server:** The answers to these regular questions are checked like any other input. MindRouter reads at most 4 MB per answer, uncompressed and within `BACKEND_HEALTH_TIMEOUT` (15 seconds for the details of one Ollama model, 60 for those of all models of a server), and at most 1,000 models per server. A model name is taken unchanged, or left out when it is not text, is longer than 200 characters or contains control characters (`vllm_models_skipped` or `ollama_models_skipped` in the app's log). Other text is cut to the length of its column, and a number outside its possible range is stored as missing. These limits do not apply to the answers to users' requests.
+**What MindRouter accepts from a model server:** The answers to these regular questions are checked like any other input. MindRouter reads at most 4 MB per answer, uncompressed and within `BACKEND_HEALTH_TIMEOUT` (1 MB and 15 seconds for the details of one Ollama model, 60 seconds for those of all models of a server), and at most 1,000 models per server. A model name is taken unchanged, or left out when it is not text, is longer than 200 characters or contains control characters (`vllm_models_skipped` or `ollama_models_skipped` in the app's log). Other text is cut to the length of its column, and a number outside its possible range is stored as missing. These limits do not apply to the answers to users' requests.
 
 The `BackendEngine` enum has exactly these eleven values. The registry builds an `OllamaAdapter` for `ollama` backends, a `DlpAdapter` for `dlp`, a `DecisionAdapter` for `extract` (migration 092: the Clairic extraction server in `clairic_service/`, skipped by `/v1/systemone/extract` when unhealthy; see [extract-api.md](extract-api.md)), for `decision` (migration 087: a System One decision server such as Clef, monitored like any backend and skipped by `/v1/systemone` when unhealthy; see [decisions-api.md](decisions-api.md)) and for `matting` (migration 089: the background-removal server in `matting_service/`, skipped by the images API when unhealthy, in which case callers get the opaque picture; see [images-api.md](images-api.md#transparent-backgrounds)), and a `VLLMAdapter` for every other engine, so diffusion, video, mesh and voice servers must expose the same OpenAI-compatible `/health` and `/v1/models` surface as vLLM. Discovery then assigns modality by engine before looking at the model name: every model found on a `diffusion` backend becomes `IMAGE_GENERATION`, every model on a `video` backend becomes `VIDEO_GENERATION`, every model on a `mesh` backend (the image-to-3D `mesh-worker/`, reached through `/v1/meshes`; see [mesh-api.md](mesh-api.md)) becomes `MESH_GENERATION`, every model on a `tts` backend becomes `TTS`, and every model on an `stt` backend becomes `STT`.
 
@@ -2110,7 +2111,7 @@ Blog management is available at `/admin/blog` (admin access required):
 
 The blog editor includes:
 - **Live split-screen markdown preview** with a "Show Preview"/"Hide Preview" toggle
-- **Real-time HTML rendering** using marked.js with syntax highlighting. DOMPurify cleans every answer first: scripts, styles and forms in it are removed
+- **Real-time HTML rendering** using marked.js with syntax highlighting
 - **Auto-generated URL slugs** from post titles (editable before saving)
 
 ---

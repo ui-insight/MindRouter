@@ -39,6 +39,8 @@ def test_no_value_is_written_into_the_script_text_of_a_handler(page):
         for value in re.findall(r"""['"`][^'"`{}]*\{\{(.*?)\}\}""", handler[1:-1])
     ]
     assert [v for v in in_quotes if v not in harmless and "|tojson" not in v.replace(" ", "")] == []
+    # tojson writes double quotes, so the handler itself must use single ones
+    assert [h for h in handlers if h[0] == '"' and re.search(r"\|\s*tojson", h)] == []
 
 
 def test_only_cleaned_html_is_marked_as_safe():
@@ -112,8 +114,14 @@ def test_an_answer_cannot_bring_its_own_styles_forms_or_ids():
     chat = PAGES["chat.html"]
     assert chat.count("DOMPurify.sanitize(html, ANSWER_HTML)") == chat.count("DOMPurify.sanitize(") == 2
     rules = chat.split("const ANSWER_HTML = {")[1].split("};")[0]
-    for rule in ("FORBID_TAGS: ['style', 'form']", "FORBID_ATTR: ['style']", "ALLOW_DATA_ATTR: false", "SANITIZE_NAMED_PROPS: true"):
+    for rule in ("FORBID_TAGS: ['style', 'form', 'dialog', 'button', 'select', 'textarea']", "FORBID_ATTR: ['style', 'for', 'popover', 'popovertarget']",
+                 "ALLOW_DATA_ATTR: false", "SANITIZE_NAMED_PROPS: true"):
         assert rule in rules
+    # Bootstrap's classes would do what styles are forbidden for
+    assert "filter(c => c.startsWith('language-'))" in chat
+    # A drawing or a formula can be larger than its box
+    assert re.search(r"\.message-content \{[^}]*overflow-x: auto;[^}]*overflow-y: hidden;", chat)
+    assert "if (node.nodeName === 'INPUT' && node.getAttribute('type') !== 'checkbox') { node.remove(); return; }" in chat
     # Older versions let crafted HTML through; the checksum keeps the file as it was tested.
     version, integrity = re.search(r'dompurify@([\d.]+)/dist/purify\.min\.js" integrity="(sha384-[^"]+)" crossorigin="anonymous"', chat).groups()
     assert tuple(map(int, version.split("."))) >= (3, 5, 0) and len(integrity) == 71
@@ -190,6 +198,16 @@ class TestPublicModelsPage:
         models = {m["name"]: m for m in json.loads(page.split("const MODELS = ")[1].split(";\n")[0])}
         assert (models["bad"]["model_url"], models["bad"]["huggingface_url"]) == (None, None)
         assert (models["good"]["model_url"], models["good"]["huggingface_url"]) == ("https://example.org/m", "https://huggingface.co/a/b")
+
+
+def test_the_admin_page_shows_only_web_links_of_a_model():
+    """A link saved before the check existed can still be anything."""
+    from backend.app.dashboard.routes import templates
+
+    links = re.findall(r'href="(\{\{ first\.model_url.*?\}\})"', PAGES["admin/models.html"])
+    assert len(links) == 1 and "{% if first.model_url|safe_link %}" in PAGES["admin/models.html"]
+    for saved, shown in (("javascript:alert(1)", "None"), ("https://example.org/m", "https://example.org/m")):
+        assert templates.env.from_string(links[0]).render(first=NS(model_url=saved)) == shown
 
 
 async def test_only_web_links_are_saved_for_a_model(monkeypatch):

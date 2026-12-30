@@ -122,6 +122,8 @@ class BackendRegistry:
         self._settings = get_settings()
         self._adapters: Dict[int, OllamaAdapter | VLLMAdapter] = {}
         self._capabilities: Dict[int, BackendCapabilities] = {}
+        self._first_discoveries: set[int] = set()  # backend ids, while running
+        self._unhealthy_logged: set[int] = set()  # backend ids, until healthy again
         self._telemetry: Dict[int, TelemetrySnapshot] = {}
         self._lock = asyncio.Lock()
         # Bound concurrent capability discovery: a fresh worker otherwise fires
@@ -1330,6 +1332,8 @@ class BackendRegistry:
                 return
 
             self._sweep_local_faults.discard(backend_id)
+            if health.is_healthy:
+                self._unhealthy_logged.discard(backend_id)
 
             # Update database
             async with get_async_db_context() as db:
@@ -1371,6 +1375,16 @@ class BackendRegistry:
                             self._settings.backend_unhealthy_threshold,
                         )
                         if next_status is not None:
+                            # Failed requests or a discovery may have set the status
+                            # already, without a reason in the log.
+                            if backend_id not in self._unhealthy_logged:
+                                self._unhealthy_logged.add(backend_id)
+                                logger.warning(
+                                    "backend_unhealthy",
+                                    backend_id=backend_id,
+                                    name=backend.name,
+                                    error=health.error_message or f"HTTP {health.status_code}",
+                                )
                             await crud.update_backend_status(
                                 db=db,
                                 backend_id=backend_id,
@@ -1387,8 +1401,10 @@ class BackendRegistry:
                 # background so the health status update is not delayed by
                 # model enumeration (which can be slow for Ollama backends
                 # with many models).
-                if backend_id not in self._capabilities:
-                    asyncio.create_task(self._discover_backend(backend_id))
+                # A slow one is still running at the next poll: one is enough.
+                if backend_id not in self._capabilities and backend_id not in self._first_discoveries:
+                    self._first_discoveries.add(backend_id)
+                    asyncio.create_task(self._first_discovery(backend_id))
                 await self._collect_telemetry(backend_id)
 
         except Exception as e:
@@ -1397,6 +1413,12 @@ class BackendRegistry:
                 backend_id=backend_id,
                 error=str(e),
             )
+
+    async def _first_discovery(self, backend_id: int) -> None:
+        try:
+            await self._discover_backend(backend_id)
+        finally:
+            self._first_discoveries.discard(backend_id)
 
     async def _discover_backend(self, backend_id: int) -> None:
         """Discover a backend's capabilities, concurrency-bounded.
@@ -1419,6 +1441,8 @@ class BackendRegistry:
             caps = await adapter.discover_capabilities()
 
             async with self._lock:
+                if self._adapters.get(backend_id) is not adapter:
+                    return  # its address changed meanwhile: these are not its models
                 self._capabilities[backend_id] = caps
 
             # Update database with discovered info.  Retry on deadlock —
@@ -1750,7 +1774,7 @@ class BackendRegistry:
                     gpu_fan_speed_percent=avg_fan,
                     active_requests=snapshot.active_requests,
                     queued_requests=snapshot.queued_requests,
-                    loaded_models=snapshot.loaded_models,
+                    loaded_models=snapshot.loaded_models[:100],  # a row at every poll
                 )
 
         except Exception as e:

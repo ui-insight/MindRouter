@@ -36,6 +36,7 @@ from backend.app.core.rpm_limits import MAX_RPM, aggregate_rpm, load_rpm_setting
 from backend.app.core.server_answers import (
     BadAnswer,
     answer_lines,
+    answer_start,
     error_text,
     fetch,
     number,
@@ -69,6 +70,7 @@ def _get_client_ip(request: Request) -> Optional[str]:
 _pull_jobs: Dict[str, dict] = {}
 
 MAX_ERROR_CHARS = 500  # of what an Ollama server says about a pull or a delete
+MAX_PULL_SECONDS = 24 * 3600.0  # for one attempt; the largest models take hours
 
 
 async def _refresh_node_ollama_backends(node_id: Optional[int]) -> None:
@@ -115,14 +117,17 @@ async def _run_ollama_pull(job_id: str, ollama_url: str, model: str, node_id: Op
                     job_id=job_id, model=model, attempt=attempt,
                 )
 
-            async with server_client(timeout=httpx.Timeout(10.0, read=600.0)) as client:
+            async with (
+                asyncio.timeout(MAX_PULL_SECONDS),
+                server_client(timeout=httpx.Timeout(10.0, read=600.0)) as client,
+            ):
                 async with client.stream(
                     "POST",
                     f"{ollama_url}/api/pull",
                     json={"name": model, "stream": True},
                 ) as resp:
                     if resp.status_code != 200:
-                        said = text(await anext(answer_lines(resp), ""), MAX_ERROR_CHARS)
+                        said = text(await answer_start(resp, timeout=15.0), MAX_ERROR_CHARS)
                         last_error = f"Ollama returned {resp.status_code}: {said or 'no reason given'}"
                         raise _PullRetryable(last_error)
 
@@ -132,6 +137,8 @@ async def _run_ollama_pull(job_id: str, ollama_url: str, model: str, node_id: Op
                         try:
                             data = json.loads(line)
                         except json.JSONDecodeError:
+                            continue
+                        if not isinstance(data, dict):
                             continue
 
                         job["progress"] = {
@@ -160,7 +167,7 @@ async def _run_ollama_pull(job_id: str, ollama_url: str, model: str, node_id: Op
             return
 
         except Exception as exc:
-            last_error = last_error or str(exc) or f"{type(exc).__name__}: {repr(exc)}"
+            last_error = last_error or error_text(exc)
             if attempt < max_attempts:
                 delay = 2 ** attempt  # 2s, 4s
                 logger.warning(
@@ -638,7 +645,7 @@ async def ollama_delete(
     if resp.status_code == 404:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Model not found on this backend")
     if resp.status_code != 200:
-        raise HTTPException(status_code=resp.status_code, detail=f"Ollama delete failed: {said}")
+        raise HTTPException(status_code=resp.status_code, detail=f"Ollama delete failed: {said or 'no reason given'}")
 
     # Refresh all Ollama backends on this node (they share a models folder)
     await _refresh_node_ollama_backends(backend.node_id)

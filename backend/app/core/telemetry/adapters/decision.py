@@ -120,7 +120,9 @@ class DecisionAdapter:
 
     @staticmethod
     def _state(response: Answer) -> Optional[str]:
-        """The health body's ``status`` value, or None when there is none."""
+        """The health body's ``status`` value, or None when there is none. A
+        compressed body could say "loading", so it is an error, not None."""
+        response.refuse_compressed()
         try:
             return response.json_object().get("status")
         except BadAnswer:

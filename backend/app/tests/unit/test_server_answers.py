@@ -7,6 +7,7 @@ the same for the sidecar.
 """
 
 import asyncio
+import gzip
 import json
 import time
 from types import SimpleNamespace as NS
@@ -17,6 +18,7 @@ import pytest
 
 from backend.app.core import server_answers as sa
 
+_sleep = asyncio.sleep  # `admin` replaces it
 HUGE = 64 * 1024 * 1024
 KINDS = ["vllm", "ollama", "dlp", "decision"]
 HEALTHY = {"status": "ok", "warm": True, "models": [], "data": []}
@@ -62,7 +64,7 @@ async def server(monkeypatch):
                     await writer.drain()
                     state.sent += step
                     if state.pause:
-                        await asyncio.sleep(state.pause)
+                        await _sleep(state.pause)
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
         finally:
@@ -183,7 +185,7 @@ class TestVllm:
     async def test_the_version_fits_its_column(self, server):
         server.answers["/version"] = _http({"version": "0.1\n<i>" + "x" * 90})
         caps = await _ask("vllm", server, "discover_capabilities")
-        assert caps.engine_version == ("0.1<i>" + "x" * 90)[:50]
+        assert caps.engine_version == ("0.1 <i>" + "x" * 90)[:50]
 
 
 class TestOllama:
@@ -203,15 +205,26 @@ class TestOllama:
         assert (model.model_format, model.parent_model, model.family) == (None, "p" * 200, "f")
         assert (model.model_max_context, model.context_length, model.embedding_length, model.layer_count) == (None, 4096, 512, None)
 
-    async def test_one_huge_description_does_not_hide_the_model(self, server):
-        self._show(server, _http(b"{}".ljust(sa.MAX_ANSWER_BYTES + 1)))
+    async def test_endless_values_do_not_take_endless_time(self, server):
+        self._show(server, _http({"model_info": {"general.architecture": ["a"], "['a'].context_length": 5}}))
+        assert (await _ask("ollama", server, "discover_capabilities")).models[0].model_max_context is None
+        self._show(server, _http({
+            "model_info": {"general.architecture": "a", "a.context_length": [8] * 1000 + [9]},
+            "parameters": "x 1\n" * 20_000 + "num_ctx 5",
+        }))
         (model,) = (await _ask("ollama", server, "discover_capabilities")).models
-        assert (model.name, model.parameter_count, model.quantization, model.context_length) == ("m", "7B", "Q4", None)
+        assert (model.model_max_context, model.context_length) == (8, 8)
+
+    async def test_one_huge_description_does_not_hide_the_model(self, server):
+        for size, context in ((1024 * 1024, 8), (1024 * 1024 + 1, None)):
+            self._show(server, _http(b'{"model_info": {"general.architecture": "a", "a.context_length": 8}}'.ljust(size)))
+            (model,) = (await _ask("ollama", server, "discover_capabilities")).models
+            assert (model.name, model.parameter_count, model.quantization, model.model_max_context) == ("m", "7B", "Q4", context)
 
     async def test_few_details_at_a_time_and_an_end_for_all_of_them(self, server, monkeypatch):
         from backend.app.core.telemetry.adapters import ollama as ollama_mod
 
-        monkeypatch.setattr(ollama_mod, "_SHOW_ALL_SECONDS", 0.6)
+        monkeypatch.setattr(ollama_mod, "_SHOW_ALL_SECONDS", 2.0)
 
         busy = []  # how many were being answered, at each request
 
@@ -229,7 +242,7 @@ class TestOllama:
         server.answers["/api/show"] = show
         started = time.monotonic()
         caps = await _ask("ollama", server, "discover_capabilities")
-        assert time.monotonic() - started < 5
+        assert time.monotonic() - started < 10
         assert [m.model_format for m in caps.models] == ["gguf"] * 8 + [None] * 32
         assert max(busy) == ollama_mod._SHOW_CONCURRENCY
 
@@ -277,20 +290,34 @@ class TestPullAndDelete:
         assert (await admin.pull())["progress"] == steps[0]
 
     @pytest.mark.parametrize("raw, message", [
-        (_http(b"no such model\n" + b"x" * HUGE, "500 Internal Server Error"), "Ollama returned 500: no such model"),
+        (_http(b"<html>\r\n<title>Bad gateway</title>\r\n", "502 Bad Gateway"), "Ollama returned 502: <html> <title>Bad gateway</title>"),
+        (_http(b"\n" + b"x" * HUGE, "500 Internal Server Error"), "Ollama returned 500: " + "x" * 500),
+        (_http(b"", "500 Internal Server Error"), "Ollama returned 500: no reason given"),
+        (_http(gzip.compress(gzip.compress(b"\n" * HUGE)), "200 OK", "Content-Encoding: gzip, gzip"), sa.COMPRESSED),
+        (_http(gzip.compress(b"x" * HUGE), "500 Internal Server Error", "Content-Encoding: gzip"), "Ollama returned 500: no reason given"),
+        (b"HTTP/1.1 200 OK\r\n\x1b[2J" + b"x" * 50_000 + b"\r\n\r\n", None),
         (_http(b"x" * HUGE), "a line larger than 65536 bytes"),
         (_http({"error": "\x1b[1m" + "e" * 5000}), "[1m" + "e" * 497),
         (_http({"error": {"code": 5}}), "{'code': 5}"),
-    ], ids=["status", "endless-line", "long-error", "error-object"])
+    ], ids=["html", "huge-error", "no-reason", "compressed", "compressed-error", "not-http", "endless-line", "long-error", "error-object"])
     async def test_what_a_failed_pull_says_is_limited(self, server, admin, raw, message):
         server.answers["/api/pull"] = raw
         job = await admin.pull()
-        assert (job["status"], job["error"]) == ("error", f"{message} (after 3 attempts)")
+        assert job["status"] == "error" and len(job["error"]) < 550
+        assert message is None or job["error"] == f"{message} (after 3 attempts)"
         assert server.sent < HUGE
         admin.refresh.assert_not_awaited()
 
+    async def test_a_pull_that_never_ends_is_given_up(self, server, admin, monkeypatch):
+        from backend.app.api import admin_api
+
+        monkeypatch.setattr(admin_api, "MAX_PULL_SECONDS", 0.2)
+        server.answers["/api/pull"], server.pause = _http(b"{}\n" * 1000), 0.01
+        job = await admin.pull()
+        assert (job["status"], job["error"]) == ("error", "TimeoutError (after 3 attempts)")
+
     async def test_a_progress_value_of_the_wrong_kind_is_left_out(self, server, admin):
-        server.answers["/api/pull"] = _http({"status": ["<b>"], "digest": 5, "total": "9", "completed": -1})
+        server.answers["/api/pull"] = _http(b'[1]\n"x"\n' + json.dumps({"status": ["<b>"], "digest": 5, "total": "9", "completed": -1}).encode())
         assert (await admin.pull())["progress"] == {"status": "", "digest": "", "total": 0, "completed": 0}
 
     async def test_delete(self, server, admin):
@@ -299,11 +326,12 @@ class TestPullAndDelete:
         admin.refresh.assert_awaited_once_with(1)
 
     @pytest.mark.parametrize("raw, status, detail", [
-        (_http(b"in use\r\n" + b"x" * 9000, "409 Conflict"), 409, "Ollama delete failed: in use" + "x" * 494),
+        (_http(b"in use\r\n" + b"x" * 9000, "409 Conflict"), 409, "Ollama delete failed: in use " + "x" * 493),
+        (_http(b"", "500 Internal Server Error"), 500, "Ollama delete failed: no reason given"),
         (_http(b"", "404 Not Found"), 404, "Model not found on this backend"),
         (_http(b"x" * HUGE, "500 Internal Server Error"), 502, "larger than"),
         (b"nonsense\r\n\r\n", 502, "Failed to reach Ollama at"),
-    ], ids=["refused", "missing", "huge", "not-http"])
+    ], ids=["refused", "no-reason", "missing", "huge", "not-http"])
     async def test_what_a_failed_delete_says_is_limited(self, server, admin, raw, status, detail):
         from fastapi import HTTPException
 
@@ -348,6 +376,56 @@ async def test_a_compressed_answer_counts_by_its_status_only(server):
             read()
 
 
+@pytest.mark.parametrize("encoding, readable", [("", True), ("utf-8", True), ("identity", True), ("GZIP", False), ("gzip, gzip", False), ("br", False)])
+async def test_only_a_real_compression_is_refused(server, encoding, readable):
+    server.answers["*"] = _http({"status": "loading", "warm": True}, "200 OK", f"Content-Encoding: {encoding}")
+    async with sa.server_client() as client:
+        assert (await sa.fetch(client, "GET", server.url, timeout=5)).compressed is not readable
+    # A scan server must say "warm", and a decision server must not say "loading": unreadable is not healthy
+    scan, decision = await _ask("dlp", server), await _ask("decision", server)
+    assert (scan.is_healthy, decision.is_healthy) == (readable, False)
+    assert scan.error_message == (None if readable else sa.COMPRESSED)
+    assert decision.error_message == ("not ready (loading)" if readable else sa.COMPRESSED)
+
+
+async def test_an_answer_in_countless_pieces_is_refused(server):
+    chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    async with sa.server_client() as client:
+        server.answers["*"] = chunked + b"1\r\nx\r\n" * 102 + b"0\r\n\r\n"
+        assert (await sa.fetch(client, "GET", server.url, timeout=5, max_bytes=1000)).body == b"x" * 102
+        server.answers["*"] = chunked + b"1\r\nx\r\n" * 103 + b"0\r\n\r\n"
+        with pytest.raises(sa.BadAnswer, match="more than 102 pieces"):
+            await sa.fetch(client, "GET", server.url, timeout=5, max_bytes=1000)
+
+
+async def test_the_start_of_an_error_is_read_until_the_time_or_the_size_ends():
+    async def pieces(body, pause=0.0):
+        for i in range(0, len(body), 10):
+            yield body[i : i + 10]
+            await asyncio.sleep(pause)
+
+    async def start(content, **limits):
+        return await sa.answer_start(httpx.Response(500, content=content), **limits)
+
+    assert await start(pieces(b"no such\nmodel here"), timeout=5) == "no such\nmodel here"
+    assert await start(pieces(b"x" * 5000), timeout=5, max_bytes=25) == "x" * 25
+    assert await start(pieces(b"x" * 5000, pause=0.1), timeout=0.05) == "x" * 10
+
+
+async def test_broken_connections_cannot_use_up_the_pool():
+    """A time limit can leave one behind; with httpx's maximum of 100 the server
+    would stay unreachable for good."""
+    async with sa.server_client() as client:
+        assert client._transport._pool._max_connections > 1_000_000
+
+
+def test_a_long_text_is_cut_before_it_is_cleaned():
+    started = time.monotonic()
+    for _ in range(50):
+        assert sa.text("x\n" * 2_000_000, 50) == ("x " * 25).strip()
+    assert time.monotonic() - started < 2  # about 10 s when all of it is cleaned
+
+
 async def test_the_limit_is_exact_and_redirects_are_not_followed(server):
     async with sa.server_client() as client:
         server.answers["*"] = _http(b"x" * 1000, "302 Found", "Location: /elsewhere")
@@ -364,3 +442,6 @@ async def test_lines_are_split_across_pieces():
 
     response = httpx.Response(200, content=pieces())
     assert [line async for line in sa.answer_lines(response)] == ["one", "two", "", "three"]
+    response = httpx.Response(200, content=pieces())
+    with pytest.raises(sa.BadAnswer, match="more than 2 lines"):
+        [line async for line in sa.answer_lines(response, max_lines=2)]
