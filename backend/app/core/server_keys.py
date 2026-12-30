@@ -81,6 +81,7 @@ class ServerKeys:
                 # Such as one with a line end, from a changed backup: no header can hold it.
                 logger.warning("server_key_not_usable", node_id=node.id)
                 keys[node.id] = None
+        backends = list(backends)
         owned = [(node.id, node.sidecar_url) for node in nodes]
         owned += [(b.node_id, b.url) for b in backends if b.node_id in keys]
         by_address: dict[_Address, Optional[str]] = {}
@@ -91,6 +92,11 @@ class ServerKeys:
                 same = by_address.get(address, keys[node_id]) == keys[node_id]
                 by_address[address] = keys[node_id] if same else None
                 nodes_of_host.setdefault(address[1], set()).add(node_id)
+        # A server that belongs to no node, on a host name that a node uses as well:
+        # it may be another machine behind the same name.
+        for b in backends:
+            if b.node_id not in keys and (address := _address(b.url)):
+                by_address.setdefault(address, None)
         self._by_address = by_address
         # Services that are only an address in the settings, such as a scan
         # service, are not in the list above. They get the key of the server
@@ -114,7 +120,9 @@ table = ServerKeys()
 def sidecar_key(node: Any) -> Optional[str]:
     """What the node's sidecar is asked with: its own key or, when it has none,
     the key of the server, like everything else there."""
-    return node.sidecar_key or (node.server_key if is_private(node.sidecar_url) else None)
+    if node.sidecar_key or not is_private(node.sidecar_url):
+        return node.sidecar_key
+    return node.server_key if KEY_FORM.fullmatch(node.server_key or "") else None
 
 
 async def _add_key(request: httpx.Request) -> None:

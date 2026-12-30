@@ -1589,7 +1589,7 @@ curl -X POST http://localhost:8000/api/admin/nodes/register \
   }'
 ```
 
-`sidecar_key` is only needed when the sidecar has a key of its own: see [Server Keys](#server-keys).
+Leave out `sidecar_key` only when the sidecar has an `https` address and uses the server key: see [Server Keys](#server-keys).
 
 **Register a backend on that node:**
 ```bash
@@ -1798,11 +1798,12 @@ Inference servers usually answer anybody who can reach them, past MindRouter's A
 - **One key per server (node), for everything on it:** its models, scan, decision, speech and image services, and its sidecar. MindRouter sends it in the `X-MindRouter-Server-Key` header.
 - **On Admin → Nodes**, *Create key* makes one in the browser and shows it once; MindRouter never shows a saved key again. *Check* asks each server on the node whether it lets MindRouter in, and whether it also answers without a key. A key alone protects nothing: the server must ask for it.
 - **With the API**, set `server_key` with `PATCH /api/admin/nodes/{id}` or when registering a node, and remove it with `null`. It has 32 to 46 characters (letters, digits, `-` and `_`) and must differ for every node. Answers only contain `server_key_set`.
-- **MindRouter tests a change before saving it.** If a server that accepts MindRouter today would refuse it afterwards, the change is not saved (409). Servers that do not answer are not counted.
-- **The key is never sent over plain `http`** (except to `localhost`), nor to an address that two nodes share. If `INTERNAL_TLS_VERIFY` is off, somebody who can redirect the connection can read it.
+- **MindRouter tests a change before saving it.** If a server that accepts MindRouter today would refuse it afterwards, the change is not saved (409). Servers that do not answer are not counted. This test and *Check* cover the backends of the node and its sidecar, but not a service that is only an address in the settings.
+- **The key is never sent over plain `http`** (except to `localhost`), nor to a model server address that two nodes share. If `INTERNAL_TLS_VERIFY` is off, somebody who can redirect the connection can read it.
 - **Sidecar:** a node's `sidecar_key` is used for the sidecar while there is one. Without it, a sidecar with an `https` address gets the server key.
-- **When a server refuses MindRouter** (401 or 403), another server of the same model takes the request. If there is none, the user gets a 503 that says the problem is not their API key, and `backend_refused_mindrouter` is logged.
-- **All MindRouter processes** use a changed key within five minutes. A backup made before a key was changed restores the old one.
+- **When a server refuses MindRouter** (401 or 403), another server of the same model takes the request. If there is none, a chat, completion, embedding or image request gets a 503 that says the problem is not the user's API key, and `backend_refused_mindrouter` is logged. Other services answer 502 and log the status. Once a health check was refused too, the model counts as unavailable.
+- **All MindRouter processes** use a changed key within five minutes.
+- **Backups:** a restored database dump, or a configuration backup restored into a new database, has the keys from the time of the backup. Compare them with the servers. A configuration backup does not change nodes that exist.
 
 ### GPU Sidecar Agent
 

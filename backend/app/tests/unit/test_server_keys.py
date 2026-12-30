@@ -8,6 +8,7 @@ docs/server-keys.md in front of it.
 
 import ast
 import asyncio
+import inspect
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 from fastapi import HTTPException
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from starlette.requests import Request
 
 from backend.app.api import admin_api
@@ -28,7 +30,7 @@ from backend.app.core.telemetry.adapters.vllm import VLLMAdapter
 from backend.app.core.text_stream import BackendStreamError, raise_for_stream_error
 from backend.app.dashboard import routes
 from backend.app.db import crud
-from backend.app.db.models import BackendEngine, BackendStatus, NodeStatus
+from backend.app.db.models import BackendEngine, BackendStatus, Base, Node, NodeStatus
 from backend.app.services import mesh_worker_client, server_key_check, video_worker_client
 from backend.app.services.decisions import DecisionBackendError, vllm_logprobs
 from backend.app.services.decisions.schema import BooleanQuestion, DecisionRequest
@@ -96,6 +98,15 @@ def test_no_key_goes_to_an_address_of_two_nodes(other):
     assert (table.get("https://proxy:1"), table.get("https://proxy:2"), table.get("https://proxy:3")) == (KEY, other, None)
 
 
+def test_a_server_without_a_node_gets_no_key_of_its_neighbour():
+    """One host name can stand for several machines behind it."""
+    nodes, theirs = [node(sidecar_url="https://gw:8007")], backend(2, "https://gw:8002", None)
+    table = keys(nodes, iter([backend(1, "https://gw:8001"), theirs]))
+    assert [table.get(f"https://gw:{port}") for port in (8001, 8002, 8007, 8009)] == [KEY, None, KEY, KEY]
+    theirs.url = "https://gw:8001/other"  # the node's own address
+    assert keys(nodes, [backend(1, "https://gw:8001"), theirs]).get("https://gw:8001") == KEY
+
+
 @pytest.mark.parametrize("bad", [KEY + "\n", "short", "k" * 39 + " ", "k" * 47, ""])
 def test_a_key_no_header_can_hold_is_not_sent(bad, monkeypatch):
     log = MagicMock()
@@ -112,6 +123,7 @@ def test_the_sidecar_gets_its_own_key_or_the_servers():
     assert ask(node(sidecar_url="http://gpu-1:8007", sidecar_key=SIDECAR)) == SIDECAR
     assert ask(node(sidecar_url="http://gpu-1:8007")) is None
     assert ask(node(key=None, sidecar_url="https://gpu-1:8007")) is None
+    assert ask(node(key=KEY + "\n", sidecar_url="https://gpu-1:8007")) is None  # the log would quote it
 
 
 # -- sending it ------------------------------------------------------------------
@@ -260,6 +272,85 @@ async def test_a_server_that_refuses_mindrouter_is_not_healthy(make, status, dat
     assert 1 not in registry._capabilities  # so it is asked again once it answers
     assert not (await adapter.health_check()).is_healthy
     await adapter.close()
+
+
+async def test_a_list_that_needs_another_key_does_not_make_a_server_refused(monkeypatch):
+    """Such as a video worker with a key of its own: healthy, and asked once."""
+    def server(request):
+        return httpx.Response(401 if request.url.path == "/v1/models" else 200, json={"version": "1.2"})
+
+    monkeypatch.setattr(server_keys, "httpx", _Httpx(httpx.MockTransport(server)))
+    adapter = VLLMAdapter("https://gpu-1:8001")
+    found = await adapter.discover_capabilities()
+    assert found.is_healthy and found.models == [] and found.engine_version == "1.2"
+    await adapter.close()
+
+
+async def test_a_key_is_really_stored_used_and_removed(monkeypatch, table):
+    """The real database functions, through the registry and its own sessions."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    sessions = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(lambda c: Base.metadata.create_all(
+            c, tables=[Base.metadata.tables[t] for t in ("nodes", "backends", "models", "registry_meta")]))
+
+    @asynccontextmanager
+    async def context():
+        async with sessions() as db:
+            yield db
+            await db.commit()
+
+    monkeypatch.setattr(registry_mod, "get_async_db_context", context)
+    registry = registry_mod.BackendRegistry()
+    for name in ("_collect_node_telemetry", "_discover_backend"):
+        monkeypatch.setattr(registry, name, AsyncMock())
+
+    async def state():
+        async with context() as db:
+            stored = (await crud.get_node_by_name(db, "gpu-1")).server_key
+        return stored, table.get("https://other-name:8001"), registry._sidecar_clients[saved.id].sidecar_key
+
+    saved = await registry.register_node(name="gpu-1", sidecar_url="https://gpu-1:8007", server_key=KEY)
+    await registry.register_backend(name="m", url="https://other-name:8001", engine=BackendEngine.VLLM, node_id=saved.id)
+    assert await state() == (KEY,) * 3
+    for changes, key in (({"server_key": NEW}, NEW), ({"hostname": "x"}, NEW), ({"_clear_fields": ["server_key"]}, None)):
+        await registry.update_node(saved.id, **changes)
+        assert await state() == (key,) * 3
+    await engine.dispose()
+
+
+async def test_of_two_changes_at_once_the_table_has_both(database, table, monkeypatch):
+    registry = registry_mod.BackendRegistry()
+    first = asyncio.Event()
+    real, calls = crud.get_all_backends, []
+
+    async def slow(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:  # the first change has read the nodes, and is held up here
+            first.set()
+            await asyncio.sleep(0.05)
+        return await real(*a, **k)
+
+    monkeypatch.setattr(crud, "get_all_backends", slow)
+    database.nodes = [node(sidecar_url="https://gpu-1:8007")]
+    one = asyncio.create_task(registry._bump_registry_version())
+    await first.wait()
+    database.nodes = [node(key=NEW, sidecar_url="https://gpu-1:8007")]
+    await registry._bump_registry_version()
+    await one
+    assert table.get("https://gpu-1:8001") == NEW
+
+
+def test_the_api_registers_in_the_registrys_own_session():
+    """Otherwise the new server is not committed yet when the keys are read."""
+    assert "db" not in inspect.signature(registry_mod.BackendRegistry.register_backend).parameters
+
+
+def test_the_migration_adds_the_column_of_the_model():
+    source = next((APP / "db" / "migrations" / "versions").glob("*_100_server_key.py")).read_text()
+    column = Node.__table__.c.server_key
+    assert f"server_key VARCHAR({column.type.length})" in source and column.nullable
+    assert server_keys.KEY_FORM.fullmatch("k" * 46) and column.type.length >= 46
 
 
 # -- requests of users ----------------------------------------------------------------
@@ -419,7 +510,7 @@ async def test_check_says_how_every_address_reacts(database, servers):
         return [(a["name"], a["result"], a["key_sent"]) for a in await server_key_check.check(None, database.nodes[0])]
 
     assert await results() == [("model-1", "protected", True), ("model-2", "protected", True), ("sidecar", "protected", True)]
-    assert {(port, path) for port, path, _ in servers.asked} == {(8001, "/v1/models"), (11434, "/api/tags"), (8007, "/gpu-info")}
+    assert {(port, path) for port, path, _ in servers.asked} == {(8001, "/health"), (11434, "/api/tags"), (8007, "/gpu-info")}
     servers.accept = {8001: None, 11434: {NEW}, 8007: "off"}
     assert await results() == [("model-1", "open", True), ("model-2", "refused", True), ("sidecar", "unreachable", True)]
     database.backends = [backend(1, "http://gpu-1:8001")]
@@ -444,19 +535,30 @@ async def test_the_new_key_is_tested_and_not_the_saved_one(database, servers, ta
     ({8001: "off", 11434: "off", 8007: "off"}, {"server_key": NEW}, True),
     ({8001: None, 11434: None, 8007: None}, {"server_key": NEW}, True),
     ({8001: {KEY}, 11434: None, 8007: None}, {"_clear_fields": ["server_key"]}, False),
-    ({8001: None, 11434: None, 8007: {KEY}}, {"_clear_fields": ["server_key"]}, True),
+    ({8001: None, 11434: None, 8007: {KEY}}, {"_clear_fields": ["server_key"]}, False),  # the sidecar still needs it
+    ({8001: None, 11434: None, 8007: {KEY}}, {"_clear_fields": ["server_key"], "sidecar_key": KEY}, True),
+    ({8001: None, 11434: None, 8007: "off"}, {"_clear_fields": ["server_key"]}, True),
     ({8001: {KEY}, 11434: {KEY}, 8007: {SIDECAR}}, {"_clear_fields": ["sidecar_key"]}, False),
     ({8001: {KEY}, 11434: {KEY}, 8007: {KEY}}, {"_clear_fields": ["sidecar_key"]}, True),
 ])
 async def test_a_change_that_would_lock_mindrouter_out_is_not_saved(database, servers, accept, change, saved):
     servers.accept = accept
-    if "sidecar_key" in str(change):
+    if "sidecar_key" in change.get("_clear_fields", ()):
         database.nodes[0].sidecar_key = SIDECAR
     try:
         await server_key_check.check_change(None, database.nodes[0], change)
         assert saved
     except server_key_check.KeyNotSaved as error:
         assert not saved and error.status_code == 409
+
+
+async def test_a_sidecar_over_http_keeps_its_own_key(database, servers):
+    """It would get no key at all, also when it was given the server key already."""
+    database.nodes[0].sidecar_url, database.nodes[0].sidecar_key = "http://gpu-1:8007", SIDECAR
+    for knows in (SIDECAR, KEY):
+        servers.accept[8007] = {knows}
+        with pytest.raises(server_key_check.KeyNotSaved, match="https"):
+            await server_key_check.check_change(None, database.nodes[0], {"_clear_fields": ["sidecar_key"]})
 
 
 async def test_only_changes_of_the_server_key_ask_the_server(database, servers):
@@ -527,6 +629,9 @@ async def test_the_page_saves_and_removes_keys(admin, servers):
     assert await admin.post({"server_key": None}) == (200, {"ok": True})
     assert await admin.post({"sidecar_key": None}) == (200, {"ok": True})
     assert admin.saved == [{"server_key": NEW}, {"_clear_fields": ["server_key"]}, {"_clear_fields": ["sidecar_key"]}]
+    logged = [call.kwargs for call in crud.log_admin_action.await_args_list]
+    assert [(entry["action"], entry["entity_id"], entry["user_id"]) for entry in logged] == [("node.keys", "1", 7)] * 3
+    assert NEW not in str([crud._hide_secrets(entry["after_value"]) for entry in logged])
 
 
 @pytest.mark.parametrize("body", [b"", b"no json", b"[]", {}, {"sidecar_key": "x"}, {"server_key": KEY, "name": "x"}, {"server_key": 5}])
@@ -599,8 +704,9 @@ def test_the_key_stays_out_of_exports():
 @pytest.mark.parametrize("read_only", [False, True])
 @pytest.mark.parametrize("key", [KEY, None])
 @pytest.mark.parametrize("sidecar_key", [SIDECAR, None])
-def test_the_page_never_contains_a_key(read_only, key, sidecar_key):
-    shown = node(key=key, sidecar_url="https://gpu-1:8007", sidecar_key=sidecar_key)
+@pytest.mark.parametrize("scheme", ["https", "http"])
+def test_the_page_never_contains_a_key(read_only, key, sidecar_key, scheme):
+    shown = node(key=key, sidecar_url=f"{scheme}://gpu-1:8007", sidecar_key=sidecar_key)
     template = routes.templates.env.get_template("admin/nodes.html")
     html = "".join(template.blocks["content"](template.new_context({
         "nodes": [{"node": shown, "backends": [], "gpu_devices": []}], "is_read_only": read_only, "success": None, "error": None,
@@ -609,4 +715,5 @@ def test_the_page_never_contains_a_key(read_only, key, sidecar_key):
     assert ("Not set" in html) is (key is None)
     assert ("btn-key-new" in html) is ("btn-key-check" in html) is ("key-editor" in html) is not read_only
     assert ('data-field="server_key"' in html) is (bool(key) and not read_only)
-    assert ('data-field="sidecar_key"' in html) is (bool(key and sidecar_key) and not read_only)
+    assert ('data-field="sidecar_key"' in html) is (bool(key and sidecar_key) and scheme == "https" and not read_only)
+    assert (">Server key</span>" in html) is (bool(key) and not sidecar_key and scheme == "https")

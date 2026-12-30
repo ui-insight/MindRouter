@@ -6,6 +6,7 @@ still guarding against regressions of two confirmed bugs.
 
 import importlib.util
 import os
+import re
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
 
@@ -65,13 +66,15 @@ def test_streaming_loop_harvests_usage_and_completion_uses_it():
     assert "usage.completion_tokens" in comp
 
 
-def test_sync_script_drops_nonexistent_supports_embeddings():
-    # #10a: Backend has no supports_embeddings column -> reading it crashed the export.
+def test_sync_script_reads_only_fields_that_exist():
+    # #10a: reading a column that Backend does not have crashed the export.
+    from backend.app.db.models import Backend, Node
+
     src = _read("scripts/sync_nodes_to_prod.py")
-    assert "supports_embeddings" not in src           # removed
-    assert "b.supports_multimodal" in src             # real field, kept
-    assert "b.supports_thinking" in src               # real fields, now synced
-    assert "b.supports_tools" in src
+    for variable, table in (("b", Backend), ("n", Node)):
+        fields = set(re.findall(rf'": {variable}\.(\w+)', src))
+        assert "name" in fields and fields <= set(table.__table__.columns.keys())
+    assert "supports_" not in src                     # these belong to Model
 
 
 # --- P0: install-hardening -------------------------------------------------

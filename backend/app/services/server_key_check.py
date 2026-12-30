@@ -28,14 +28,9 @@ from backend.app.settings import get_settings
 
 TIMEOUT_SECONDS = 5.0
 
-# What MindRouter itself reads there, so the answer counts for real requests.
-_PATHS = {
-    BackendEngine.OLLAMA: "/api/tags",
-    BackendEngine.DLP: "/healthz",
-    BackendEngine.DECISION: "/health",
-    BackendEngine.EXTRACT: "/health",
-    BackendEngine.MATTING: "/health",
-}
+# The health checks, elsewhere /health. Other paths can need a key of the server's
+# own, and its refusal would look like one of the server key.
+_PATHS = {BackendEngine.OLLAMA: "/api/tags", BackendEngine.DLP: "/healthz"}
 
 
 class KeyNotSaved(Exception):
@@ -66,7 +61,7 @@ def _addresses(node: Any, nodes: list, backends: list) -> list[_Address]:
         return {HEADER: key} if key else {}
 
     found = [
-        _Address(b.name, b.url, _PATHS.get(b.engine, "/v1/models"), headers(b.url))
+        _Address(b.name, b.url, _PATHS.get(b.engine, "/health"), headers(b.url))
         for b in backends
         if b.node_id == node.id
     ]
@@ -117,6 +112,7 @@ async def check(db: AsyncSession, node: Any) -> list[dict]:
             "name": address.name,
             "url": address.url,
             "result": result,
+            "is_sidecar": address.is_sidecar,
             "key_sent": HEADER in address.headers,
         }
 
@@ -131,8 +127,8 @@ async def check_change(db: AsyncSession, node: Any, changes: dict) -> None:
 
     An address that does not answer, or already refuses, does not count: it must
     be possible to correct a wrong key and to prepare a server that is off. Nor
-    does the sidecar when the server key changes: it knows one key at a time, so
-    it can only follow afterwards, and it carries no requests of users.
+    does the sidecar when the server key is replaced: it knows one key at a time,
+    so it can only follow afterwards, and it carries no requests of users.
     """
     cleared = changes.get("_clear_fields", [])
     key = changes.get("server_key")
@@ -146,31 +142,38 @@ async def check_change(db: AsyncSession, node: Any, changes: dict) -> None:
                     f"{other.name} has this key already. Every server needs its own: "
                     "with one key for two, either of them could use the other."
                 )
-    of_server = key is not None or "server_key" in cleared
-    if node is None or not (of_server or "sidecar_key" in cleared and node.server_key):
+    changed = key is not None or "server_key" in cleared or "sidecar_key" in cleared and node.server_key
+    if node is None or not changed:
         return
 
     after = SimpleNamespace(
         id=node.id,
         sidecar_url=node.sidecar_url,
         server_key=None if "server_key" in cleared else key or node.server_key,
-        sidecar_key=None if "sidecar_key" in cleared else node.sidecar_key,
+        sidecar_key=None if "sidecar_key" in cleared else changes.get("sidecar_key", node.sidecar_key),
     )
     nodes, backends = nodes or await crud.get_all_nodes(db), await crud.get_all_backends(db)
 
     async def locks_out(old: _Address, new: _Address) -> bool:
-        return await _accepts(new, new.headers) is False and bool(await _accepts(old, old.headers))
+        if await _accepts(new, new.headers) is not False:
+            return False
+        # A sidecar without any key never works, whether or not it does today.
+        return new.is_sidecar and not new.headers or bool(await _accepts(old, old.headers))
 
     pairs = [
         (old, new)
         for old, new in zip(_addresses(node, nodes, backends), _addresses(after, nodes, backends))
-        if old.is_sidecar != of_server
+        if key is None or not old.is_sidecar
     ]
     refused = await asyncio.gather(*(locks_out(old, new) for old, new in pairs))
     names = ", ".join(old.name for (old, _), r in zip(pairs, refused) if r)
     if names:
         what = "does not accept this key yet" if key is not None else "still asks for the key you are removing"
+        first = "Change the server first, then save here."
+        if key is None and names == "sidecar":
+            first = "Enter the key that the sidecar uses now under Edit first." if "server_key" in cleared else (
+                "Give the sidecar the server key first. That works only with an https address."
+            )
         raise KeyNotSaved(
-            f"Not saved: the server {what} ({names}), so MindRouter could no longer use it. "
-            "Change the server first, then save here."
+            f"Not saved: the server {what} ({names}), so MindRouter could no longer use it. {first}"
         )

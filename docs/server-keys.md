@@ -70,6 +70,8 @@ map $server_port $mrgate_mode {
 
 Leave the list of addresses empty if you are not sure which address MindRouter calls from. Step 3 shows it.
 
+**If the address in MindRouter starts with `http://`**, MindRouter sends no key there, and the gate can recognise it only by its address. Then enter that address in the list now. To find it, install the gate, press *Check* on Admin -> Nodes and look at the newest lines of the gate log. `key missing` from this address is normal on such a server.
+
 Check the files, and load them only if they are right:
 
 ```bash
@@ -78,7 +80,7 @@ sudo nginx -t && sudo systemctl reload nginx
 
 Answers that are being written at that moment run on to their end.
 
-The mode `log` refuses nothing, with one exception. Ollama has commands that change models: `pull`, `push`, `create`, `copy`, `delete` and a few more. Those are closed at once to everybody but MindRouter.
+The mode `log` refuses nothing, with one exception. Ollama has commands that change models: `pull`, `push`, `create`, `copy`, `delete` and a few more. Those are closed at once to everybody but MindRouter, which the gate recognises by the key or by a listed address.
 
 ## Step 3: read the log
 
@@ -110,12 +112,14 @@ sudo awk -F'"' '{print $8, "port " $12, "address " $20, "key " $24, $28, $32}' \
   sudo grep '"from":"198.51.100.7"' /var/log/nginx/mindrouter-gate.log | tail -n 3
   ```
 
-- **`key missing` from MindRouter's address**: MindRouter does not send the key to this port. Check that the address in MindRouter starts with `https://` and belongs to this server. Do not go on before this is solved.
+- **`key missing` from MindRouter's address**: MindRouter does not send the key to this port. Check that the address in MindRouter starts with `https://` and belongs to this server. Do not go on before this is solved. A few such lines are normal: every *Check* also asks once without the key. It is a problem when new ones keep coming.
 - **`key wrong`**: the key on the server and the key in MindRouter are different.
 
 Watch for some days, so that you also see programs that call only now and then.
 
 On Admin -> Nodes, *Check* still says *No key needed* for this server, because nothing is refused yet.
+
+**Services that are only an address in MindRouter's settings** (a scan, decision, extraction, matting or voice server that is not registered as a backend) get the key if exactly one node uses their host name. *Check* and the test before saving do not cover them: look for their port in this log.
 
 ## Step 4: close the ports
 
@@ -190,7 +194,7 @@ sudo grep -rnE 'proxy_set_header|auth_basic|satisfy|access_log|real_ip|return ' 
 
 | Your file has | What happens | What to add |
 |---|---|---|
-| `proxy_set_header` lines in a `location` | The gate works, but the model server gets to see the key. | In the same `location`: `proxy_set_header X-MindRouter-Server-Key "";` |
+| `proxy_set_header` lines in a `server` or `location` block | The gate works, but the model server gets to see the key. | In the same block: `proxy_set_header X-MindRouter-Server-Key "";` |
 | `auth_basic` or `satisfy any` | **The gate does not work there.** Your own rule decides. | At the start of the `server` block: `if ($mrgate_refuse) { return 401; }` |
 | `return` in a `location` | nginx gives that fixed answer to everybody. The model server is not reached. | Nothing, or the same `if` line. |
 | `access_log` | The gate works, but its log does not show these calls. | Next to it: `access_log /var/log/nginx/mindrouter-gate.log mrgate if=$mrgate_log;` |
@@ -242,7 +246,7 @@ If you lost the key: MindRouter cannot show it again, but the server can: `sudo 
 
 ## The sidecar
 
-The sidecar is the small program that reports GPU data to MindRouter. It has its own check, with the header `X-Sidecar-Key`. If MindRouter has no separate sidecar key for this server, it sends the server key there as well. So put the server key into the sidecar's settings (`SIDECAR_SECRET_KEY` in `/etc/mindrouter/sidecar.env`), and make the container anew. A restart is not enough: Docker reads that file only when it makes a container.
+The sidecar is the small program that reports GPU data to MindRouter. It has its own check, with the header `X-Sidecar-Key`. If MindRouter has no separate sidecar key for this server and the sidecar's address starts with `https://`, it sends the server key there as well. **With an `http://` address, keep the separate sidecar key**, and leave out the rest of this section. Otherwise put the server key into the sidecar's settings (`SIDECAR_SECRET_KEY` in `/etc/mindrouter/sidecar.env`), and make the container anew. A restart is not enough: Docker reads that file only when it makes a container.
 
 The sidecar's port (8007) can be in the list of the gate like any other port.
 
@@ -289,9 +293,12 @@ To remove the gate:
    sudo nginx -t && sudo systemctl reload nginx
    ```
 
-3. Then remove the key in MindRouter, if you do not want to use it any more.
+3. Then remove the key in MindRouter, if you do not want to use it any more. If the sidecar uses the server key, first enter that key as *Sidecar Secret Key* (Admin -> Nodes, *Edit*), or MindRouter refuses to remove it.
 
-**Before you go back to a MindRouter version older than 2.9.146**, set the ports to `address` or `log`. Older versions send no key, so `key` and `both` would refuse them.
+**Before you go back to a MindRouter version older than 2.9.146:**
+
+- Set the ports to `address` or `log`. Older versions send no server key, so `key` and `both` would refuse them.
+- If the sidecar uses the server key, enter that key as *Sidecar Secret Key* as well. Older versions know only that one.
 
 ## Servers without nginx
 

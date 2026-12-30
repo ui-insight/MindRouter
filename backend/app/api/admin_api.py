@@ -397,7 +397,6 @@ async def register_backend(
             gpu_type=request.gpu_type,
             node_id=request.node_id,
             gpu_indices=request.gpu_indices,
-            db=db,
         )
         audit_action = "backend.register"
 

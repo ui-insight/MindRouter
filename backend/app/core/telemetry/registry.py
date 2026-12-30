@@ -329,7 +329,6 @@ class BackendRegistry:
         gpu_type: Optional[str] = None,
         node_id: Optional[int] = None,
         gpu_indices: Optional[list] = None,
-        db: Optional[AsyncSession] = None,
     ) -> Backend:
         """
         Register a new backend.
@@ -343,14 +342,15 @@ class BackendRegistry:
             gpu_type: GPU type description
             node_id: Optional node this backend runs on
             gpu_indices: Optional list of GPU indices assigned to this backend
-            db: Optional database session
 
         Returns:
             Created Backend record
         """
         async with self._lock:
-            # Create database record
-            if db:
+            # Create database record. In a session of its own: it must be committed
+            # before the other processes are told to reload, and before the keys
+            # are read again here.
+            async with get_async_db_context() as db:
                 backend = await crud.create_backend(
                     db=db,
                     name=name,
@@ -362,19 +362,6 @@ class BackendRegistry:
                     node_id=node_id,
                     gpu_indices=gpu_indices,
                 )
-            else:
-                async with get_async_db_context() as db_session:
-                    backend = await crud.create_backend(
-                        db=db_session,
-                        name=name,
-                        url=url,
-                        engine=engine,
-                        max_concurrent=max_concurrent,
-                        gpu_memory_gb=gpu_memory_gb,
-                        gpu_type=gpu_type,
-                        node_id=node_id,
-                        gpu_indices=gpu_indices,
-                    )
 
             # Create adapter
             adapter = self._create_adapter(backend)
@@ -1153,9 +1140,10 @@ class BackendRegistry:
         async with get_async_db_context() as db:
             await crud.bump_registry_version(db)
             await db.commit()
-            server_keys.table.replace(
-                await crud.get_all_nodes(db=db), await crud.get_all_backends(db=db)
-            )
+            async with self._lock:  # of two changes at once, the last one read everything
+                server_keys.table.replace(
+                    await crud.get_all_nodes(db=db), await crud.get_all_backends(db=db)
+                )
         self._registry_version += 1
 
     async def _poll_loop(self) -> None:

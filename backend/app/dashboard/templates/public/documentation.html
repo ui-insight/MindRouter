@@ -2947,10 +2947,10 @@ Anthropic Request --&gt; AnthropicInTranslator --&gt; CanonicalChatRequest
                 </ol>
                 <ul>
                     <li><strong>One key per server (node), for everything on it:</strong> its models, scan, decision, speech and image services, and its sidecar. A sidecar with a key of its own (<code>sidecar_key</code>) keeps using that one.</li>
-                    <li><strong>MindRouter tests a change before saving it.</strong> If a server that accepts MindRouter today would refuse it afterwards, the change is not saved.</li>
-                    <li><strong>The key is never sent over plain <code>http</code></strong> (except to <code>localhost</code>), nor to an address that two nodes share.</li>
+                    <li><strong>MindRouter tests a change before saving it.</strong> If a server that accepts MindRouter today would refuse it afterwards, the change is not saved. This test and <em>Check</em> cover the backends of the node and its sidecar, but not a service that is only an address in the settings.</li>
+                    <li><strong>The key is never sent over plain <code>http</code></strong> (except to <code>localhost</code>), nor to a model server address that two nodes share. A sidecar with an <code>http</code> address therefore needs a key of its own.</li>
                     <li><strong>With the API</strong>, set <code>server_key</code> with <code>PATCH /api/admin/nodes/{id}</code>, and remove it with <code>null</code>. It has 32 to 46 characters: letters, digits, <code>-</code> and <code>_</code>.</li>
-                    <li><strong>When a server refuses MindRouter</strong> (401 or 403), another server of the same model takes the request. If there is none, the user gets a 503 that says the problem is not their API key.</li>
+                    <li><strong>When a server refuses MindRouter</strong> (401 or 403), another server of the same model takes the request. If there is none, a chat, completion, embedding or image request gets a 503 that says the problem is not the user's API key.</li>
                 </ul>
 
                 <h3>GPU Sidecar Agent</h3>
@@ -4708,6 +4708,7 @@ server {
         proxy_pass http://127.0.0.1:18001;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-MindRouter-Server-Key "";    # keep the server key from the program behind
         proxy_read_timeout 300s;    # Long timeout for inference
         proxy_send_timeout 300s;
     }
@@ -4727,6 +4728,7 @@ server {
     location / {
         proxy_pass http://127.0.0.1:18001;
         proxy_set_header Host $host;
+        proxy_set_header X-MindRouter-Server-Key "";
         proxy_read_timeout 300s;
         proxy_send_timeout 300s;
     }

@@ -791,8 +791,8 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 Nothing has to be done. The upgrade adds an empty column for a key per server (migration 100), and without keys MindRouter works as before.
 
 - **New: a server can refuse everybody but MindRouter.** See [docs/server-keys.md](../docs/server-keys.md).
-- **A server that answers 401 or 403** is no longer passed on to the user as such, because it means MindRouter's access and not the user's key. Another server of the model takes the request, or the user gets a 503.
-- **Going back:** a version before 2.9.146 sends no key. First set every server that asks for one to `address` or `log` (docs/server-keys.md, "Undo"), or it refuses MindRouter after going back. The new column can stay.
+- **A server that answers 401 or 403** is no longer passed on to the user as such, because it means MindRouter's access and not the user's key. Another server of the model takes the request, or the user gets a server error (503 or 502).
+- **Going back:** a version before 2.9.146 sends no key. First follow docs/server-keys.md, "Undo": set every server that asks for one to `address` or `log`, and enter the key of a sidecar that uses the server key. Otherwise they refuse MindRouter after going back. The new column can stay.
 
 ## Upgrading an install from before 2.9.144
 

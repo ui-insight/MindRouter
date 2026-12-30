@@ -239,8 +239,10 @@ class VLLMAdapter:
 
         try:
             response = await self._get(client, "/v1/models")
-            if response.status_code in REFUSED:
+            if response.status_code in REFUSED and not (await self.health_check()).is_healthy:
                 raise ServerRefused(f"HTTP {response.status_code}")
+            # Refused, but healthy: only this list needs a key of the server's own,
+            # such as a video worker's.
             if response.status_code != 200:
                 return models
 
