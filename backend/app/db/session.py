@@ -26,7 +26,8 @@ from backend.app.settings import get_settings
 
 settings = get_settings()
 
-# A database error names the statement but not its values: errors are logged,
+# A database error shows the statement but not the list of its values (MariaDB's
+# own message can still quote one, such as a duplicate name): errors are logged,
 # some pages show them, and a value can be a node's key or a person's prompt.
 # With DATABASE_ECHO, which is there to show every statement, they stay visible.
 hide_values = not settings.database_echo

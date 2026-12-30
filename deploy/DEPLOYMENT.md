@@ -788,7 +788,7 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 [Update Application](#update-application) works unchanged; there is no schema change, and nothing to set. The sidecars do not need an update; the version mismatch that Admin → Nodes then shows is harmless.
 
 - **What a sidecar reports is checked.** MindRouter accepts at most 1 MB of data per answer, allows `SIDECAR_TIMEOUT` for all of it, and takes at most 64 GPUs per node. A value that cannot be a measurement, such as a utilization above 100 %, is shown as missing. If a node has no GPU data after the update, look for messages that start with `sidecar_` in the app's log.
-- **Database errors no longer show the values of the failed statement,** in the log or on a page: a value can be a prompt or a key. `DATABASE_ECHO=true`, which logs every statement for debugging, shows them again.
+- **Database errors no longer list the values of the failed statement,** in the log or on a page: a value can be a prompt or a key. The database's own message can still quote one, such as a name that already exists. `DATABASE_ECHO=true`, which logs every statement for debugging, lists them again.
 - **The admin audit log no longer contains keys.** Before, setting a node's `sidecar_key` with `PATCH /api/admin/nodes/{id}` stored the new key there as readable text, also for read-only auditors. Changes on the Nodes page did not.
 
 If you have set keys through the API, look for them in the log:
