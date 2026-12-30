@@ -355,9 +355,9 @@ class OllamaOutTranslator:
                         finish_reason=finish_reason,
                     )
 
-                    # Include usage in final chunk
+                    # Include usage in final chunk, if the server counted
                     usage = None
-                    if is_done:
+                    if is_done and ("prompt_eval_count" in data or "eval_count" in data):
                         usage = UsageInfo(
                             prompt_tokens=data.get("prompt_eval_count", 0),
                             completion_tokens=data.get("eval_count", 0),

@@ -341,7 +341,7 @@ class BackendRouter:
         self,
         job: Job,
         backend_id: int,
-        tokens_used: int,
+        tokens_used: Optional[int],
     ) -> None:
         """
         Called when a job completes.
@@ -349,7 +349,7 @@ class BackendRouter:
         Args:
             job: The completed job
             backend_id: Backend that processed the job
-            tokens_used: Total tokens consumed
+            tokens_used: Total tokens consumed, None when that is not known
         """
         # Update fair-share
         await self.fair_share.on_job_completed(job, tokens_used)

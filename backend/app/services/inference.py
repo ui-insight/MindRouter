@@ -64,6 +64,7 @@ from backend.app.core.translators.vllm_out import (
 )
 from backend.app.core.quota_budget import effective_token_budget, token_quota_exceeded
 from backend.app.core.rpm_limits import enforce_rpm
+from backend.app.core.server_answers import MAX_COLUMN_INT, whole_number
 from backend.app.db import crud
 from backend.app.db.models import ApiKey, Backend, BackendEngine, BackendStatus, Modality, User
 from backend.app.logging_config import get_logger
@@ -569,6 +570,23 @@ class _RequestIds(NamedTuple):
     @classmethod
     def of(cls, db_request) -> "_RequestIds":
         return cls(db_request.id, db_request.user_id, db_request.api_key_id)
+
+
+def _ollama_usage(answer: Dict[str, Any]) -> UsageInfo:
+    """The token counts the server put into an /api/chat answer, or into the
+    last line of a streamed one.
+
+    Only what the server counted is recorded, never an estimate. Ollama leaves
+    a count out when it is 0, and both when it only loaded or unloaded the model.
+    Any other answer without a count is recorded with 0 tokens too, and logged.
+    """
+    prompt, completion = (
+        whole_number(answer.get(key), 0, MAX_COLUMN_INT // 2) or 0  # their sum has a column too
+        for key in ("prompt_eval_count", "eval_count")
+    )
+    if not prompt and not completion and answer.get("done_reason") not in ("load", "unload"):
+        logger.warning("ollama_answer_without_token_counts", model=answer.get("model"))
+    return UsageInfo(prompt_tokens=prompt, completion_tokens=completion, total_tokens=prompt + completion)
 
 
 def _error_message(detail: Any) -> str:
@@ -1648,7 +1666,8 @@ class InferenceService:
             # (same session-race rationale as chat_completion).
             completion_started = True
             await self._complete_request(
-                db_request, backend.id, response, job
+                db_request, backend.id, response, job,
+                usage=_ollama_usage(response),
             )
 
             return response
@@ -1692,6 +1711,7 @@ class InferenceService:
         inflight_chars = 0
         inflight_total_tokens = 0
         last_finish_reason = None
+        last_line: Dict[str, Any] = {}  # it has the token counts
         completion_started = False
         coalescer = StreamCoalescer(
             self._settings.stream_coalesce_events,
@@ -1716,6 +1736,7 @@ class InferenceService:
                 done = bool(chunk_data.get("done"))
                 if done:
                     last_finish_reason = chunk_data.get("done_reason", "stop")
+                    last_line = chunk_data
 
                 if as_generate:
                     chunk_data = self._ollama_chat_to_generate(chunk_data)
@@ -1760,6 +1781,7 @@ class InferenceService:
                 await asyncio.shield(self._complete_streaming_request(
                     request_ids, routed_backend.id, full_content, chunk_count, job,
                     finish_reason=last_finish_reason,
+                    usage=_ollama_usage(last_line),
                 ))
         except HTTPException as e:
             backend_id = routed_backend.id if routed_backend else None
@@ -3636,7 +3658,7 @@ class InferenceService:
                     })
                 message["tool_calls"] = ollama_tool_calls
 
-        usage = openai_response.get("usage", {})
+        usage = openai_response.get("usage") or {}
         return {
             "model": openai_response.get("model", ""),
             "message": message,
@@ -3708,7 +3730,6 @@ class InferenceService:
             "done_reason": None,
         }
         functions: Dict[int, Dict[str, str]] = {}   # vLLM's tool calls by index
-        finished = False
         async with self._backend_stream(url, payload) as body:
             buffer = ""
             decoder = Utf8StreamDecoder()   # a character split across chunks must not fail the stream
@@ -3760,14 +3781,17 @@ class InferenceService:
                         except json.JSONDecodeError:
                             continue
                         raise_for_stream_error(data)
-                        finished = finished or bool(data.get("done"))
                         yield data
+                        if data.get("done"):
+                            # Complete, with its token counts. Nothing after
+                            # this may turn it into a failed request.
+                            return
 
             # vLLM finished its answer, but the connection closed before [DONE].
             if last["done_reason"]:
                 for end in self._ollama_stream_end(last, list(functions.values())):
                     yield end
-            elif not finished:
+            else:
                 raise incomplete_stream()
 
     def _openai_chunk_to_ollama(
@@ -3820,8 +3844,20 @@ class InferenceService:
         response: Dict,
         job: Job,
         modality: Modality = Modality.CHAT,
+        usage: Optional[UsageInfo] = None,
     ) -> None:
-        """Complete a request with response data."""
+        """Complete a request with response data.
+
+        ``usage``: the token counts of an answer that does not have them in a
+        ``usage`` field (Ollama's format). They are recorded as they are.
+        """
+        if usage is not None:
+            prompt_tokens, completion_tokens = usage.prompt_tokens, usage.completion_tokens
+        else:
+            reported = response.get("usage") or {}
+            prompt_tokens = reported.get("prompt_tokens") or 0
+            completion_tokens = reported.get("completion_tokens") or 0
+
         # Inline DLP response gate — NON-STREAMING only: a streamed response is
         # already on the wire and cannot be recalled, so it is left to the async
         # alert path. No-op unless an inline response action is active. Block:
@@ -3834,9 +3870,9 @@ class InferenceService:
             plan = await self._response_inline_plan(response)
             if plan is not None and plan.block is not None:
                 blocked = plan.block
-                usage = response.get("usage", {}) or {}
-                total = (usage.get("prompt_tokens", 0) or 0) + (usage.get("completion_tokens", 0) or 0)
-                await self._scheduler.on_job_completed(job, backend_id, total)
+                await self._scheduler.on_job_completed(
+                    job, backend_id, (prompt_tokens + completion_tokens) or None
+                )
                 try:
                     await crud.update_request_failed(
                         self.db, db_request.id,
@@ -3857,13 +3893,8 @@ class InferenceService:
             if plan is not None and plan.redactions:
                 response_redactions = plan.redactions
 
-        # Extract token counts
-        usage = response.get("usage", {})
-        prompt_tokens = usage.get("prompt_tokens", 0)
-        completion_tokens = usage.get("completion_tokens", 0)
-
         # Estimate if not provided
-        tokens_estimated = prompt_tokens == 0 and completion_tokens == 0
+        tokens_estimated = usage is None and prompt_tokens == 0 and completion_tokens == 0
         if tokens_estimated:
             prompt_tokens = job.estimated_prompt_tokens
             completion_tokens = job.estimated_completion_tokens
@@ -4103,10 +4134,11 @@ class InferenceService:
                 backend_id=backend_id,
             )
 
-            content = None
-            if "choices" in response and response["choices"]:
-                msg = response["choices"][0].get("message", {})
-                content = msg.get("content")
+            # OpenAI's format has the answer in ``choices``. Ollama's has it, and
+            # the reason why it ended, at the top.
+            choice = (response.get("choices") or [{}])[0]
+            message = choice.get("message") or response.get("message") or {}
+            content = message.get("content")
             if not (
                 self._settings.audit_log_enabled
                 and self._settings.audit_log_responses
@@ -4116,7 +4148,7 @@ class InferenceService:
             await crud.create_response(
                 self.db, request_id,
                 content=content,
-                finish_reason=response.get("choices", [{}])[0].get("finish_reason"),
+                finish_reason=choice.get("finish_reason") or response.get("done_reason"),
             )
 
             await crud.update_quota_usage(self.db, user_id, total_tokens)
@@ -4155,8 +4187,10 @@ class InferenceService:
         and can outlive the generator — and the request-scoped session — when
         the client disconnects after [DONE] (see _RequestIds).
         """
+        tokens_estimated = usage is None
         if usage is not None:
-            # Real token counts harvested from vLLM's include_usage chunk.
+            # Real token counts: from the server's usage chunk, or from the
+            # last line of an Ollama-style stream.
             prompt_tokens = usage.prompt_tokens
             completion_tokens = usage.completion_tokens
             total_tokens = usage.total_tokens or (prompt_tokens + completion_tokens)
@@ -4188,12 +4222,15 @@ class InferenceService:
             request_ids, backend_id, content, chunk_count,
             prompt_tokens, completion_tokens, total_tokens,
             finish_reason=finish_reason or "stop",
+            tokens_estimated=tokens_estimated,
         ))
 
     async def _do_complete_streaming_db(
         self, request_ids, backend_id, content, chunk_count,
         prompt_tokens, completion_tokens, total_tokens,
         finish_reason: str = "stop",
+        *,
+        tokens_estimated: bool,
     ) -> None:
         """DB writes for streaming completion (run inside asyncio.shield).
 
@@ -4212,7 +4249,7 @@ class InferenceService:
                     wdb, request_id,
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
-                    tokens_estimated=True,
+                    tokens_estimated=tokens_estimated,
                     backend_id=backend_id,
                 )
 
@@ -4243,7 +4280,8 @@ class InferenceService:
         await self._run_completion_db(
             request_id, write_once, "complete_streaming", isolated=True,
             fallback=self._completion_fallback(
-                request_id, backend_id, prompt_tokens, completion_tokens, True,
+                request_id, backend_id, prompt_tokens, completion_tokens,
+                tokens_estimated,
             ),
         )
 

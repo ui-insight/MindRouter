@@ -306,7 +306,7 @@ class SchedulerPolicy:
         self,
         job: Job,
         backend_id: int,
-        tokens_used: int,
+        tokens_used: Optional[int],
     ) -> None:
         """Notify scheduler that a job has completed."""
         await self.router.on_job_completed(job, backend_id, tokens_used)

@@ -432,8 +432,8 @@ class UpstreamDispatch:
 
     async def succeeded(self, claim: Claim, tokens_used: int) -> None:
         """The replica answered: give the slot back, charge the caller's fair
-        share ``tokens_used`` and record the replica's latency. Bookkeeping
-        never fails a request that has its answer."""
+        share ``tokens_used`` (its estimate when that is 0) and record the
+        replica's latency. Bookkeeping never fails a request that has its answer."""
         if claim.released:
             return
         claim.released = True
@@ -445,7 +445,7 @@ class UpstreamDispatch:
         except Exception:
             logger.warning("upstream_dispatch_latency_record_failed", backend_id=backend_id)
         try:
-            await self._sched().on_job_completed(self.job, backend_id, max(0, int(tokens_used)))
+            await self._sched().on_job_completed(self.job, backend_id, max(0, int(tokens_used)) or None)
         except Exception:
             logger.exception("upstream_dispatch_release_failed", backend_id=backend_id)
 
