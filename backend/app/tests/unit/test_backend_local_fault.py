@@ -346,13 +346,12 @@ async def test_sidecar_retries_transport_failure(sidecar_mod, monkeypatch):
     """A single dropped packet should not count as a failed poll."""
     calls = {"n": 0}
 
-    class _Client:
-        async def get(self, _path):
-            calls["n"] += 1
-            raise OSError("transient")
+    async def _fetch(_path):
+        calls["n"] += 1
+        raise OSError("transient")
 
     c = sidecar_mod.SidecarClient("https://node.example:8007")
-    monkeypatch.setattr(c, "_get_client", lambda: _async(_Client()))
+    monkeypatch.setattr(c, "_fetch", _fetch)
     monkeypatch.setattr(sidecar_mod.asyncio, "sleep", _noop_sleep)
 
     assert await c.get_gpu_info() is None
@@ -364,17 +363,12 @@ async def test_sidecar_does_not_retry_non_200(sidecar_mod, monkeypatch):
     """The sidecar answered — asking again just loads a struggling agent."""
     calls = {"n": 0}
 
-    class _Resp:
-        status_code = 503
-        text = "busy"
-
-    class _Client:
-        async def get(self, _path):
-            calls["n"] += 1
-            return _Resp()
+    async def _fetch(_path):
+        calls["n"] += 1
+        return 503, b"busy"
 
     c = sidecar_mod.SidecarClient("https://node.example:8007")
-    monkeypatch.setattr(c, "_get_client", lambda: _async(_Client()))
+    monkeypatch.setattr(c, "_fetch", _fetch)
 
     assert await c.get_gpu_info() is None
     assert calls["n"] == 1, "a non-200 must not be retried"
@@ -382,10 +376,3 @@ async def test_sidecar_does_not_retry_non_200(sidecar_mod, monkeypatch):
 
 async def _noop_sleep(_seconds):
     return None
-
-
-def _async(value):
-    async def _coro():
-        return value
-
-    return _coro()

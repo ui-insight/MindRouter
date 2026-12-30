@@ -406,6 +406,11 @@
         }
     }
 
+    function escapeHtml(text) {
+        return String(text ?? '').replace(/[&<>"']/g, c =>
+            ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'})[c]);
+    }
+
     function updateNodeTable(nodes) {
         const tbody = document.getElementById('node-table-body');
         const tfoot = document.getElementById('node-table-foot');
@@ -430,8 +435,8 @@
             const barWidth = sp > 0 ? Math.round(gpuW / sp * 100) : 0;
             const color = NODE_COLORS[idx % NODE_COLORS.length];
 
-            return `<tr class="node-power-row" data-node-id="${node.id}" data-node-name="${node.name}">
-                <td><strong style="color:${color}">${node.name}</strong></td>
+            return `<tr class="node-power-row" data-node-id="${node.id}" data-node-name="${escapeHtml(node.name)}">
+                <td><strong style="color:${color}">${escapeHtml(node.name)}</strong></td>
                 <td>${statusBadge}</td>
                 <td>${gpuCount}</td>
                 <td>${fmt(sp)} W</td>

@@ -452,6 +452,13 @@ function initCharts() {
 }
 
 // ── Helper Functions ──────────────────────────────────────────
+// For all text that goes into innerHTML: GPU, driver and model names come from
+// the inference servers.
+function escapeHtml(text) {
+    return String(text ?? '').replace(/[&<>"']/g, c =>
+        ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'})[c]);
+}
+
 function fmt(val, decimals = 1) {
     return val != null ? val.toFixed(decimals) : '--';
 }
@@ -585,7 +592,7 @@ function updateStatCards(cluster) {
         const tbody = document.getElementById('model-token-tbody');
         if (models.length > 0) {
             tbody.innerHTML = models.map(m =>
-                '<tr><td>' + m.model + '</td>' +
+                '<tr><td>' + escapeHtml(m.model) + '</td>' +
                 '<td class="text-end">' + (m.prompt_tokens || 0).toLocaleString() + '</td>' +
                 '<td class="text-end">' + (m.completion_tokens || 0).toLocaleString() + '</td>' +
                 '<td class="text-end">' + (m.total_tokens || 0).toLocaleString() + '</td>' +
@@ -625,9 +632,9 @@ function updateNodeAccordions(nodes) {
                 <button class="accordion-button collapsed" type="button"
                         data-bs-toggle="collapse" data-bs-target="#collapse-node-${node.id}">
                     <span class="me-2" style="color:${color}"><i class="bi bi-hdd-rack"></i></span>
-                    <strong class="me-2">${node.name}</strong>
+                    <strong class="me-2">${escapeHtml(node.name)}</strong>
                     ${statusBadge}
-                    <small class="text-muted ms-2">${node.hostname || ''}</small>
+                    <small class="text-muted ms-2">${escapeHtml(node.hostname)}</small>
                     <span class="ms-auto me-3 metric-mini" id="mini-node-gpus-${node.id}">
                         ${node.gpu_count ? node.gpu_count + ' GPUs' : ''}
                     </span>
@@ -650,10 +657,10 @@ function updateNodeContent(node, idx) {
     <div class="row mb-3">
         <div class="col-md-4">
             <dl class="row small mb-0">
-                <dt class="col-5">Hostname:</dt><dd class="col-7">${node.hostname || 'N/A'}</dd>
+                <dt class="col-5">Hostname:</dt><dd class="col-7">${escapeHtml(node.hostname || 'N/A')}</dd>
                 <dt class="col-5">GPUs:</dt><dd class="col-7">${node.gpu_count || node.gpus.length || 'N/A'}</dd>
-                <dt class="col-5">Driver:</dt><dd class="col-7">${node.driver_version || 'N/A'}</dd>
-                <dt class="col-5">CUDA:</dt><dd class="col-7">${node.cuda_version || 'N/A'}</dd>
+                <dt class="col-5">Driver:</dt><dd class="col-7">${escapeHtml(node.driver_version || 'N/A')}</dd>
+                <dt class="col-5">CUDA:</dt><dd class="col-7">${escapeHtml(node.cuda_version || 'N/A')}</dd>
             </dl>
         </div>
     </div>`;
@@ -676,9 +683,9 @@ function updateNodeContent(node, idx) {
                     <div class="card-body p-3">
                         <h6 class="card-title mb-1">
                             <i class="bi bi-gpu-card"></i> GPU ${gpu.index}
-                            <small class="text-muted">${gpu.name || ''}</small>
+                            <small class="text-muted">${escapeHtml(gpu.name)}</small>
                         </h6>
-                        <small class="text-muted">${gpu.compute_capability ? 'CC ' + gpu.compute_capability : ''}</small>
+                        <small class="text-muted">${gpu.compute_capability ? 'CC ' + escapeHtml(gpu.compute_capability) : ''}</small>
                         <div class="mt-2">
                             <div class="d-flex justify-content-between small">
                                 <span>GPU Util</span>
@@ -724,7 +731,7 @@ function updateConfigTables(backends, nodes) {
     function statusBadge(status) {
         if (status === 'healthy') return '<span class="badge bg-success">healthy</span>';
         if (status === 'disabled') return '<span class="badge bg-warning text-dark">disabled</span>';
-        return '<span class="badge bg-danger">' + (status || 'unknown') + '</span>';
+        return '<span class="badge bg-danger">' + escapeHtml(status || 'unknown') + '</span>';
     }
 
     function buildRows(filtered) {
@@ -744,17 +751,17 @@ function updateConfigTables(backends, nodes) {
             const memStr = totalMem != null ? totalMem.toFixed(1) + ' GB' : 'N/A';
 
             return `<tr>
-                <td><strong>${b.name}</strong></td>
+                <td><strong>${escapeHtml(b.name)}</strong></td>
                 <td>${statusBadge(b.status)}</td>
-                <td><small class="text-muted">${b.url}</small></td>
-                <td>${b.node_name || 'N/A'}</td>
-                <td>${gpuIndices}</td>
-                <td>${gpuType}</td>
-                <td>${computeCap}</td>
-                <td>${cudaVer}</td>
+                <td><small class="text-muted">${escapeHtml(b.url)}</small></td>
+                <td>${escapeHtml(b.node_name || 'N/A')}</td>
+                <td>${escapeHtml(gpuIndices)}</td>
+                <td>${escapeHtml(gpuType)}</td>
+                <td>${escapeHtml(computeCap)}</td>
+                <td>${escapeHtml(cudaVer)}</td>
                 <td>${memStr}</td>
                 <td>${b.max_concurrent != null ? b.max_concurrent : 'N/A'}</td>
-                <td>${b.version || 'N/A'}</td>
+                <td>${escapeHtml(b.version || 'N/A')}</td>
             </tr>`;
         }).join('');
     }
@@ -790,10 +797,10 @@ function updateBackendAccordions(backends) {
                 ? '<span class="badge bg-warning text-dark">disabled</span>'
                 : '<span class="badge bg-danger">unhealthy</span>';
 
-        const engineBadge = `<span class="badge bg-info">${backend.engine}</span>`;
+        const engineBadge = `<span class="badge bg-info">${escapeHtml(backend.engine)}</span>`;
 
         const nodeBadge = backend.node_name
-            ? `<span class="badge bg-primary sidecar-badge">${backend.node_name}</span>`
+            ? `<span class="badge bg-primary sidecar-badge">${escapeHtml(backend.node_name)}</span>`
             : '<span class="badge bg-secondary sidecar-badge">No Node</span>';
 
         const item = document.createElement('div');
@@ -804,7 +811,7 @@ function updateBackendAccordions(backends) {
                 <button class="accordion-button collapsed" type="button"
                         data-bs-toggle="collapse" data-bs-target="#collapse-${backend.id}">
                     <span class="me-2" style="color:${color}"><i class="bi bi-server"></i></span>
-                    <strong class="me-2">${backend.name}</strong>
+                    <strong class="me-2">${escapeHtml(backend.name)}</strong>
                     ${statusBadge} ${engineBadge} ${nodeBadge}
                     <span class="ms-auto me-3 metric-mini" id="mini-util-${backend.id}"></span>
                 </button>
@@ -835,10 +842,10 @@ function updateBackendContent(backend, idx) {
     <div class="row mb-3">
         <div class="col-md-4">
             <dl class="row small mb-0">
-                <dt class="col-5">URL:</dt><dd class="col-7 text-truncate">${backend.url}</dd>
-                <dt class="col-5">Engine:</dt><dd class="col-7">${backend.engine} ${backend.version || ''}</dd>
-                <dt class="col-5">Node:</dt><dd class="col-7">${backend.node_name || 'None'}</dd>
-                <dt class="col-5">GPUs:</dt><dd class="col-7">${backend.gpu_indices ? backend.gpu_indices.join(', ') : (backend.node_name ? 'All' : 'N/A')}</dd>
+                <dt class="col-5">URL:</dt><dd class="col-7 text-truncate">${escapeHtml(backend.url)}</dd>
+                <dt class="col-5">Engine:</dt><dd class="col-7">${escapeHtml(backend.engine)} ${escapeHtml(backend.version)}</dd>
+                <dt class="col-5">Node:</dt><dd class="col-7">${escapeHtml(backend.node_name || 'None')}</dd>
+                <dt class="col-5">GPUs:</dt><dd class="col-7">${escapeHtml(backend.gpu_indices ? backend.gpu_indices.join(', ') : (backend.node_name ? 'All' : 'N/A'))}</dd>
             </dl>
         </div>
         <div class="col-md-4">
@@ -859,7 +866,7 @@ function updateBackendContent(backend, idx) {
     if (backend.loaded_models && backend.loaded_models.length > 0) {
         html += '<div class="mb-3"><strong class="small">Loaded Models:</strong> ';
         backend.loaded_models.forEach(m => {
-            html += `<span class="badge bg-success me-1">${m}</span>`;
+            html += `<span class="badge bg-success me-1">${escapeHtml(m)}</span>`;
         });
         html += '</div>';
     }
@@ -883,9 +890,9 @@ function updateBackendContent(backend, idx) {
                     <div class="card-body p-3">
                         <h6 class="card-title mb-1">
                             <i class="bi bi-gpu-card"></i> GPU ${gpu.index}
-                            <small class="text-muted">${gpu.name || ''}</small>
+                            <small class="text-muted">${escapeHtml(gpu.name)}</small>
                         </h6>
-                        <small class="text-muted">${gpu.compute_capability ? 'CC ' + gpu.compute_capability : ''}</small>
+                        <small class="text-muted">${gpu.compute_capability ? 'CC ' + escapeHtml(gpu.compute_capability) : ''}</small>
 
                         <div class="mt-2">
                             <div class="d-flex justify-content-between small">

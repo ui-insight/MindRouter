@@ -26,12 +26,19 @@ from backend.app.settings import get_settings
 
 settings = get_settings()
 
+# A database error shows the statement but not the list of its values (MariaDB's
+# own message can still quote one, such as a duplicate name): errors are logged,
+# some pages show them, and a value can be a node's key or a person's prompt.
+# With DATABASE_ECHO, which is there to show every statement, they stay visible.
+hide_values = not settings.database_echo
+
 # Synchronous engine for migrations and sync operations
 engine = create_engine(
     settings.database_url,
     pool_size=settings.database_pool_size,
     max_overflow=settings.database_max_overflow,
     echo=settings.database_echo,
+    hide_parameters=hide_values,
     pool_pre_ping=True,
 )
 
@@ -54,6 +61,7 @@ async_engine = create_async_engine(
     pool_size=settings.database_pool_size,
     max_overflow=settings.database_max_overflow,
     echo=settings.database_echo,
+    hide_parameters=hide_values,
     pool_pre_ping=True,
     pool_recycle=300,  # Recycle connections every 5 min
     pool_timeout=10,  # Don't block forever waiting for a connection
@@ -242,6 +250,7 @@ def _init_archive_engine():
         pool_size=5,
         max_overflow=5,
         echo=settings.database_echo,
+        hide_parameters=hide_values,
         pool_pre_ping=True,
         pool_recycle=300,
         pool_timeout=10,

@@ -6,56 +6,27 @@
 #
 ############################################################
 
-"""Unit tests for SidecarClient."""
+"""Unit tests for SidecarClient.
 
-import importlib.util
-import sys
-from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+A sidecar runs on another machine, so most of these check what the client does
+with an answer that is wrong, huge or endless.
+"""
 
+import asyncio
+import gzip
+import json
+import time
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
 import pytest
 
-# ---- isolation: bypass heavy package __init__ imports ----
-for mod_name in [
-    "backend.app.db",
-    "backend.app.db.session",
-    "backend.app.db.models",
-    "backend.app.db.crud",
-    "backend.app.settings",
-]:
-    if mod_name not in sys.modules:
-        sys.modules[mod_name] = MagicMock()
-
-# Load telemetry models directly to get real dataclasses
-_models_path = Path(__file__).resolve().parents[2] / "core" / "telemetry" / "models.py"
-_spec = importlib.util.spec_from_file_location("telemetry_models", _models_path)
-telemetry_models = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(telemetry_models)
-
-GPUDeviceSnapshot = telemetry_models.GPUDeviceSnapshot
-SidecarResponse = telemetry_models.SidecarResponse
-
-# Ensure the telemetry models module is accessible
-sys.modules["backend.app.core.telemetry.models"] = telemetry_models
-
-# Mock logging
-mock_logging = MagicMock()
-mock_logging.get_logger = MagicMock(return_value=MagicMock())
-sys.modules["backend.app.logging_config"] = mock_logging
-
-# Now load the sidecar client module directly
-_client_path = (
-    Path(__file__).resolve().parents[2]
-    / "core"
-    / "telemetry"
-    / "adapters"
-    / "sidecar_client.py"
-)
-_client_spec = importlib.util.spec_from_file_location("sidecar_client", _client_path)
-sidecar_client_mod = importlib.util.module_from_spec(_client_spec)
-_client_spec.loader.exec_module(sidecar_client_mod)
+from backend.app.core.telemetry.adapters import sidecar_client as sidecar_client_mod
+from backend.app.db.models import GPUDevice, Node
 
 SidecarClient = sidecar_client_mod.SidecarClient
+SidecarResponse = sidecar_client_mod.SidecarResponse
+GPUDeviceSnapshot = sidecar_client_mod.GPUDeviceSnapshot
 
 
 # ---- Sample sidecar response data ----
@@ -214,116 +185,208 @@ class TestSidecarKeyHeader:
         await client.close()
 
 
+@pytest.fixture(autouse=True)
+def no_proxy(monkeypatch):
+    """The local server is reached directly, also where a proxy is set."""
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+
+
+async def _ask(raw: bytes, *, pause=None, timeout=5.0, key=None, attempts=1):
+    """Ask a real local server that sends `raw`, byte for byte.
+
+    With `pause`, the last 1000 bytes come one by one, `pause` seconds apart.
+    Returns the result, the requests the server saw and the bytes it sent.
+    """
+    seen, sent = [], 0
+
+    async def handle(reader, writer):
+        nonlocal sent
+        try:
+            seen.append(await reader.readuntil(b"\r\n\r\n"))
+            head, slow = (raw[:-1000], raw[-1000:]) if pause else (raw, b"")
+            for i in range(0, len(head), 65536):
+                writer.write(head[i : i + 65536])
+                await writer.drain()
+                sent += len(head[i : i + 65536])
+            for i in range(len(slow)):
+                writer.write(slow[i : i + 1])
+                await writer.drain()
+                await asyncio.sleep(pause)
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    client = SidecarClient(f"http://127.0.0.1:{port}", timeout=timeout, sidecar_key=key)
+    try:
+        return await client.get_gpu_info(attempts=attempts), seen, sent
+    finally:
+        await client.close()
+        server.close()
+
+
+def _http(body: bytes, status="200 OK", headers=()):
+    lines = [f"HTTP/1.1 {status}", f"Content-Length: {len(body)}", *headers]
+    return "\r\n".join(lines).encode() + b"\r\n\r\n" + body
+
+
+def _one_gpu(**fields):
+    return SidecarClient("http://gpu-node:8007")._parse_response(
+        {"gpu_count": 1, "gpus": [{"index": 0, **fields}]}
+    ).gpus[0]
+
+
+async def test_cookies_are_not_kept():
+    """The client can live for months; a node could fill the memory with them."""
+    client = SidecarClient("http://gpu-node:8007")
+    http_client = await client._get_client()
+    http_client.cookies.extract_cookies(httpx.Response(
+        200, headers=[("Set-Cookie", "a=1"), ("Set-Cookie", "b=2; Path=/other")],
+        request=httpx.Request("GET", "http://gpu-node:8007/gpu-info"),
+    ))
+    assert list(http_client.cookies.jar) == []
+    await client.close()
+
+
 class TestGetGpuInfo:
-    """Test get_gpu_info HTTP interaction."""
+    """get_gpu_info against a real HTTP server."""
 
-    @pytest.mark.asyncio
     async def test_successful_fetch(self):
-        client = SidecarClient("http://gpu-node:8007")
+        result, seen, _ = await _ask(_http(json.dumps(SAMPLE_GPU_RESPONSE).encode()), key="my-secret")
 
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = SAMPLE_GPU_RESPONSE
-
-        mock_http_client = AsyncMock()
-        mock_http_client.get = AsyncMock(return_value=mock_response)
-        mock_http_client.is_closed = False
-        client._client = mock_http_client
-
-        result = await client.get_gpu_info()
-
-        assert result is not None
         assert isinstance(result, SidecarResponse)
         assert result.gpu_count == 2
-        mock_http_client.get.assert_called_once_with("/gpu-info")
+        assert [g.uuid for g in result.gpus] == ["GPU-abc123", "GPU-def456"]
+        assert len(seen) == 1
+        request = seen[0].lower()
+        assert request.startswith(b"get /gpu-info ")
+        assert b"x-sidecar-key: my-secret" in request
+        assert b"accept-encoding: identity" in request
 
-    @pytest.mark.asyncio
-    async def test_bad_status_returns_none(self):
-        client = SidecarClient("http://gpu-node:8007")
+    @pytest.mark.parametrize("raw", [
+        _http(b'{"error": "NVML not initialized"}', "503 Service Unavailable"),
+        _http(b"", "302 Found", ["Location: http://127.0.0.1:1/elsewhere"]),
+        _http(b"<html>not JSON</html>"),
+        _http(b"[" * 200_000),  # nested deeper than the parser goes
+        _http(b"[1, 2]"),
+        _http(b'{"gpus": "all of them"}'),
+        _http(gzip.compress(json.dumps(SAMPLE_GPU_RESPONSE).encode()), headers=["Content-Encoding: gzip"]),
+    ], ids=["503", "redirect", "html", "nested", "list", "gpus-text", "compressed"])
+    async def test_an_unusable_answer_is_not_asked_for_again(self, raw):
+        result, seen, _ = await _ask(raw, attempts=2)
+        assert result is None
+        assert len(seen) == 1
 
-        mock_response = MagicMock()
-        mock_response.status_code = 503
+    @pytest.mark.parametrize("status", ["200 OK", "500 Internal Server Error"])
+    async def test_a_huge_answer_is_not_read_to_its_end(self, status):
+        size = 64 * 1024 * 1024
+        result, seen, sent = await _ask(_http(b" " * size, status), attempts=2)
+        assert result is None
+        assert len(seen) == 1
+        # The limit, and what the sockets of both sides hold.
+        assert sent < size / 4
 
-        mock_http_client = AsyncMock()
-        mock_http_client.get = AsyncMock(return_value=mock_response)
-        mock_http_client.is_closed = False
-        client._client = mock_http_client
-
-        result = await client.get_gpu_info()
+    async def test_the_largest_allowed_answer_is_read(self):
+        body = json.dumps(SAMPLE_GPU_RESPONSE).encode()
+        limit = sidecar_client_mod.MAX_ANSWER_BYTES
+        result, _, _ = await _ask(_http(body.ljust(limit)))
+        assert result is not None
+        result, _, _ = await _ask(_http(body.ljust(limit + 1)))
         assert result is None
 
-    @pytest.mark.asyncio
-    async def test_timeout_returns_none(self):
-        import httpx
-
-        client = SidecarClient("http://gpu-node:8007")
-
-        mock_http_client = AsyncMock()
-        mock_http_client.get = AsyncMock(side_effect=httpx.TimeoutException("timeout"))
-        mock_http_client.is_closed = False
-        client._client = mock_http_client
-
-        result = await client.get_gpu_info()
+    async def test_an_answer_that_trickles_in_ends_at_the_timeout(self):
+        body = json.dumps(SAMPLE_GPU_RESPONSE).encode().ljust(2000)
+        started = time.monotonic()
+        result, seen, _ = await _ask(_http(body), pause=0.05, timeout=0.3)
         assert result is None
+        assert len(seen) == 1
+        assert time.monotonic() - started < 3  # all of it would take 50 s
 
-    @pytest.mark.asyncio
-    async def test_connection_error_returns_none(self):
-        import httpx
+    @pytest.mark.parametrize("error", [httpx.TimeoutException("timeout"), httpx.ConnectError("refused")])
+    async def test_a_transport_failure_returns_none(self, error):
+        def fail(request):
+            raise error
 
         client = SidecarClient("http://gpu-node:8007")
-
-        mock_http_client = AsyncMock()
-        mock_http_client.get = AsyncMock(
-            side_effect=httpx.ConnectError("Connection refused")
+        client._client = httpx.AsyncClient(
+            base_url=client.base_url, transport=httpx.MockTransport(fail)
         )
-        mock_http_client.is_closed = False
-        client._client = mock_http_client
+        assert await client.get_gpu_info(attempts=1) is None
+        await client.close()
 
-        result = await client.get_gpu_info()
-        assert result is None
+    async def test_the_log_gets_a_short_text_without_control_characters(self, monkeypatch):
+        logger = MagicMock()
+        monkeypatch.setattr(sidecar_client_mod, "logger", logger)
+        body = b"\x1b[2Jcleared\r\nnext line " + b"x" * 5000
+        await _ask(_http(body, "500 Internal Server Error"))
+        logged = logger.warning.call_args.kwargs["body"]
+        assert logged.startswith("[2Jclearednext line xxx")
+        assert len(logged) == 200
 
 
-class TestHealthCheck:
-    """Test health_check method."""
+class TestUntrustedValues:
+    """A wrong value becomes None and leaves the rest of the answer alone."""
 
-    @pytest.mark.asyncio
-    async def test_healthy_returns_true(self):
-        client = SidecarClient("http://gpu-node:8007")
+    @pytest.mark.parametrize("value", [
+        float("nan"), float("inf"), -1, 101, 10**400, True, "73", [73], {"a": 1}, None,
+    ], ids=str)
+    def test_utilization_that_is_no_percentage(self, value):
+        gpu = _one_gpu(utilization_gpu=value, temperature_gpu=62)
+        assert gpu.utilization_gpu is None
+        assert gpu.temperature_gpu == 62
 
-        mock_response = MagicMock()
-        mock_response.status_code = 200
+    @pytest.mark.parametrize("fields, good, bad", [
+        (("utilization_gpu", "utilization_memory"), (0, 100), (-0.1, 100.1)),
+        (("memory_total_gb", "memory_used_gb", "memory_free_gb"), (0, 1536.5), (-1, 1e12)),
+        (("temperature_gpu", "temperature_memory"), (-20, 110), (-1000, 5000)),
+        (("power_draw_watts", "power_limit_watts"), (0, 2000.5), (-5, 1e9)),
+        (("fan_speed_percent",), (0, 105), (-1, 1e6)),
+        (("clock_sm_mhz", "clock_memory_mhz"), (0, 3000), (-1, 2**31)),
+    ])
+    def test_ranges(self, fields, good, bad):
+        for field in fields:
+            for value in good:
+                assert getattr(_one_gpu(**{field: value}), field) == value
+            for value in bad:
+                assert getattr(_one_gpu(**{field: value}), field) is None, field
 
-        mock_http_client = AsyncMock()
-        mock_http_client.get = AsyncMock(return_value=mock_response)
-        mock_http_client.is_closed = False
-        client._client = mock_http_client
+    def test_text_fits_its_column_and_has_no_hidden_characters(self):
+        gpu = _one_gpu(name="A\x00B\x1b[31m\u202eC\ud800" + "x" * 1000, uuid=17, compute_capability="9" * 99)
+        assert gpu.name == "AB[31mC" + "x" * 193
+        assert gpu.uuid is None
+        assert gpu.compute_capability == "9" * 10
+        gpu.name.encode()  # can be stored
 
-        assert await client.health_check() is True
+        result = SidecarClient("http://gpu-node:8007")._parse_response({
+            "driver_version": "d" * 999, "cuda_version": "c" * 999, "sidecar_version": "s" * 999,
+            "gpus": [{"name": "n" * 999, "uuid": "u" * 999, "pci_bus_id": "p" * 999, "compute_capability": "c" * 999}],
+        })
+        for table, source, columns in (
+            (Node, result, ("driver_version", "cuda_version", "sidecar_version")),
+            (GPUDevice, result.gpus[0], ("name", "uuid", "pci_bus_id", "compute_capability")),
+        ):
+            for column in columns:
+                assert len(getattr(source, column)) == table.__table__.c[column].type.length, column
 
-    @pytest.mark.asyncio
-    async def test_unhealthy_returns_false(self):
-        client = SidecarClient("http://gpu-node:8007")
+    def test_each_gpu_needs_its_own_index_in_range(self):
+        entries = [{"index": i} for i in range(3000)]
+        entries += [{"index": 0}, {"index": -1}, {"index": 1.0}, {"index": "2"}, {"index": True}, "GPU 3", None]
+        result = SidecarClient("http://gpu-node:8007")._parse_response({"gpu_count": 3000, "gpus": entries})
+        assert [g.index for g in result.gpus] == list(range(64))
+        assert result.gpu_count == 0  # unknown; the pages then count the GPUs
 
-        mock_response = MagicMock()
-        mock_response.status_code = 503
+    def test_server_power(self):
+        def power(value):
+            return SidecarClient("http://gpu-node:8007")._parse_response(
+                {"gpus": [], "server_power": value}
+            ).server_power
 
-        mock_http_client = AsyncMock()
-        mock_http_client.get = AsyncMock(return_value=mock_response)
-        mock_http_client.is_closed = False
-        client._client = mock_http_client
-
-        assert await client.health_check() is False
-
-    @pytest.mark.asyncio
-    async def test_error_returns_false(self):
-        client = SidecarClient("http://gpu-node:8007")
-
-        mock_http_client = AsyncMock()
-        mock_http_client.get = AsyncMock(side_effect=Exception("unreachable"))
-        mock_http_client.is_closed = False
-        client._client = mock_http_client
-
-        assert await client.health_check() is False
+        assert power({"instantaneous_watts": 850, "average_watts": -3}).instantaneous_watts == 850
+        assert power({"instantaneous_watts": 850, "average_watts": -3}).average_watts is None
+        assert power({"error": "ipmitool\nfailed" * 100}).error == ("ipmitoolfailed" * 100)[:200]
+        assert power(None) is power({}) is power("850 W") is power([850]) is None
 
 
 class TestClose:
