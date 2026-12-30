@@ -846,7 +846,7 @@ function addSeverityRule() {
     const div = document.createElement('div');
     div.className = 'severity-rule-row d-flex align-items-center gap-2 mb-2';
     div.innerHTML = `
-        <input type="text" class="form-control form-control-sm sev-category" value="${cat}" readonly class="dlp-cat-input">
+        <input type="text" class="form-control form-control-sm sev-category" readonly class="dlp-cat-input">
         <select class="form-select form-select-sm sev-level" style="width: 140px;">
             <option value="minor" ${levSelect.value === 'minor' ? 'selected' : ''}>Minor</option>
             <option value="moderate" ${levSelect.value === 'moderate' ? 'selected' : ''}>Moderate</option>
@@ -854,6 +854,7 @@ function addSeverityRule() {
             <option value="ignore" ${levSelect.value === 'ignore' ? 'selected' : ''}>Ignore</option>
         </select>
         <button type="button" class="btn btn-sm btn-outline-danger" onclick="this.closest('.severity-rule-row').remove()" title="Remove"><i class="bi bi-x-lg"></i></button>`;
+    div.querySelector('.sev-category').value = cat;
     container.appendChild(div);
     catInput.value = '';
 }
@@ -881,10 +882,12 @@ function addCustomCategory() {
     const id = 'custom_cat_dyn_' + Date.now();
     div.innerHTML = `
         <div class="form-check d-flex align-items-center">
-            <input class="form-check-input" type="checkbox" name="gliner_categories" value="${cat}" id="${id}" checked>
-            <label class="form-check-label ms-1" for="${id}">${cat.replace(/\b\w/g, c => c.toUpperCase())} <small class="text-muted">(custom)</small></label>
+            <input class="form-check-input" type="checkbox" name="gliner_categories" id="${id}" checked>
+            <label class="form-check-label ms-1" for="${id}"> <small class="text-muted">(custom)</small></label>
             <button type="button" class="btn btn-sm btn-link text-danger p-0 ms-2" onclick="this.closest('.custom-cat-row').remove()" title="Remove"><i class="bi bi-x"></i></button>
         </div>`;
+    div.querySelector('input').value = cat;
+    div.querySelector('label').prepend(cat.replace(/\b\w/g, c => c.toUpperCase()));
     container.appendChild(div);
     input.value = '';
 }

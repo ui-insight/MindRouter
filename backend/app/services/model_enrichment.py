@@ -102,6 +102,10 @@ def _format_search_for_enrichment(results: list[dict]) -> str:
     return "\n".join(lines)
 
 
+# The link is shown on the public models page
+_HUGGINGFACE_URL = re.compile(r"https://(www\.)?huggingface\.co/[^\s\"'<>]+$")
+
+
 def _extract_huggingface_url(
     search_results: list[dict], model_name: str
 ) -> Optional[str]:
@@ -115,7 +119,7 @@ def _extract_huggingface_url(
     hf_urls: list[str] = []
     for r in search_results:
         url = r.get("url", "")
-        if "huggingface.co/" in url:
+        if isinstance(url, str) and _HUGGINGFACE_URL.match(url):
             hf_urls.append(url)
 
     if not hf_urls:

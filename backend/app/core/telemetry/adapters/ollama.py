@@ -15,11 +15,22 @@
 """Ollama backend adapter for capability discovery and telemetry."""
 
 import asyncio
-from typing import Optional
+from typing import Any, Optional
 import time
 
 import httpx
 
+from backend.app.core.server_answers import (
+    MAX_COLUMN_INT,
+    Answer,
+    error_text,
+    fetch,
+    model_entries,
+    number,
+    server_client,
+    text,
+    whole_number,
+)
 from backend.app.core.telemetry.models import (
     ERROR_KIND_TIMEOUT,
     BackendCapabilities,
@@ -37,6 +48,12 @@ logger = get_logger(__name__)
 # Largest context a model gets unless its Modelfile sets num_ctx or an admin
 # overrides it, so small models don't consume excessive VRAM.
 _MAX_DEFAULT_CTX = 32768
+
+# Asking for the details of every model: how many at the same time, how long
+# for one, and how long for all of them.
+_SHOW_CONCURRENCY = 8
+_SHOW_SECONDS = 15.0
+_SHOW_ALL_SECONDS = 60.0
 
 
 class OllamaAdapter:
@@ -59,16 +76,16 @@ class OllamaAdapter:
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client."""
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(
-                base_url=self.base_url,
-                timeout=self.timeout,
-            )
+            self._client = server_client(base_url=self.base_url, timeout=self.timeout)
         return self._client
 
     async def close(self) -> None:
         """Close the HTTP client."""
         if self._client and not self._client.is_closed:
             await self._client.aclose()
+
+    async def _get(self, client: httpx.AsyncClient, path: str) -> Answer:
+        return await fetch(client, "GET", path, timeout=self.timeout)
 
     async def health_check(self) -> BackendHealth:
         """
@@ -80,7 +97,7 @@ class OllamaAdapter:
         start_time = time.monotonic()
         try:
             client = await self._get_client()
-            response = await client.get("/api/tags")
+            response = await self._get(client, "/api/tags")
 
             latency_ms = (time.monotonic() - start_time) * 1000
 
@@ -98,7 +115,7 @@ class OllamaAdapter:
                     error_message=f"HTTP {response.status_code}",
                 )
 
-        except httpx.TimeoutException:
+        except (httpx.TimeoutException, TimeoutError):
             latency_ms = (time.monotonic() - start_time) * 1000
             return BackendHealth(
                 is_healthy=False,
@@ -111,7 +128,7 @@ class OllamaAdapter:
             return BackendHealth(
                 is_healthy=False,
                 latency_ms=latency_ms,
-                error_message=str(e),
+                error_message=error_text(e),
                 error_kind=classify_transport_error(e),
             )
 
@@ -146,9 +163,9 @@ class OllamaAdapter:
             caps.is_healthy = True
 
         except Exception as e:
-            logger.warning("ollama_capability_discovery_failed", error=str(e))
+            logger.warning("ollama_capability_discovery_failed", error=error_text(e))
             caps.is_healthy = False
-            caps.error_message = str(e)
+            caps.error_message = error_text(e)
 
         return caps
 
@@ -183,7 +200,7 @@ class OllamaAdapter:
             snapshot.is_healthy = True
 
         except Exception as e:
-            logger.debug("ollama_telemetry_failed", error=str(e))
+            logger.debug("ollama_telemetry_failed", error=error_text(e))
             snapshot.is_healthy = False
 
         return snapshot
@@ -191,18 +208,16 @@ class OllamaAdapter:
     async def _get_version(self, client: httpx.AsyncClient) -> Optional[str]:
         """Get Ollama version."""
         try:
-            response = await client.get("/api/version")
+            response = await self._get(client, "/api/version")
             if response.status_code == 200:
-                data = response.json()
-                return data.get("version")
+                return text(response.json_object().get("version"), 50)
         except Exception:
             pass
 
         # Try parsing from headers
         try:
-            response = await client.get("/api/tags")
-            version = response.headers.get("x-ollama-version")
-            return version
+            response = await self._get(client, "/api/tags")
+            return text(response.headers.get("x-ollama-version"), 50)
         except Exception:
             pass
 
@@ -213,21 +228,21 @@ class OllamaAdapter:
         models = []
 
         try:
-            response = await client.get("/api/tags")
+            response = await self._get(client, "/api/tags")
             if response.status_code != 200:
                 return models
 
-            data = response.json()
-            for model_data in data.get("models", []):
-                name = model_data.get("name", "")
-                if not name:
-                    continue
-
+            entries, skipped = model_entries(response.json_object(), "models", "name")
+            if skipped:
+                logger.warning(
+                    "ollama_models_skipped", url=self.base_url, skipped=skipped, kept=len(entries)
+                )
+            for name, model_data in entries:
                 # Parse model details from /api/tags
-                details = model_data.get("details", {})
+                details = self._as_dict(model_data.get("details"))
 
                 # Estimate parameter count from name or details
-                param_count = details.get("parameter_size")
+                param_count = text(details.get("parameter_size"), 50)
                 if not param_count:
                     for size in ["70b", "34b", "13b", "7b", "3b", "1b"]:
                         if size in name.lower():
@@ -246,9 +261,9 @@ class OllamaAdapter:
                 models.append(
                     ModelInfo(
                         name=name,
-                        family=details.get("family"),
+                        family=text(details.get("family"), 100),
                         parameter_count=param_count,
-                        quantization=details.get("quantization_level"),
+                        quantization=text(details.get("quantization_level"), 50),
                         fallback_context_length=min(
                             listed_max or _MAX_DEFAULT_CTX, _MAX_DEFAULT_CTX
                         ),
@@ -257,15 +272,13 @@ class OllamaAdapter:
                     )
                 )
 
-            # Enrich models with /api/show data in parallel
+            # Enrich models with /api/show data
             if models:
-                show_tasks = [
-                    self._get_model_details(client, m.name) for m in models
-                ]
-                show_results = await asyncio.gather(*show_tasks, return_exceptions=True)
+                show_results = await self._get_all_model_details(client, models)
 
-                for model, show_data in zip(models, show_results):
-                    if isinstance(show_data, Exception) or not show_data:
+                for model in models:
+                    show_data = show_results.get(model.name)
+                    if not show_data:
                         # Fall back to name-based multimodal heuristic
                         name_lower = model.name.lower()
                         if any(x in name_lower for x in ["llava", "vision", "-vl-", "-vl:"]):
@@ -273,7 +286,7 @@ class OllamaAdapter:
                         continue
 
                     # Capabilities from /api/show
-                    caps = show_data.get("capabilities", [])
+                    caps = show_data["capabilities"]
                     if caps:
                         model.capabilities = caps
                         model.supports_multimodal = "vision" in caps
@@ -281,24 +294,19 @@ class OllamaAdapter:
                         model.supports_tools = "tools" in caps
 
                     # Format and parent model from details
-                    show_details = show_data.get("details", {})
-                    model.model_format = show_details.get("format")
-                    model.parent_model = show_details.get("parent_model") or None
+                    model.model_format = show_data["format"]
+                    model.parent_model = show_data["parent_model"]
 
-                    # Families — use first family if available
-                    families = show_details.get("families")
-                    if families and isinstance(families, list) and families:
-                        # Keep the family from /api/tags if set, otherwise use first from /api/show
-                        if not model.family:
-                            model.family = families[0]
+                    # Keep the family from /api/tags if set, otherwise use first from /api/show
+                    if not model.family:
+                        model.family = show_data["family"]
+
+                    # num_ctx from the Modelfile parameters
+                    num_ctx = show_data["num_ctx"]
 
                     # Architecture fields from model_info
-                    # Parse num_ctx from Modelfile parameters
-                    num_ctx = self._parse_num_ctx(show_data.get("parameters", ""))
-
-                    model_info = show_data.get("model_info", {})
-                    if model_info:
-                        arch_fields = self._extract_arch_fields(model_info)
+                    arch_fields = show_data["arch_fields"]
+                    if arch_fields is not None:
                         # Set model_max_context to the architectural maximum
                         if arch_fields.get("context_length") is not None:
                             model.model_max_context = arch_fields["context_length"]
@@ -316,9 +324,36 @@ class OllamaAdapter:
                         model.feed_forward_length = arch_fields.get("feed_forward_length")
 
         except Exception as e:
-            logger.warning("ollama_get_models_failed", error=str(e))
+            logger.warning("ollama_get_models_failed", error=error_text(e))
 
         return models
+
+    async def _get_all_model_details(
+        self, client: httpx.AsyncClient, models: list[ModelInfo]
+    ) -> dict[str, dict]:
+        """The details of the models by name; those that failed are missing.
+
+        Few at a time and with a time limit for all of them: the server says how
+        many models it has, and one that lists many and answers slowly would
+        otherwise keep discovery busy.
+        """
+        found: dict[str, dict] = {}
+        slots = asyncio.Semaphore(_SHOW_CONCURRENCY)
+
+        async def one(name: str) -> None:
+            async with slots:
+                details = await self._get_model_details(client, name)
+            if details:
+                found[name] = details
+
+        try:
+            async with asyncio.timeout(_SHOW_ALL_SECONDS):
+                await asyncio.gather(*(one(m.name) for m in models))
+        except TimeoutError:
+            logger.warning(
+                "ollama_show_timeout", url=self.base_url, models=len(models), answered=len(found)
+            )
+        return found
 
     async def _get_model_details(self, client: httpx.AsyncClient, model_name: str) -> dict:
         """Fetch rich model details from /api/show.
@@ -328,22 +363,43 @@ class OllamaAdapter:
             model_name: Model name to query
 
         Returns:
-            Parsed JSON response or empty dict on failure
+            What MindRouter uses of the answer, checked, or empty dict on failure
         """
         try:
-            response = await client.post(
-                "/api/show",
-                json={"name": model_name},
-                timeout=15.0,
+            response = await fetch(
+                client, "POST", "/api/show", json={"name": model_name}, timeout=_SHOW_SECONDS
             )
             if response.status_code == 200:
-                return response.json()
+                data = response.json_object()
+                return self._read_model_details(data) if data else {}
         except Exception as e:
-            logger.debug("ollama_show_failed", model=model_name, error=str(e))
+            logger.debug("ollama_show_failed", model=model_name, error=error_text(e))
         return {}
 
+    @classmethod
+    def _read_model_details(cls, data: dict) -> dict:
+        """The parts of an /api/show answer that MindRouter uses."""
+        details = cls._as_dict(data.get("details"))
+        families = details.get("families")
+        caps = data.get("capabilities")
+        model_info = cls._as_dict(data.get("model_info"))
+        return {
+            "capabilities": [
+                c for c in (text(c, 50) for c in caps[:50]) if c
+            ] if isinstance(caps, list) else [],
+            "format": text(details.get("format"), 50),
+            "parent_model": text(details.get("parent_model"), 200),
+            "family": text(families[0], 100) if isinstance(families, list) and families else None,
+            "num_ctx": cls._parse_num_ctx(data.get("parameters")),
+            "arch_fields": cls._extract_arch_fields(model_info) if model_info else None,
+        }
+
     @staticmethod
-    def _parse_num_ctx(parameters: str) -> Optional[int]:
+    def _as_dict(value: Any) -> dict:
+        return value if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _parse_num_ctx(parameters: Any) -> Optional[int]:
         """Parse num_ctx from Ollama Modelfile parameters string.
 
         The parameters string is newline-delimited key-value pairs, e.g.:
@@ -351,13 +407,13 @@ class OllamaAdapter:
             num_ctx        8192
             temperature    0.7
         """
-        if not parameters:
+        if not isinstance(parameters, str):
             return None
         for line in parameters.splitlines():
             parts = line.split()
             if len(parts) >= 2 and parts[0] == "num_ctx":
                 try:
-                    return int(parts[1])
+                    return whole_number(int(parts[1]), 0, MAX_COLUMN_INT)
                 except (ValueError, IndexError):
                     pass
         return None
@@ -370,14 +426,13 @@ class OllamaAdapter:
         ``feed_forward_length``) as one value per layer for architectures
         whose layers differ. The models table stores a single integer, so a
         list is reduced to its largest entry; layers without the feature
-        report 0 and must not win. Anything non-numeric becomes None.
+        report 0 and must not win. Anything non-numeric, or too large for the
+        column, becomes None.
         """
         if isinstance(value, list):
             numbers = [n for n in map(OllamaAdapter._as_int, value) if n is not None]
             return max(numbers, default=None)
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
-        return None
+        return whole_number(value, 0, MAX_COLUMN_INT) if isinstance(value, int) else None
 
     @staticmethod
     def _extract_arch_fields(model_info: dict) -> dict:
@@ -406,13 +461,10 @@ class OllamaAdapter:
 
         try:
             # Ollama 0.1.24+ supports /api/ps
-            response = await client.post("/api/ps", json={})
+            response = await fetch(client, "POST", "/api/ps", json={}, timeout=self.timeout)
             if response.status_code == 200:
-                data = response.json()
-                for model in data.get("models", []):
-                    name = model.get("name")
-                    if name:
-                        loaded.append(name)
+                entries, _ = model_entries(response.json_object(), "models", "name")
+                loaded = [name for name, _ in entries]
         except Exception:
             # Older Ollama versions don't have /api/ps
             pass
@@ -426,15 +478,15 @@ class OllamaAdapter:
         Some Ollama deployments have a GPU metrics sidecar at /gpu-info.
         """
         try:
-            response = await client.get("/gpu-info")
+            response = await self._get(client, "/gpu-info")
             if response.status_code == 200:
-                data = response.json()
+                data = response.json_object()
                 return GPUInfo(
-                    utilization=data.get("utilization"),
-                    memory_used_gb=data.get("memory_used_gb"),
-                    memory_total_gb=data.get("memory_total_gb"),
-                    temperature=data.get("temperature"),
-                    name=data.get("name"),
+                    utilization=number(data.get("utilization"), 0, 100),
+                    memory_used_gb=number(data.get("memory_used_gb"), 0, 100_000),
+                    memory_total_gb=number(data.get("memory_total_gb"), 0, 100_000),
+                    temperature=number(data.get("temperature"), -100, 300),
+                    name=text(data.get("name"), 200),
                 )
         except Exception:
             pass

@@ -464,7 +464,7 @@ const imageBase64 = data.data[0].b64_json;</code></pre>
 
 {% block extra_js %}
 <script>
-const DEFAULT_MODEL = '{{ default_model }}';
+const DEFAULT_MODEL = {{ (default_model or '')|tojson }};
 let historyOffset = 0;
 const HISTORY_LIMIT = 12;
 let generating = false;
@@ -495,7 +495,7 @@ function setRefImage(dataUrl, name, sizeBytes) {
     document.getElementById('refPlaceholder').style.display = 'none';
     const info = document.getElementById('refInfo');
     info.style.display = 'block';
-    info.innerHTML = '<span class="fw-semibold">' + (name || 'image') + '</span>' +
+    info.innerHTML = '<span class="fw-semibold">' + escapeHtml(name || 'image') + '</span>' +
         (sizeBytes ? ' <span class="text-muted">· ' + (sizeBytes / 1024 / 1024).toFixed(1) + ' MB</span>' : '');
     document.getElementById('refClearBtn').style.display = 'inline-block';
     document.getElementById('refHint').style.display = 'block';
@@ -868,7 +868,7 @@ async function loadHistory(append, limitOverride) {
                     </div>
                 </div>
                 <small class="text-muted d-block text-truncate mt-1" title="${escapeHtml(img.prompt)}">${escapeHtml(img.prompt)}</small>
-                <small class="text-muted">${img.size} &middot; ${img.created}</small>
+                <small class="text-muted">${escapeHtml(img.size)} &middot; ${escapeHtml(img.created)}</small>
             `;
             grid.appendChild(col);
         });

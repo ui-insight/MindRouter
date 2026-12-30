@@ -27,6 +27,7 @@ import httpx
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
+from backend.app.core.server_answers import MAX_COLUMN_INT, whole_number
 from backend.app.logging_config import get_logger
 
 logger = get_logger(__name__)
@@ -462,8 +463,8 @@ async def scan_gliner_remote(
         depth = maxq = None
         try:
             body = resp.json()
-            depth = body.get("queue_depth")
-            maxq = body.get("max_queue")
+            depth = whole_number(body.get("queue_depth"), 0, MAX_COLUMN_INT)
+            maxq = whole_number(body.get("max_queue"), 0, MAX_COLUMN_INT)
         except Exception:
             pass
         raise DlpRemoteOversubscribed(

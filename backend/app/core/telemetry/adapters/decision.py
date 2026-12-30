@@ -35,6 +35,14 @@ from typing import Optional
 
 import httpx
 
+from backend.app.core.server_answers import (
+    Answer,
+    BadAnswer,
+    error_text,
+    fetch,
+    server_client,
+    text,
+)
 from backend.app.core.telemetry.models import (
     ERROR_KIND_TIMEOUT,
     BackendCapabilities,
@@ -64,7 +72,7 @@ class DecisionAdapter:
             from backend.app.settings import get_settings
 
             verify = bool(getattr(get_settings(), "internal_tls_verify", True))
-            self._client = httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout, verify=verify)
+            self._client = server_client(base_url=self.base_url, timeout=self.timeout, verify=verify)
         return self._client
 
     async def close(self) -> None:
@@ -75,7 +83,7 @@ class DecisionAdapter:
         start = time.monotonic()
         try:
             client = await self._get_client()
-            response = await client.get("/health")
+            response = await fetch(client, "GET", "/health", timeout=self.timeout)
             latency_ms = (time.monotonic() - start) * 1000
             if response.status_code != 200:
                 return BackendHealth(is_healthy=False, status_code=response.status_code, latency_ms=latency_ms,
@@ -83,14 +91,14 @@ class DecisionAdapter:
             state = self._state(response)
             if isinstance(state, str) and state.strip().lower() in NOT_READY:
                 return BackendHealth(is_healthy=False, status_code=200, latency_ms=latency_ms,
-                                     error_message=f"not ready ({str(state)[:40]})")
+                                     error_message=f"not ready ({text(state, 40)})")
             return BackendHealth(is_healthy=True, status_code=200, latency_ms=latency_ms)
-        except httpx.TimeoutException:
+        except (httpx.TimeoutException, TimeoutError):
             return BackendHealth(is_healthy=False, latency_ms=(time.monotonic() - start) * 1000,
                                  error_message="Connection timeout", error_kind=ERROR_KIND_TIMEOUT)
         except Exception as e:
             return BackendHealth(is_healthy=False, latency_ms=(time.monotonic() - start) * 1000,
-                                 error_message=str(e), error_kind=classify_transport_error(e))
+                                 error_message=error_text(e), error_kind=classify_transport_error(e))
 
     async def discover_capabilities(self) -> BackendCapabilities:
         """ALWAYS zero models: that is what keeps a decision server out of
@@ -111,10 +119,9 @@ class DecisionAdapter:
         return snapshot
 
     @staticmethod
-    def _state(response: httpx.Response) -> Optional[str]:
+    def _state(response: Answer) -> Optional[str]:
         """The health body's ``status`` value, or None when there is none."""
         try:
-            data = response.json()
-        except Exception:
+            return response.json_object().get("status")
+        except BadAnswer:
             return None
-        return data.get("status") if isinstance(data, dict) else None

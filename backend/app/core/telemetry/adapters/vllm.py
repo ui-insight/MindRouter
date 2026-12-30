@@ -19,6 +19,17 @@ from typing import Optional
 
 import httpx
 
+from backend.app.core.server_answers import (
+    MAX_COLUMN_INT,
+    Answer,
+    error_text,
+    fetch,
+    model_entries,
+    number,
+    server_client,
+    text,
+    whole_number,
+)
 from backend.app.core.telemetry.models import (
     ERROR_KIND_TIMEOUT,
     BackendCapabilities,
@@ -53,16 +64,16 @@ class VLLMAdapter:
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client."""
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(
-                base_url=self.base_url,
-                timeout=self.timeout,
-            )
+            self._client = server_client(base_url=self.base_url, timeout=self.timeout)
         return self._client
 
     async def close(self) -> None:
         """Close the HTTP client."""
         if self._client and not self._client.is_closed:
             await self._client.aclose()
+
+    async def _get(self, client: httpx.AsyncClient, path: str) -> Answer:
+        return await fetch(client, "GET", path, timeout=self.timeout)
 
     async def health_check(self) -> BackendHealth:
         """
@@ -76,7 +87,7 @@ class VLLMAdapter:
             client = await self._get_client()
 
             # vLLM has /health endpoint
-            response = await client.get("/health")
+            response = await self._get(client, "/health")
             latency_ms = (time.monotonic() - start_time) * 1000
 
             if response.status_code == 200:
@@ -93,7 +104,7 @@ class VLLMAdapter:
                     error_message=f"HTTP {response.status_code}",
                 )
 
-        except httpx.TimeoutException:
+        except (httpx.TimeoutException, TimeoutError):
             latency_ms = (time.monotonic() - start_time) * 1000
             return BackendHealth(
                 is_healthy=False,
@@ -107,7 +118,7 @@ class VLLMAdapter:
             # Try /v1/models as fallback health check
             try:
                 client = await self._get_client()
-                response = await client.get("/v1/models")
+                response = await self._get(client, "/v1/models")
                 if response.status_code == 200:
                     return BackendHealth(
                         is_healthy=True,
@@ -120,7 +131,7 @@ class VLLMAdapter:
             return BackendHealth(
                 is_healthy=False,
                 latency_ms=latency_ms,
-                error_message=str(e),
+                error_message=error_text(e),
                 error_kind=classify_transport_error(e),
             )
 
@@ -152,9 +163,9 @@ class VLLMAdapter:
             caps.is_healthy = True
 
         except Exception as e:
-            logger.warning("vllm_capability_discovery_failed", error=str(e))
+            logger.warning("vllm_capability_discovery_failed", error=error_text(e))
             caps.is_healthy = False
-            caps.error_message = str(e)
+            caps.error_message = error_text(e)
 
         return caps
 
@@ -190,7 +201,7 @@ class VLLMAdapter:
             snapshot.is_healthy = True
 
         except Exception as e:
-            logger.debug("vllm_telemetry_failed", error=str(e))
+            logger.debug("vllm_telemetry_failed", error=error_text(e))
             snapshot.is_healthy = False
 
         return snapshot
@@ -199,22 +210,21 @@ class VLLMAdapter:
         """Get vLLM version."""
         try:
             # Try /version endpoint first
-            response = await client.get("/version")
+            response = await self._get(client, "/version")
             if response.status_code == 200:
-                data = response.json()
-                return data.get("version")
+                return text(response.json_object().get("version"), 50)
         except Exception:
             pass
 
         try:
             # Check server header
-            response = await client.get("/v1/models")
+            response = await self._get(client, "/v1/models")
             server = response.headers.get("server", "")
             if "vllm" in server.lower():
                 # Try to extract version
                 parts = server.split("/")
                 if len(parts) > 1:
-                    return parts[1]
+                    return text(parts[1], 50)
         except Exception:
             pass
 
@@ -225,16 +235,16 @@ class VLLMAdapter:
         models = []
 
         try:
-            response = await client.get("/v1/models")
+            response = await self._get(client, "/v1/models")
             if response.status_code != 200:
                 return models
 
-            data = response.json()
-            for model_data in data.get("data", []):
-                model_id = model_data.get("id", "")
-                if not model_id:
-                    continue
-
+            entries, skipped = model_entries(response.json_object(), "data", "id")
+            if skipped:
+                logger.warning(
+                    "vllm_models_skipped", url=self.base_url, skipped=skipped, kept=len(entries)
+                )
+            for model_id, model_data in entries:
                 # Determine capabilities from model name
                 model_lower = model_id.lower()
                 supports_multimodal = any(
@@ -267,7 +277,9 @@ class VLLMAdapter:
                         break
 
                 # max_model_len is a vLLM extension to the OpenAI /v1/models response
-                context_length = model_data.get("max_model_len")
+                context_length = whole_number(
+                    model_data.get("max_model_len"), 1, MAX_COLUMN_INT
+                )
 
                 models.append(
                     ModelInfo(
@@ -283,7 +295,7 @@ class VLLMAdapter:
                 )
 
         except Exception as e:
-            logger.warning("vllm_get_models_failed", error=str(e))
+            logger.warning("vllm_get_models_failed", error=error_text(e))
 
         return models
 
@@ -294,15 +306,14 @@ class VLLMAdapter:
         Returns parsed metrics dict or None if unavailable.
         """
         try:
-            response = await client.get("/metrics")
+            response = await self._get(client, "/metrics")
             if response.status_code != 200:
                 return None
 
             metrics = {}
-            text = response.text
 
             # Parse key metrics from Prometheus format
-            for line in text.split("\n"):
+            for line in response.text().split("\n"):
                 line = line.strip()
                 if line.startswith("#") or not line:
                     continue
@@ -315,11 +326,11 @@ class VLLMAdapter:
 
                         # Extract relevant metrics
                         if metric_name == "vllm:num_requests_running":
-                            metrics["active_requests"] = int(float(value))
+                            metrics["active_requests"] = whole_number(float(value), 0, MAX_COLUMN_INT) or 0
                         elif metric_name == "vllm:num_requests_waiting":
-                            metrics["queued_requests"] = int(float(value))
+                            metrics["queued_requests"] = whole_number(float(value), 0, MAX_COLUMN_INT) or 0
                         elif metric_name == "vllm:gpu_cache_usage_perc":
-                            metrics["gpu_utilization"] = float(value) * 100
+                            metrics["gpu_utilization"] = number(float(value) * 100, 0, 100)
                         # Add more metrics as needed
 
                 except (ValueError, IndexError):

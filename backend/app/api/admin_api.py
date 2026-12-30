@@ -33,6 +33,15 @@ from backend.app.core.scheduler.policy import get_scheduler
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.core.quota_budget import effective_token_budget
 from backend.app.core.rpm_limits import MAX_RPM, aggregate_rpm, load_rpm_settings
+from backend.app.core.server_answers import (
+    BadAnswer,
+    answer_lines,
+    error_text,
+    fetch,
+    number,
+    server_client,
+    text,
+)
 from backend.app.db import crud
 from backend.app.db.models import ApiKeyStatus, BackendEngine, BackendStatus, Group, RequestStatus, User, UserRole
 from backend.app.db.session import get_async_db, get_async_db_context
@@ -58,6 +67,8 @@ def _get_client_ip(request: Request) -> Optional[str]:
 
 # In-memory pull job tracking (replaces sidecar-based tracking)
 _pull_jobs: Dict[str, dict] = {}
+
+MAX_ERROR_CHARS = 500  # of what an Ollama server says about a pull or a delete
 
 
 async def _refresh_node_ollama_backends(node_id: Optional[int]) -> None:
@@ -104,18 +115,18 @@ async def _run_ollama_pull(job_id: str, ollama_url: str, model: str, node_id: Op
                     job_id=job_id, model=model, attempt=attempt,
                 )
 
-            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=600.0)) as client:
+            async with server_client(timeout=httpx.Timeout(10.0, read=600.0)) as client:
                 async with client.stream(
                     "POST",
                     f"{ollama_url}/api/pull",
                     json={"name": model, "stream": True},
                 ) as resp:
                     if resp.status_code != 200:
-                        body = await resp.aread()
-                        last_error = f"Ollama returned {resp.status_code}: {body.decode(errors='replace')}"
+                        said = text(await anext(answer_lines(resp), ""), MAX_ERROR_CHARS)
+                        last_error = f"Ollama returned {resp.status_code}: {said or 'no reason given'}"
                         raise _PullRetryable(last_error)
 
-                    async for line in resp.aiter_lines():
+                    async for line in answer_lines(resp):
                         if not line:
                             continue
                         try:
@@ -124,15 +135,15 @@ async def _run_ollama_pull(job_id: str, ollama_url: str, model: str, node_id: Op
                             continue
 
                         job["progress"] = {
-                            "status": data.get("status", ""),
-                            "digest": data.get("digest", ""),
-                            "total": data.get("total", 0),
-                            "completed": data.get("completed", 0),
+                            "status": text(data.get("status"), MAX_ERROR_CHARS) or "",
+                            "digest": text(data.get("digest"), 100) or "",
+                            "total": number(data.get("total"), 0, 2**53) or 0,
+                            "completed": number(data.get("completed"), 0, 2**53) or 0,
                         }
 
                         # Ollama may return an error in the stream
                         if data.get("error"):
-                            last_error = data["error"]
+                            last_error = text(str(data["error"]), MAX_ERROR_CHARS) or "unknown error"
                             raise _PullRetryable(last_error)
 
                         if data.get("status") == "success":
@@ -613,22 +624,21 @@ async def ollama_delete(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Backend has no URL configured")
 
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
-            resp = await client.request(
-                "DELETE",
-                f"{backend.url}/api/delete",
-                json={"name": request.model},
+        async with server_client() as client:
+            resp = await fetch(
+                client, "DELETE", f"{backend.url}/api/delete", json={"name": request.model}, timeout=120.0
             )
-    except httpx.RequestError as exc:
+            said = "" if resp.status_code == 200 else text(resp.text(), MAX_ERROR_CHARS)
+    except (httpx.RequestError, TimeoutError, BadAnswer) as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to reach Ollama at {backend.url}: {exc}",
+            detail=f"Failed to reach Ollama at {backend.url}: {error_text(exc)}",
         )
 
     if resp.status_code == 404:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Model not found on this backend")
     if resp.status_code != 200:
-        raise HTTPException(status_code=resp.status_code, detail=f"Ollama delete failed: {resp.text}")
+        raise HTTPException(status_code=resp.status_code, detail=f"Ollama delete failed: {said}")
 
     # Refresh all Ollama backends on this node (they share a models folder)
     await _refresh_node_ollama_backends(backend.node_id)

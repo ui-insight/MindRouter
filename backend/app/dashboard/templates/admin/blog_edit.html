@@ -298,7 +298,14 @@
         imageInsertPanel.classList.add('d-none');
     });
 
+    function escapeHtml(text) {
+        return String(text ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'})[c]);
+    }
+
     function createImageRow(url, filename, filesize) {
+        // Both go into HTML below, here and in the text of the post.
+        url = escapeHtml(url);
+        filename = escapeHtml(filename);
         var row = document.createElement('div');
         row.className = 'border rounded p-2 mb-2 bg-light';
         row.innerHTML =

@@ -285,8 +285,8 @@
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 <script>
 (function() {
-    const MODELS = {{ models_json|safe }};
-    const TOKEN_TOTALS = {{ token_totals_json|safe }};
+    const MODELS = {{ models_json }};
+    const TOKEN_TOTALS = {{ token_totals_json }};
 
     // Infer family from model name when DB family is null
     const FAMILY_PATTERNS = [
@@ -362,10 +362,7 @@
     }
 
     function escapeHtml(str) {
-        if (!str) return '';
-        const div = document.createElement('div');
-        div.textContent = str;
-        return div.innerHTML;
+        return String(str || '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'})[c]);
     }
 
     function miniMarkdown(src) {
@@ -396,7 +393,7 @@
         // Escape HTML first, then apply bold and linkify URLs
         let s = escapeHtml(text);
         s = s.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
-        s = s.replace(/(https?:\/\/[^\s&lt;)]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+        s = s.replace(/(https?:\/\/(?:(?!&lt;|&gt;)[^\s<)])+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
         return s;
     }
 
@@ -474,24 +471,24 @@
 
             const stats = [];
             if (m.context_length) stats.push(`<span class="text-muted">Context Length:</span> ${(m.context_length/1024).toFixed(0)}k`);
-            if (m.parameter_count) stats.push(`<span class="text-muted">Params:</span> ${m.parameter_count}`);
+            if (m.parameter_count) stats.push(`<span class="text-muted">Params:</span> ${escapeHtml(m.parameter_count)}`);
 
             const hfIcon = m.huggingface_url
-                ? `<a href="${m.huggingface_url}" target="_blank" rel="noopener" class="hf-link" title="HuggingFace" onclick="event.stopPropagation()"><i class="bi bi-box-arrow-up-right"></i></a>`
+                ? `<a href="${escapeHtml(m.huggingface_url)}" target="_blank" rel="noopener" class="hf-link" title="HuggingFace" onclick="event.stopPropagation()"><i class="bi bi-box-arrow-up-right"></i></a>`
                 : '';
 
             const subtitle = m.is_alias
                 ? `<small class="text-muted"><i class="bi bi-arrow-right"></i> ${escapeHtml(m.alias_target)}</small>`
-                : `<small class="text-muted">${m.family || ''} &middot; ${m.engines.join(', ')}</small>`;
+                : `<small class="text-muted">${escapeHtml(m.family)} &middot; ${escapeHtml(m.engines.join(', '))}</small>`;
 
             return `<div class="col-sm-6 col-lg-4 col-xl-3">
-                <div class="card model-card" onclick="showDetail('${m.name.replace(/'/g, "\\'")}')">
+                <div class="card model-card" data-name="${escapeHtml(m.name)}" onclick="showDetail(this.dataset.name)">
                     <div class="card-body p-3">
                         <div class="d-flex align-items-start gap-2 mb-2">
                             <img src="${logo}" class="model-logo" alt="" onerror="this.src='${DEFAULT_LOGO}'">
                             <div class="min-w-0 flex-grow-1">
                                 <div class="d-flex align-items-start justify-content-between gap-1">
-                                    <h6 class="card-title mb-0 model-name">${m.name}</h6>
+                                    <h6 class="card-title mb-0 model-name">${escapeHtml(m.name)}</h6>
                                     ${hfIcon}
                                 </div>
                                 ${subtitle}
@@ -499,7 +496,7 @@
                         </div>
                         <p class="desc-clamp text-muted small mb-2">${escapeHtml(m.description || 'No description available.')}</p>
                         <div class="d-flex flex-wrap gap-1 mb-2">${caps.join('')}
-                            ${m.is_alias ? '' : '<span class="badge bg-secondary cap-badge">' + m.category + '</span>'}
+                            ${m.is_alias ? '' : '<span class="badge bg-secondary cap-badge">' + escapeHtml(m.category) + '</span>'}
                         </div>
                         <div class="stat-row d-flex gap-3">${stats.join(' ')}</div>
                     </div>
@@ -558,6 +555,9 @@
         const baseUrl = window.location.origin;
         const isEmbed = m.category === 'Embedding';
         const endpoint = isEmbed ? '/v1/embeddings' : '/v1/chat/completions';
+        // People paste these examples into a terminal: quotes in a name must not end the text there
+        const codeName = JSON.stringify(m.name);
+        const shellName = codeName.replace(/'/g, "'\\''");
 
         if (isEmbed) {
             document.getElementById('codeCurl').textContent =
@@ -565,7 +565,7 @@
   -H "Authorization: Bearer YOUR_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{
-    "model": "${m.name}",
+    "model": ${shellName},
     "input": "Your text to embed"
   }'`;
             document.getElementById('codePython').textContent =
@@ -577,7 +577,7 @@ client = OpenAI(
 )
 
 response = client.embeddings.create(
-    model="${m.name}",
+    model=${codeName},
     input="Your text to embed"
 )
 print(response.data[0].embedding[:5])`;
@@ -587,7 +587,7 @@ print(response.data[0].embedding[:5])`;
   -H "Authorization: Bearer YOUR_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{
-    "model": "${m.name}",
+    "model": ${shellName},
     "messages": [
       {"role": "user", "content": "Hello!"}
     ]
@@ -601,7 +601,7 @@ client = OpenAI(
 )
 
 response = client.chat.completions.create(
-    model="${m.name}",
+    model=${codeName},
     messages=[
         {"role": "user", "content": "Hello!"}
     ]

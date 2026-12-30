@@ -558,7 +558,7 @@ if (hideRevokedUser) {
 (function() {
     var sel = document.getElementById('userTtsVoice');
     if (!sel) return;
-    var current = '{{ user_tts_voice }}';
+    var current = {{ (user_tts_voice or '')|tojson }};
     function friendlyName(id) {
         // "af_heart" -> "Heart", "am_michael" -> "Michael"
         var parts = id.split('_');

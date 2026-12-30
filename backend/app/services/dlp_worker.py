@@ -18,6 +18,7 @@
 """Background DLP worker: async queue consumer for post-hoc scanning."""
 
 import asyncio
+import html
 import random
 import re
 import time
@@ -687,7 +688,7 @@ async def _maybe_send_email(db, alert, scan_result) -> None:
         body_html = (
             f"<p><strong>DLP Alert: {severity.upper()}</strong></p>"
             f"<p>Scanner: {scan_result.scanner}<br>"
-            f"Categories: {categories}<br>"
+            f"Categories: {html.escape(categories)}<br>"
             f"Findings: {len(scan_result.findings)}<br>"
             f"Request ID: {alert.request_id if alert.request_id else 'n/a'}<br>"
             f"Scan latency: {scan_result.scan_latency_ms}ms</p>"

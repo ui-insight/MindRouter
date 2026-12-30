@@ -15,12 +15,20 @@
 """Client for the GPU sidecar agent running on inference nodes."""
 
 import asyncio
-import json
-from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, Optional
 
 import httpx
 
+from backend.app.core.server_answers import (
+    MAX_LOGGED_CHARS,
+    BadAnswer,
+    error_text,
+    fetch,
+    number,
+    server_client,
+    text,
+    whole_number,
+)
 from backend.app.core.telemetry.models import (
     GPUDeviceSnapshot,
     ServerPowerSnapshot,
@@ -30,38 +38,8 @@ from backend.app.logging_config import get_logger
 
 logger = get_logger(__name__)
 
-# A sidecar runs on another machine, so its answer is untrusted input: one
-# broken or taken-over node must not fill the gateway's memory, hold up the
-# poll of the others without end, or put impossible values into the database.
 MAX_ANSWER_BYTES = 1024 * 1024  # of body; a server with 8 GPUs sends about 6 KB
 MAX_GPUS = 64  # per node; also the highest index + 1, so it bounds the rows
-MAX_LOGGED_CHARS = 200
-
-
-class BadSidecarAnswer(Exception):
-    """The sidecar answered, but not with something MindRouter can use."""
-
-
-def _text(value: Any, max_length: int) -> Optional[str]:
-    """A string without control and invisible characters, cut to the length of
-    its column. It can still contain HTML: pages must escape it."""
-    if not isinstance(value, str):
-        return None
-    cleaned = "".join(c for c in value if c.isprintable()).strip()
-    return cleaned[:max_length] or None
-
-
-def _number(value: Any, low: float, high: float) -> Optional[float]:
-    """A number between low and high, or None: a missing value is shown as
-    missing, a wrong one would count in averages and in routing."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return value if low <= value <= high else None  # also refuses NaN
-
-
-def _whole_number(value: Any, low: int, high: int) -> Optional[int]:
-    number = _number(value, low, high)
-    return None if number is None else round(number)
 
 
 class SidecarClient:
@@ -82,16 +60,10 @@ class SidecarClient:
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client."""
         if self._client is None or self._client.is_closed:
-            # Not compressed, so the size limit counts what is really read.
-            headers = {"Accept-Encoding": "identity"}
-            if self.sidecar_key:
-                headers["X-Sidecar-Key"] = self.sidecar_key
-            self._client = httpx.AsyncClient(
+            self._client = server_client(
+                {"X-Sidecar-Key": self.sidecar_key} if self.sidecar_key else None,
                 base_url=self.base_url,
                 timeout=self.timeout,
-                headers=headers,
-                # Takes no cookies: they would pile up as long as the client lives.
-                cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
             )
         return self._client
 
@@ -99,20 +71,6 @@ class SidecarClient:
         """Close the HTTP client."""
         if self._client and not self._client.is_closed:
             await self._client.aclose()
-
-    async def _fetch(self, path: str) -> tuple[int, bytes]:
-        """GET a path: the status and at most MAX_ANSWER_BYTES of body."""
-        client = await self._get_client()
-        async with client.stream("GET", path) as response:
-            encoding = response.headers.get("Content-Encoding", "identity")
-            if encoding.lower() != "identity":
-                raise BadSidecarAnswer("compressed, although not asked for")
-            body = bytearray()
-            async for chunk in response.aiter_raw():
-                body += chunk
-                if len(body) > MAX_ANSWER_BYTES:
-                    raise BadSidecarAnswer(f"larger than {MAX_ANSWER_BYTES} bytes")
-            return response.status_code, bytes(body)
 
     async def get_gpu_info(self, attempts: int = 2) -> Optional[SidecarResponse]:
         """
@@ -139,28 +97,23 @@ class SidecarClient:
             if attempt:
                 await asyncio.sleep(0.5 * attempt)
             try:
-                async with asyncio.timeout(self.timeout):
-                    status, body = await self._fetch("/gpu-info")
+                client = await self._get_client()
+                answer = await fetch(
+                    client, "GET", "/gpu-info", timeout=self.timeout, max_bytes=MAX_ANSWER_BYTES
+                )
 
-                if status != 200:
+                if answer.status_code != 200:
                     logger.warning(
                         "sidecar_bad_status",
                         url=self.base_url,
-                        status=status,
-                        body=_text(
-                            body[: 4 * MAX_LOGGED_CHARS].decode("utf-8", "replace"),
-                            MAX_LOGGED_CHARS,
-                        ),
+                        status=answer.status_code,
+                        body=text(answer.text()[: 4 * MAX_LOGGED_CHARS], MAX_LOGGED_CHARS),
                     )
                     return None
 
-                try:
-                    data = json.loads(body)
-                except (ValueError, RecursionError) as e:
-                    raise BadSidecarAnswer("not JSON") from e
-                return self._parse_response(data)
+                return self._parse_response(answer.json_object())
 
-            except BadSidecarAnswer as e:
+            except BadAnswer as e:
                 logger.warning(
                     "sidecar_bad_answer", url=self.base_url, error=str(e)
                 )
@@ -173,23 +126,20 @@ class SidecarClient:
                 logger.warning(
                     "sidecar_error",
                     url=self.base_url,
-                    # A protocol error can quote what the server sent.
-                    error=_text(str(e), MAX_LOGGED_CHARS),
+                    error=error_text(e),
                     attempt=attempt + 1,
                 )
         return None
 
-    def _parse_response(self, data: Any) -> SidecarResponse:
+    def _parse_response(self, data: dict) -> SidecarResponse:
         """Check a raw sidecar answer and turn it into a SidecarResponse.
 
         A single wrong value becomes None, as if the GPU did not report it.
-        Raises BadSidecarAnswer when the answer as a whole has the wrong form.
+        Raises BadAnswer when the answer as a whole has the wrong form.
         """
-        if not isinstance(data, dict):
-            raise BadSidecarAnswer("not a JSON object")
         raw_gpus = data.get("gpus") or []
         if not isinstance(raw_gpus, list):
-            raise BadSidecarAnswer("gpus is not a list")
+            raise BadAnswer("gpus is not a list")
 
         gpus: dict[int, GPUDeviceSnapshot] = {}
         skipped = 0
@@ -209,12 +159,12 @@ class SidecarClient:
             )
 
         return SidecarResponse(
-            hostname=_text(data.get("hostname"), 255),
-            driver_version=_text(data.get("driver_version"), 50),
-            cuda_version=_text(data.get("cuda_version"), 20),
-            gpu_count=_whole_number(data.get("gpu_count"), 0, MAX_GPUS) or 0,
+            hostname=text(data.get("hostname"), 255),
+            driver_version=text(data.get("driver_version"), 50),
+            cuda_version=text(data.get("cuda_version"), 20),
+            gpu_count=whole_number(data.get("gpu_count"), 0, MAX_GPUS) or 0,
             gpus=list(gpus.values()),
-            sidecar_version=_text(data.get("sidecar_version"), 50),
+            sidecar_version=text(data.get("sidecar_version"), 50),
             server_power=_server_power(data.get("server_power")),
         )
 
@@ -232,23 +182,23 @@ def _gpu(index: int, raw: dict) -> GPUDeviceSnapshot:
     keep out what cannot be a measurement."""
     return GPUDeviceSnapshot(
         index=index,
-        name=_text(raw.get("name"), 200),
-        uuid=_text(raw.get("uuid"), 100),
-        pci_bus_id=_text(raw.get("pci_bus_id"), 50),
-        compute_capability=_text(raw.get("compute_capability"), 10),
-        memory_total_gb=_number(raw.get("memory_total_gb"), 0, 100_000),
-        memory_used_gb=_number(raw.get("memory_used_gb"), 0, 100_000),
-        memory_free_gb=_number(raw.get("memory_free_gb"), 0, 100_000),
-        utilization_gpu=_number(raw.get("utilization_gpu"), 0, 100),
-        utilization_memory=_number(raw.get("utilization_memory"), 0, 100),
-        temperature_gpu=_number(raw.get("temperature_gpu"), -100, 300),
-        temperature_memory=_number(raw.get("temperature_memory"), -100, 300),
-        power_draw_watts=_number(raw.get("power_draw_watts"), 0, 100_000),
-        power_limit_watts=_number(raw.get("power_limit_watts"), 0, 100_000),
+        name=text(raw.get("name"), 200),
+        uuid=text(raw.get("uuid"), 100),
+        pci_bus_id=text(raw.get("pci_bus_id"), 50),
+        compute_capability=text(raw.get("compute_capability"), 10),
+        memory_total_gb=number(raw.get("memory_total_gb"), 0, 100_000),
+        memory_used_gb=number(raw.get("memory_used_gb"), 0, 100_000),
+        memory_free_gb=number(raw.get("memory_free_gb"), 0, 100_000),
+        utilization_gpu=number(raw.get("utilization_gpu"), 0, 100),
+        utilization_memory=number(raw.get("utilization_memory"), 0, 100),
+        temperature_gpu=number(raw.get("temperature_gpu"), -100, 300),
+        temperature_memory=number(raw.get("temperature_memory"), -100, 300),
+        power_draw_watts=number(raw.get("power_draw_watts"), 0, 100_000),
+        power_limit_watts=number(raw.get("power_limit_watts"), 0, 100_000),
         # NVIDIA documents that this one can exceed 100 %.
-        fan_speed_percent=_number(raw.get("fan_speed_percent"), 0, 1_000),
-        clock_sm_mhz=_whole_number(raw.get("clock_sm_mhz"), 0, 100_000),
-        clock_memory_mhz=_whole_number(raw.get("clock_memory_mhz"), 0, 100_000),
+        fan_speed_percent=number(raw.get("fan_speed_percent"), 0, 1_000),
+        clock_sm_mhz=whole_number(raw.get("clock_sm_mhz"), 0, 100_000),
+        clock_memory_mhz=whole_number(raw.get("clock_memory_mhz"), 0, 100_000),
     )
 
 
@@ -257,10 +207,10 @@ def _server_power(raw: Any) -> Optional[ServerPowerSnapshot]:
     if not isinstance(raw, dict) or not raw:
         return None
     if raw.get("error"):
-        return ServerPowerSnapshot(error=_text(str(raw["error"]), MAX_LOGGED_CHARS))
+        return ServerPowerSnapshot(error=text(str(raw["error"]), MAX_LOGGED_CHARS))
     return ServerPowerSnapshot(
-        instantaneous_watts=_whole_number(raw.get("instantaneous_watts"), 0, 1_000_000),
-        minimum_watts=_whole_number(raw.get("minimum_watts"), 0, 1_000_000),
-        maximum_watts=_whole_number(raw.get("maximum_watts"), 0, 1_000_000),
-        average_watts=_whole_number(raw.get("average_watts"), 0, 1_000_000),
+        instantaneous_watts=whole_number(raw.get("instantaneous_watts"), 0, 1_000_000),
+        minimum_watts=whole_number(raw.get("minimum_watts"), 0, 1_000_000),
+        maximum_watts=whole_number(raw.get("maximum_watts"), 0, 1_000_000),
+        average_watts=whole_number(raw.get("average_watts"), 0, 1_000_000),
     )

@@ -267,7 +267,7 @@ class TestWhoReadsTheUrls:
 
     def test_voices_endpoint_uses_the_resolver(self):
         src = (self._APP / "dashboard" / "routes.py").read_text()
-        i = src.index("/v1/audio/voices")
+        i = src.index("await _voices_of_server(")
         window = src[max(0, i - 1500):i]
         assert "resolve_voice_backend" in window, (
             "the voices lookup should ask a registered backend before the config URL"

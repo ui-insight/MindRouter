@@ -147,7 +147,8 @@
                                                 <i class="bi bi-pencil"></i>
                                             </button>
                                             <form method="POST" action="/admin/models/delete-alias" class="d-inline"
-                                                  onsubmit="return confirm('Delete alias {{ alias.alias_name }}?')">
+                                                  data-name="{{ alias.alias_name }}"
+                                                  onsubmit="return confirm('Delete alias ' + this.dataset.name + '?')">
                                                 <input type="hidden" name="alias_id" value="{{ alias.id }}">
                                                 <button class="btn btn-sm btn-outline-danger"><i class="bi bi-trash"></i></button>
                                             </form>
@@ -580,7 +581,8 @@
                                                         {% if not is_read_only %}
                                                         {% if m.backend and m.backend.engine.value == 'ollama' and m.backend.node and m.backend.node.sidecar_url %}
                                                         <button class="btn btn-sm btn-outline-danger" title="Delete model from this backend"
-                                                                onclick="event.stopPropagation(); deleteModel({{ m.backend.id }}, '{{ model_name|e }}')">
+                                                                data-model="{{ model_name }}"
+                                                                onclick="event.stopPropagation(); deleteModel({{ m.backend.id }}, this.dataset.model)">
                                                             <i class="bi bi-trash"></i>
                                                         </button>
                                                         {% endif %}
@@ -832,7 +834,7 @@ function startPull() {
         resultEl.insertAdjacentHTML('beforeend',
             '<div id="' + cardId + '" class="border rounded p-2 mb-2">' +
             '<div class="d-flex justify-content-between align-items-center mb-1">' +
-            '<strong>' + label + '</strong>' +
+            '<strong>' + escapeHtml(label) + '</strong>' +
             '<span class="badge bg-info pull-status">starting...</span>' +
             '</div>' +
             '<div class="progress" style="height:20px;">' +
@@ -947,6 +949,12 @@ function _showOpModal(title) {
     return modal;
 }
 
+// Model names and error texts come from the model servers: never put them
+// into HTML without this.
+function escapeHtml(text) {
+    return String(text ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'})[c]);
+}
+
 function _opDone(html, isError) {
     document.getElementById('ollamaOpSpinner').classList.add('d-none');
     document.getElementById('ollamaOpProgress').classList.add('d-none');
@@ -1034,16 +1042,16 @@ function startRepullAll() {
         var allCardIds = {};  // keyed by "nodeKey:model"
         nodeQueues.forEach(function(nq) {
             resultEl.insertAdjacentHTML('beforeend',
-                '<h6 class="mt-3 mb-2"><i class="bi bi-hdd-rack"></i> ' + nq.nodeName +
-                ' <small class="text-muted">via ' + nq.backendName + '</small></h6>');
+                '<h6 class="mt-3 mb-2"><i class="bi bi-hdd-rack"></i> ' + escapeHtml(nq.nodeName) +
+                ' <small class="text-muted">via ' + escapeHtml(nq.backendName) + '</small></h6>');
             nq.models.forEach(function(model) {
                 var cardId = 'repull-' + nq.backendId + '-' + model.replace(/[^a-zA-Z0-9]/g, '_');
                 allCardIds[nq.nodeName + ':' + model] = cardId;
                 resultEl.insertAdjacentHTML('beforeend',
                     '<div id="' + cardId + '" class="border rounded p-2 mb-2"' +
-                    ' data-backend-id="' + nq.backendId + '" data-model="' + model + '">' +
+                    ' data-backend-id="' + nq.backendId + '" data-model="' + escapeHtml(model) + '">' +
                     '<div class="d-flex justify-content-between align-items-center mb-1">' +
-                    '<span><strong>' + model + '</strong></span>' +
+                    '<span><strong>' + escapeHtml(model) + '</strong></span>' +
                     '<span class="badge bg-secondary pull-status">queued</span>' +
                     '</div>' +
                     '<div class="progress" style="height:16px;">' +
@@ -1065,7 +1073,7 @@ function startRepullAll() {
         });
     })
     .catch(function(err) {
-        _opDone('<i class="bi bi-x-circle"></i> Failed to fetch backend info: ' + err.toString(), true);
+        _opDone('<i class="bi bi-x-circle"></i> Failed to fetch backend info: ' + escapeHtml(err), true);
         document.getElementById('repullAllBtn').disabled = false;
     });
 }
@@ -1339,10 +1347,10 @@ function deleteModel(backendId, modelName) {
         return r.json().then(function(d) { throw new Error(d.detail || 'Delete failed'); });
     })
     .then(function() {
-        _opDone('<i class="bi bi-check-circle"></i> Successfully deleted <strong>' + modelName + '</strong> from backend #' + backendId + '.', false);
+        _opDone('<i class="bi bi-check-circle"></i> Successfully deleted <strong>' + escapeHtml(modelName) + '</strong> from backend #' + backendId + '.', false);
     })
     .catch(function(err) {
-        _opDone('<i class="bi bi-x-circle"></i> Delete failed: ' + err.message, true);
+        _opDone('<i class="bi bi-x-circle"></i> Delete failed: ' + escapeHtml(err.message), true);
     });
 }
 </script>

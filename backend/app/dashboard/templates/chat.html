@@ -949,7 +949,7 @@
 {% block extra_js %}
 <script src="https://cdn.jsdelivr.net/npm/marked@12.0.0/marked.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/highlight.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/dompurify@3.0.8/dist/purify.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dompurify@3.5.2/dist/purify.min.js" integrity="sha384-Zde7GXYEqivtf6MDEdlJYlSvFw8HvMuFNe97MxA/ZaALvsMNSB/+vUheqcIZyTlL" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"></script>
 <script>
@@ -1398,11 +1398,21 @@ document.addEventListener('mr-theme-changed', function(e) {
         return div;
     }
 
+    // What an answer may contain beyond DOMPurify's own rules: no styles and no
+    // forms (an answer could cover the page or ask for a password), and no ids or
+    // data attributes that this page's own scripts would find.
+    const ANSWER_HTML = {
+        FORBID_TAGS: ['style', 'form'],
+        FORBID_ATTR: ['style'],
+        ALLOW_DATA_ATTR: false,
+        SANITIZE_NAMED_PROPS: true,
+    };
+
     function renderContent(role, content) {
         if (role === 'user') return escapeHtml(content || '').replace(/\n/g, '<br>');
         const protected_ = protectMath(content || '');
         const html = marked.parse(protected_);
-        return DOMPurify.sanitize(html);
+        return DOMPurify.sanitize(html, ANSWER_HTML);
         // Note: %%MATH%% tokens remain in the HTML — they are restored
         // in the DOM (via restoreMathInDom) after innerHTML is set.
     }
@@ -1502,7 +1512,7 @@ document.addEventListener('mr-theme-changed', function(e) {
         if (!_streamRenderedEl) return;
         const protected_ = protectMath(_streamFullContent || '');
         const html = marked.parse(protected_);
-        _streamRenderedEl.innerHTML = DOMPurify.sanitize(html);
+        _streamRenderedEl.innerHTML = DOMPurify.sanitize(html, ANSWER_HTML);
         restoreMathInDom(_streamRenderedEl);
         renderMath(_streamRenderedEl);
         if (_streamTailEl) {
@@ -1794,7 +1804,7 @@ document.addEventListener('mr-theme-changed', function(e) {
     function escapeHtml(text) {
         const div = document.createElement('div');
         div.textContent = text;
-        return div.innerHTML;
+        return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');  // also used in attributes
     }
 
     // ---------------------------------------------------------------

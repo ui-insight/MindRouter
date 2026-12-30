@@ -29,6 +29,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
+from jinja2.utils import htmlsafe_json_dumps
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -51,6 +52,7 @@ from backend.app.core.rpm_limits import (
     parse_rpm_field,
     reset_rpm_settings_cache,
 )
+from backend.app.core.server_answers import MAX_MODELS, fetch, model_name, server_client
 from backend.app.db import crud, chat_crud
 from backend.app.db.models import (
     ENGINE_LABELS, ApiKeyStatus, BackendEngine, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole,
@@ -471,10 +473,10 @@ async def models_catalog(
                 md["family"] = model.family
             if model.description and not md["description"]:
                 md["description"] = model.description
-            if model.model_url and not md["model_url"]:
-                md["model_url"] = model.model_url
-            if model.huggingface_url and not md["huggingface_url"]:
-                md["huggingface_url"] = model.huggingface_url
+            if not md["model_url"]:
+                md["model_url"] = branding_service.safe_link(model.model_url)
+            if not md["huggingface_url"]:
+                md["huggingface_url"] = branding_service.safe_link(model.huggingface_url)
             if model.modality and not md["modality"]:
                 md["modality"] = model.modality.value
             if model.model_format and not md["model_format"]:
@@ -566,8 +568,8 @@ async def models_catalog(
         {
             "request": request,
             "user": user,
-            "models_json": json.dumps(models_list),
-            "token_totals_json": json.dumps(token_totals),
+            "models_json": htmlsafe_json_dumps(models_list),
+            "token_totals_json": htmlsafe_json_dumps(token_totals),
         },
     )
 
@@ -970,6 +972,22 @@ async def user_dashboard(
     )
 
 
+async def _voices_of_server(url: str, api_key: Optional[str]) -> list[str]:
+    """The names of the voices that a speech server offers."""
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    async with server_client() as client:
+        answer = await fetch(client, "GET", f"{url}/v1/audio/voices", headers=headers, timeout=3.0)
+    if answer.status_code != 200:
+        return []
+    # Kokoro returns {"voices": [{"id": "af_heart", ...}, ...]}, others plain names
+    listed = answer.json_object().get("voices")
+    names = [
+        model_name((v.get("id") or v.get("name")) if isinstance(v, dict) else v)
+        for v in (listed[:MAX_MODELS] if isinstance(listed, list) else [])
+    ]
+    return [name for name in names if name]
+
+
 @dashboard_router.get("/api/tts-voices")
 async def api_tts_voices(
     request: Request,
@@ -1016,25 +1034,9 @@ async def api_tts_voices(
     tts_target = await resolve_voice_backend(db, "tts")
     if tts_target is not None:
         try:
-            import httpx
-            headers = {}
-            if tts_target.api_key:
-                headers["Authorization"] = f"Bearer {tts_target.api_key}"
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                resp = await client.get(
-                    f"{tts_target.url}/v1/audio/voices", headers=headers
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                # Kokoro returns {"voices": [{"id": "af_heart", ...}, ...]}
-                voices_raw = data.get("voices", [])
-                if voices_raw and isinstance(voices_raw[0], dict):
-                    voices = [v.get("id") or v.get("name", "") for v in voices_raw]
-                else:
-                    voices = [str(v) for v in voices_raw]
-                voices = [v for v in voices if v]
-                if voices:
-                    source = "upstream"
+            voices = await _voices_of_server(tts_target.url, tts_target.api_key)
+            if voices:
+                source = "upstream"
         except Exception:
             pass
 
@@ -2430,8 +2432,8 @@ async def update_model_metadata(
         "parent_model_override": _str_or_none(parent_model),
         # Direct fields (admin-only)
         "description": _str_or_none(description),
-        "model_url": _str_or_none(model_url),
-        "huggingface_url": _str_or_none(huggingface_url),
+        "model_url": branding_service.safe_link(model_url),
+        "huggingface_url": branding_service.safe_link(huggingface_url),
     }
 
     # Capabilities: comma-separated -> JSON array, or None to clear
@@ -7001,11 +7003,14 @@ async def branding_asset(filename: str):
     if not branding_service.asset_path(filename):
         raise HTTPException(status_code=404, detail="Not found")
     safe_path = os.path.join(branding_service.storage_dir(), os.path.basename(filename))
-    return FileResponse(
-        safe_path,
-        media_type=branding_service.content_type_for(filename),
-        headers={"Cache-Control": "public, max-age=31536000, immutable"},
-    )
+    headers = {"Cache-Control": "public, max-age=31536000, immutable"}
+    media_type = branding_service.content_type_for(filename)
+    if media_type == "image/svg+xml":
+        # An SVG can contain a script, which would run if somebody opened the
+        # file itself. As a download it cannot; <img> still shows it.
+        headers["Content-Disposition"] = "attachment"
+        headers["X-Content-Type-Options"] = "nosniff"
+    return FileResponse(safe_path, media_type=media_type, headers=headers)
 
 
 @dashboard_router.get("/admin/branding", response_class=HTMLResponse)
