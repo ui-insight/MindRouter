@@ -442,7 +442,7 @@ def _make_service(inf, env, proxy):
     svc._create_request_record = AsyncMock(return_value=env.db_request)
     job = SimpleNamespace(
         request_id=None, model="test-model",
-        estimated_prompt_tokens=11, assigned_backend_id=None,
+        estimated_prompt_tokens=700, assigned_backend_id=None,
     )
     scheduler = MagicMock()
     scheduler.create_job_from_chat_request = MagicMock(return_value=job)
@@ -501,10 +501,11 @@ _OPENAI_CHUNKS = [
     },
 ]
 
-# usage None → prompt = job.estimated_prompt_tokens (11) + estimate_tokens (4)
+# The counts of the last line, 12 + 3. An estimate would be 700 + 4.
 _OLLAMA_CHUNKS = [
     {"message": {"content": "Hello"}, "done": False},
-    {"message": {"content": " world"}, "done": True, "done_reason": "stop"},
+    {"message": {"content": " world"}, "done": True, "done_reason": "stop",
+     "prompt_eval_count": 12, "eval_count": 3},
 ]
 
 _TEARDOWN_OPS = {"commit": ["commit", "close"], "rollback": ["rollback", "close"]}
@@ -987,7 +988,7 @@ async def _complete_streaming_db(inf, env):
     svc, _job = _make_service(inf, env, proxy=None)
     await svc._do_complete_streaming_db(
         inf._RequestIds(REQUEST_ID, USER_ID, API_KEY_ID), BACKEND_ID,
-        "hello", 2, 12, 3, 15, finish_reason="stop",
+        "hello", 2, 12, 3, 15, finish_reason="stop", tokens_estimated=False,
     )
     return svc
 

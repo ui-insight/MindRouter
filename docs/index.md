@@ -728,6 +728,8 @@ curl -X POST http://localhost:8000/api/generate \
   -d '{"model": "llama3.2", "prompt": "Why is the sky blue?"}'
 ```
 
+> **Token counts:** `prompt_eval_count` and `eval_count` in the answer, or in the last line of a streamed one, are the model server's own counts. The same numbers are recorded for the request and charged against your token budget.
+
 > **Ollama `/api/generate` system prompt:** When a `system` field is provided in an Ollama `/api/generate` request, it is prepended to the `prompt` field (separated by a blank line) before translation to canonical format. This differs from `/api/chat`, where system messages are preserved as separate message objects.
 
 ### Anthropic-Compatible Endpoint
@@ -2583,9 +2585,9 @@ This section documents internal behaviors useful for operators and developers.
 
 ### Inflight Token Estimation
 
-During streaming responses, tokens are estimated at **1 token per 4 characters** for real-time quota and throughput tracking. Estimates are flushed to Redis every 10 chunks. When the response completes, estimated counts are replaced by accurate backend-reported token counts.
+While a response is streamed, its tokens are estimated at **1 token per 4 characters**, only for the live throughput display. When the response completes, the request is recorded, and charged against the quota, with the token counts the backend reports. They include reasoning and tool calls.
 
-> **Token count fallback:** If a backend returns zero for both prompt and completion token counts, MindRouter falls back to the job's pre-estimated token counts (based on tiktoken encoding of the input).
+> **Without reported counts:** A completed request on `/api/chat` or `/api/generate` is recorded with 0 tokens, never with an estimate, and `ollama_answer_without_token_counts` is logged. (Before 2.9.145 these two addresses always recorded an estimate, although Ollama and vLLM both report the counts.) On the other chat addresses, a request without counts is recorded with an estimate and marked so (`requests.tokens_estimated`): 1 token per 4 characters of input, and the same for a streamed answer; for an answer that is not streamed, the request's length limit, or 1000. Work that is not counted in tokens, such as images and speech, is charged at its configured rate.
 
 ### Redis Token Counter Sync
 

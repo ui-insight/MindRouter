@@ -927,6 +927,7 @@ curl -L "http://localhost:8000/v1/meshes/$MESH/content?variant=preview" -H "Auth
   -H "Authorization: Bearer mr2_your-api-key" \
   -H "Content-Type: application/json" \
   -d '{"model": "llama3.2", "prompt": "Why is the sky blue?"}'</code></pre>
+                <p>On <code>/api/chat</code> and <code>/api/generate</code>, <code>prompt_eval_count</code> and <code>eval_count</code> in the answer, or in the last line of a streamed one, are the model server's own token counts. The same numbers are recorded for the request and charged against your token budget.</p>
 
                 <h3>Anthropic-Compatible Endpoint</h3>
                 <p>This endpoint accepts and returns data in the Anthropic Messages API format. Anthropic SDK clients (Python, TypeScript) can be pointed at MindRouter by setting <code>base_url</code>.</p>
