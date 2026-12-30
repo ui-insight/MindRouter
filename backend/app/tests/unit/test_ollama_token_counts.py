@@ -12,6 +12,7 @@ of the model server, never with an estimate (2.9.145).
 The counts were in the answer all along, but not where the record looked for
 them. A whole answer was charged with the length limit of the request, or 1000
 tokens, and a streamed one by its visible characters, without its reasoning.
+For the same cause the text of a whole answer was missing in the audit log.
 
 Requests over HTTP to the real addresses. The model servers are faked at the
 HTTP level. The real code reads the counts and writes the record; login,
@@ -49,7 +50,7 @@ def world(monkeypatch):
     monkeypatch.setattr(get_settings(), "secret_key", "k3" * 24)  # importing main starts the app
     from backend.app.main import app
 
-    w = NS(engine=OLLAMA, answer=None, records=[], warnings=[], live=[], failed=[], last_resort=False)
+    w = NS(engine=OLLAMA, answer=None, records=[], warnings=[], live=[], failed=[], stored=[], last_resort=False)
     record = {}
 
     async def completed(_db, _id, *, prompt_tokens, completion_tokens, tokens_estimated, backend_id):
@@ -67,6 +68,9 @@ def world(monkeypatch):
 
     async def failed(_db, _id, **kw):
         w.failed.append(kw["error_message"])
+
+    async def stored(_db, _id, *, content, finish_reason, chunk_count=0):
+        w.stored.append((content, finish_reason))
 
     @asynccontextmanager
     async def a_session():
@@ -91,7 +95,7 @@ def world(monkeypatch):
         create_request=AsyncMock(return_value=NS(
             id=1, request_uuid="req-1", user_id=1, api_key_id=1, is_streaming=False)),
         update_request_completed=completed, update_quota_usage=quota, update_request_failed=failed,
-        create_response=AsyncMock(), incr_quota_redis=AsyncMock(), mark_model_loaded=AsyncMock(),
+        create_response=stored, incr_quota_redis=AsyncMock(), mark_model_loaded=AsyncMock(),
     ).items():
         monkeypatch.setattr(crud, name, value)
     for name in ("apply_reasoning_history_policy", "apply_reasoning_policy", "apply_sampling_policy"):
@@ -208,9 +212,10 @@ async def test_one_count_alone_is_enough(world, stream, counts, prompt, answer):
 
 
 @whole_and_streamed
-@pytest.mark.parametrize("bad", ["12", -3, 2**31, 1e300, True, None, [5], {"n": 5}])
+@pytest.mark.parametrize("bad", ["12", -3, 2**31 - 1, 1e300, True, None, [5], {"n": 5}])
 async def test_an_impossible_count_is_not_recorded(world, stream, bad):
-    """It must not reach the database either, where it would lose the whole record."""
+    """Neither it nor the sum may be too large for the database, which would
+    then refuse the whole record. 2**31 - 1 is the largest number it takes."""
     counts = {"prompt_eval_count": bad, "eval_count": 34}
     record, _ = await world.ask("/api/chat", OLLAMA, _answer(OLLAMA, counts, stream), stream)
     assert (record["prompt"], record["answer"], record["estimated"]) == (0, 34, False)
@@ -227,16 +232,48 @@ async def test_reasoning_and_tool_calls_are_counted(world, stream):
     assert (record["answer"], record["quota"]) == (5000, 5012)
 
 
-@every_way
 @whole_and_streamed
-async def test_loading_a_model_costs_nothing(world, path, stream):
-    """An empty request only loads the model. It was charged like a long answer."""
-    answer = {"model": "m", "message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "load"}
-    record, _ = await world.ask(path, OLLAMA, json.dumps(answer) + "\n" if stream else answer, stream)
-    assert record["quota"] == 0
+@pytest.mark.parametrize("reason", ["load", "unload"])
+async def test_loading_a_model_costs_nothing(world, stream, reason):
+    """A request without messages only loads or unloads the model. It was charged like a long
+    answer. That it has no counts is normal, so there is no warning."""
+    answer = {"model": "m", "message": {"role": "assistant", "content": ""}, "done": True, "done_reason": reason}
+    record, _ = await world.ask("/api/chat", OLLAMA, json.dumps(answer) + "\n" if stream else answer, stream)
+    assert record["quota"] == 0 and not world.warnings
 
 
-async def test_a_blocked_answer_gives_its_place_back_with_the_real_counts(world, monkeypatch):
+@every_way
+async def test_what_comes_after_the_last_line_does_not_matter(world, path):
+    """The answer is complete then, and the client has it."""
+    answer = _stream(OLLAMA, COUNTS) + json.dumps({"error": "shutting down"}) + "\n"
+    record, r = await world.ask(path, OLLAMA, answer, stream=True)
+    assert record == REAL and _last(r)["done"] is True
+
+
+@whole_and_streamed
+async def test_an_empty_usage_field_is_like_none(world, stream):
+    answer = _answer(VLLM, COUNTS, stream)
+    answer = answer.replace(json.dumps(_usage(COUNTS)), "null") if stream else {**answer, "usage": None}
+    record, _ = await world.ask("/api/chat", VLLM, answer, stream)
+    assert record["quota"] == 0 and len(world.warnings) == 1
+
+
+@pytest.mark.parametrize("tokens, cost", [(46, 46), (0, 0), (None, GUESSED_PROMPT + GUESSED_ANSWER)])
+async def test_fair_sharing_takes_0_as_0(tokens, cost):
+    """The real one: only an unknown count is replaced by the size of the request."""
+    from backend.app.core.scheduler.fairshare import FairShareManager
+    from backend.app.core.scheduler.queue import Job, JobModality
+
+    manager = FairShareManager()
+    user = await manager.register_user(1)
+    job = Job(request_id="r", user_id=1, api_key_id=1, model="m", modality=JobModality.CHAT,
+              estimated_prompt_tokens=GUESSED_PROMPT, estimated_completion_tokens=GUESSED_ANSWER)
+    await manager.on_job_completed(job, tokens)
+    assert user.recent_tokens == cost
+
+
+@pytest.mark.parametrize("counts, released", [(COUNTS, 46), ({}, None)])
+async def test_a_blocked_answer_gives_its_place_back_with_the_real_counts(world, monkeypatch, counts, released):
     from backend.app.services import inference
     from backend.app.services.dlp_enforcement import DlpBlockedError
 
@@ -246,9 +283,31 @@ async def test_a_blocked_answer_gives_its_place_back_with_the_real_counts(world,
                         AsyncMock(return_value=NS(block=blocked, redactions=None)))
     with pytest.raises(DlpBlockedError):
         await inference.InferenceService(AsyncMock())._complete_request(
-            NS(id=1, is_streaming=False), 1, _whole(OLLAMA, COUNTS), NS(model="m"),
-            usage=inference._ollama_usage(_whole(OLLAMA, COUNTS)))
-    assert world.records == [{"released": 46}] and world.failed
+            NS(id=1, is_streaming=False), 1, _whole(OLLAMA, counts), NS(model="m"),
+            usage=inference._ollama_usage(_whole(OLLAMA, counts)))
+    assert world.records == [{"released": released}] and world.failed
+
+
+# -- the audit log -------------------------------------------------------------
+
+@every_way
+@both_engines
+@whole_and_streamed
+async def test_the_audit_log_has_the_answer(world, path, engine, stream):
+    """Its text and why it ended."""
+    await world.ask(path, engine, _answer(engine, COUNTS, stream), stream)
+    assert world.stored == [("four", "stop")]
+
+
+@pytest.mark.parametrize("setting", ["audit_log_enabled", "audit_log_responses"])
+@every_way
+@whole_and_streamed
+async def test_the_audit_log_keeps_no_text_when_that_is_off(world, monkeypatch, path, stream, setting):
+    from backend.app.settings import get_settings
+
+    monkeypatch.setattr(get_settings(), setting, False)
+    await world.ask(path, OLLAMA, _answer(OLLAMA, COUNTS, stream), stream)
+    assert world.stored == [(None, "stop")]
 
 
 # -- the other addresses, whose records go through the same code --------------
@@ -261,12 +320,13 @@ V1 = "/v1/chat/completions"
 async def test_v1_records_the_real_counts_too(world, engine, stream):
     """They always were the real ones, but a streamed one was marked as an estimate."""
     record, _ = await world.ask(V1, engine, _answer(engine, COUNTS, stream), stream)
-    assert record == REAL
+    assert record == REAL and world.stored == [("four", "stop")]
 
 
+@both_engines
 @pytest.mark.parametrize("stream, answer", [(False, GUESSED_ANSWER), (True, GUESSED_TEXT)])
-async def test_v1_still_estimates_what_is_not_reported_and_says_so(world, stream, answer):
-    record, _ = await world.ask(V1, VLLM, _answer(VLLM, {}, stream), stream)
+async def test_v1_still_estimates_what_is_not_reported_and_says_so(world, engine, stream, answer):
+    record, _ = await world.ask(V1, engine, _answer(engine, {}, stream), stream)
     assert record == {"prompt": GUESSED_PROMPT, "answer": answer, "estimated": True,
                       "quota": GUESSED_PROMPT + answer, "released": GUESSED_PROMPT + answer}
 

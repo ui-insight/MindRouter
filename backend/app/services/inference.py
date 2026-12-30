@@ -577,14 +577,14 @@ def _ollama_usage(answer: Dict[str, Any]) -> UsageInfo:
     last line of a streamed one.
 
     Only what the server counted is recorded, never an estimate. Ollama leaves
-    a count out when it is 0. Without any count the request is recorded with 0
-    tokens, and the log says so.
+    a count out when it is 0, and both when it only loaded or unloaded the model.
+    Any other answer without a count is recorded with 0 tokens too, and logged.
     """
     prompt, completion = (
-        whole_number(answer.get(key), 0, MAX_COLUMN_INT) or 0
+        whole_number(answer.get(key), 0, MAX_COLUMN_INT // 2) or 0  # their sum has a column too
         for key in ("prompt_eval_count", "eval_count")
     )
-    if not prompt and not completion:
+    if not prompt and not completion and answer.get("done_reason") not in ("load", "unload"):
         logger.warning("ollama_answer_without_token_counts", model=answer.get("model"))
     return UsageInfo(prompt_tokens=prompt, completion_tokens=completion, total_tokens=prompt + completion)
 
@@ -3658,7 +3658,7 @@ class InferenceService:
                     })
                 message["tool_calls"] = ollama_tool_calls
 
-        usage = openai_response.get("usage", {})
+        usage = openai_response.get("usage") or {}
         return {
             "model": openai_response.get("model", ""),
             "message": message,
@@ -3730,7 +3730,6 @@ class InferenceService:
             "done_reason": None,
         }
         functions: Dict[int, Dict[str, str]] = {}   # vLLM's tool calls by index
-        finished = False
         async with self._backend_stream(url, payload) as body:
             buffer = ""
             decoder = Utf8StreamDecoder()   # a character split across chunks must not fail the stream
@@ -3782,14 +3781,17 @@ class InferenceService:
                         except json.JSONDecodeError:
                             continue
                         raise_for_stream_error(data)
-                        finished = finished or bool(data.get("done"))
                         yield data
+                        if data.get("done"):
+                            # Complete, with its token counts. Nothing after
+                            # this may turn it into a failed request.
+                            return
 
             # vLLM finished its answer, but the connection closed before [DONE].
             if last["done_reason"]:
                 for end in self._ollama_stream_end(last, list(functions.values())):
                     yield end
-            elif not finished:
+            else:
                 raise incomplete_stream()
 
     def _openai_chunk_to_ollama(
@@ -3869,7 +3871,7 @@ class InferenceService:
             if plan is not None and plan.block is not None:
                 blocked = plan.block
                 await self._scheduler.on_job_completed(
-                    job, backend_id, prompt_tokens + completion_tokens
+                    job, backend_id, (prompt_tokens + completion_tokens) or None
                 )
                 try:
                     await crud.update_request_failed(
@@ -4132,10 +4134,11 @@ class InferenceService:
                 backend_id=backend_id,
             )
 
-            content = None
-            if "choices" in response and response["choices"]:
-                msg = response["choices"][0].get("message", {})
-                content = msg.get("content")
+            # OpenAI's format has the answer in ``choices``. Ollama's has it, and
+            # the reason why it ended, at the top.
+            choice = (response.get("choices") or [{}])[0]
+            message = choice.get("message") or response.get("message") or {}
+            content = message.get("content")
             if not (
                 self._settings.audit_log_enabled
                 and self._settings.audit_log_responses
@@ -4145,7 +4148,7 @@ class InferenceService:
             await crud.create_response(
                 self.db, request_id,
                 content=content,
-                finish_reason=response.get("choices", [{}])[0].get("finish_reason"),
+                finish_reason=choice.get("finish_reason") or response.get("done_reason"),
             )
 
             await crud.update_quota_usage(self.db, user_id, total_tokens)

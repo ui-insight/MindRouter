@@ -190,7 +190,7 @@ class FairShareManager:
     async def on_job_completed(
         self,
         job: Job,
-        tokens_used: int,
+        tokens_used: Optional[int],
     ) -> None:
         """
         Called when a job completes.
@@ -199,7 +199,7 @@ class FairShareManager:
 
         Args:
             job: The completed job
-            tokens_used: Total tokens consumed
+            tokens_used: Total tokens consumed, None when that is not known
         """
         async with self._lock:
             if job.user_id not in self._user_states:
@@ -208,7 +208,7 @@ class FairShareManager:
             state = self._user_states[job.user_id]
 
             # Update deficit (subtract cost)
-            cost = tokens_used or job.get_estimated_cost()
+            cost = job.get_estimated_cost() if tokens_used is None else tokens_used
             state.deficit -= cost
 
             # Ensure deficit doesn't go too negative
