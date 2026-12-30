@@ -220,12 +220,11 @@
                                     <span class="badge bg-secondary">None</span>
                                     {% endif %}
                                 </dd>
-                                {% set https_sidecar = (item.node.sidecar_url or '').lower().startswith('https://') %}
                                 <dt class="col-6">Sidecar key:</dt>
                                 <dd class="col-6">
                                     {% if item.node.sidecar_key %}
                                     <span class="badge bg-success">Configured</span>
-                                    {% elif item.node.server_key and https_sidecar %}
+                                    {% elif item.node.server_key and is_private(item.node.sidecar_url) %}
                                     <span class="badge bg-secondary">Server key</span>
                                     {% else %}
                                     <span class="badge bg-secondary">None</span>
@@ -320,7 +319,7 @@
                         {% endif %}
                         <div class="small mt-2 key-result" role="status"></div>
 
-                        {% if item.node.server_key and item.node.sidecar_key and (item.node.sidecar_url or '').lower().startswith('https://') %}
+                        {% if item.node.server_key and item.node.sidecar_key and is_private(item.node.sidecar_url) %}
                         <p class="small mt-2 mb-0">
                             The sidecar still has a key of its own. To use one key for everything, make its container anew
                             with the server key as <code>SIDECAR_SECRET_KEY</code>, then remove the old one here.
@@ -418,8 +417,8 @@
         if (a.result === 'protected') return line('bg-success', 'Protected', where + 'lets MindRouter in and refuses the same request without a key.' + unsent);
         if (a.result === 'open') return line('bg-warning text-dark', 'No key needed', where + 'also answers MindRouter without a key. It is open to everybody, or lets in MindRouter\'s address: that cannot be seen from here.' + unsent);
         if (a.result === 'refused') return line('bg-danger', 'Refused', where + (a.is_sidecar
-            ? 'does not accept the sidecar key that MindRouter has, or MindRouter has none for it.'
-            : 'does not let MindRouter in. ' + (a.key_sent ? 'It does not accept this key' : 'It asks for a key') + ', or MindRouter\'s address is not in its list: its gate log says which.' + unsent));
+            ? 'does not let MindRouter in. Either the sidecar does not accept the sidecar key that MindRouter has (or MindRouter has none), or the gate in front of it refuses: then its gate log says which.'
+            : 'does not let MindRouter in. ' + (a.key_sent ? 'It does not accept this key' : 'It asks for a key') + ', or MindRouter\'s address is not in its list: its gate log says which.') + unsent);
         return line('bg-secondary', 'No answer', where + 'could not be reached.');
     }
 

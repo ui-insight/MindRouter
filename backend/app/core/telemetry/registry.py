@@ -1080,7 +1080,8 @@ class BackendRegistry:
         else:
             # Both vLLM and diffusion backends expose OpenAI-compatible
             # /v1/models and /health endpoints, so VLLMAdapter works for both.
-            return VLLMAdapter(backend.url, timeout=timeout)
+            own_key = backend.engine in (BackendEngine.VIDEO, BackendEngine.TTS, BackendEngine.STT)
+            return VLLMAdapter(backend.url, timeout=timeout, has_own_key=own_key)
 
     def _sidecar_client(self, node: Node) -> SidecarClient:
         return SidecarClient(

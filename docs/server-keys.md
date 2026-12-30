@@ -70,7 +70,7 @@ map $server_port $mrgate_mode {
 
 Leave the list of addresses empty if you are not sure which address MindRouter calls from. Step 3 shows it.
 
-**If the address in MindRouter starts with `http://`**, MindRouter sends no key there, and the gate can recognise it only by its address. Then enter that address in the list now. To find it, install the gate, press *Check* on Admin -> Nodes and look at the newest lines of the gate log. `key missing` from this address is normal on such a server.
+**If the address in MindRouter starts with `http://`**, MindRouter sends no key there, and the gate can recognise it only by its address. Such a server can use the mode `address`, but not `key` or `both`. Enter MindRouter's address in the list before you go on to step 3. To find it, load the gate as below, press *Check* on Admin -> Nodes and look at the newest lines of the gate log. `key missing` from this address is normal on such a server.
 
 Check the files, and load them only if they are right:
 
@@ -119,7 +119,7 @@ Watch for some days, so that you also see programs that call only now and then.
 
 On Admin -> Nodes, *Check* still says *No key needed* for this server, because nothing is refused yet.
 
-**Services that are only an address in MindRouter's settings** (a scan, decision, extraction, matting or voice server that is not registered as a backend) get the key if exactly one node uses their host name. *Check* and the test before saving do not cover them: look for their port in this log.
+**Services that are only an address in MindRouter's settings** (a scan, decision, extraction, matting or voice server that is not registered as a backend) get the key if exactly one node has a backend or a sidecar with the same host name in its address. The node's field *Hostname* does not count. *Check* and the test before saving do not cover them: look for their port in this log.
 
 ## Step 4: close the ports
 
@@ -139,7 +139,7 @@ Reload nginx after each change (`sudo nginx -t && sudo systemctl reload nginx`) 
 
 Soon after an upgrade of MindRouter, start with `address`. Change to `key` or `both` when the new version has run well for a while: versions before 2.9.146 send no key, so going back would first mean opening every server again.
 
-When all ports are done, change the word after `default` from `unlisted` to `both`. From then on a new port is closed to everybody but MindRouter from the start, even if you forget to list it.
+When all ports are done, change the word after `default` from `unlisted` to `both` (to `address` if MindRouter uses this server over `http://`). From then on a new port is closed to everybody but MindRouter from the start, even if you forget to list it.
 
 ## Step 5: test
 
@@ -169,6 +169,8 @@ These are the right answers. 401 means refused. 200 means let in; it is the answ
 | `key` | 401 / 401 / 200 | 401 / 401 / 200 |
 | `both` | 401 / 401 / 401 | 401 / 401 / 200 |
 
+This test does not work for the sidecar's port (8007). The sidecar asks for its own key as well, and answers 401 every time. Use *Check* there, and the gate log: `"gate":"refuse"` means that the gate refused, `"gate":"pass"` that the sidecar did.
+
 For an Ollama server, also try to delete a model that does not exist. From another machine and without a key the answer must be 401, also in the mode `log`:
 
 ```bash
@@ -196,7 +198,7 @@ sudo grep -rnE 'proxy_set_header|auth_basic|satisfy|access_log|real_ip|return ' 
 |---|---|---|
 | `proxy_set_header` lines in a `server` or `location` block | The gate works, but the model server gets to see the key. | In the same block: `proxy_set_header X-MindRouter-Server-Key "";` |
 | `auth_basic` or `satisfy any` | **The gate does not work there.** Your own rule decides. | At the start of the `server` block: `if ($mrgate_refuse) { return 401; }` |
-| `return` in a `location` | nginx gives that fixed answer to everybody. The model server is not reached. | Nothing, or the same `if` line. |
+| `return` in a `location` | nginx gives that fixed answer to everybody. The model server is not reached. | The same `if` line, if the `location` is `/health` or everything (`/`): *Check* may ask there. Otherwise nothing. |
 | `access_log` | The gate works, but its log does not show these calls. | Next to it: `access_log /var/log/nginx/mindrouter-gate.log mrgate if=$mrgate_log;` |
 | `set_real_ip_from` | nginx believes another machine about who is calling. | See [Another proxy in front](#another-proxy-in-front). |
 
@@ -212,7 +214,7 @@ A port that is not in the list gets the word after `default`:
   sudo grep '"mode":"unlisted"' /var/log/nginx/mindrouter-gate.log | tail -n 5
   ```
 
-- **`both`** (recommended when all ports are listed): the new port is closed from the start. MindRouter gets in; everybody else is refused and written down.
+- **`both`** (recommended when all ports are listed): the new port is closed from the start. MindRouter gets in; everybody else is refused and written down. Over `http://` MindRouter sends no key, so use `address` there instead.
 
 A mode with a typing error works like `both`.
 
@@ -297,7 +299,7 @@ To remove the gate:
 
 **Before you go back to a MindRouter version older than 2.9.146:**
 
-- Set the ports to `address` or `log`. Older versions send no server key, so `key` and `both` would refuse them.
+- Set the ports to `address` or `log`, and also the word after `default` if it is `key` or `both`. Older versions send no server key, so `key` and `both` would refuse them.
 - If the sidecar uses the server key, enter that key as *Sidecar Secret Key* as well. Older versions know only that one.
 
 ## Servers without nginx

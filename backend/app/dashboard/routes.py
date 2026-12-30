@@ -53,6 +53,7 @@ from backend.app.core.rpm_limits import (
     reset_rpm_settings_cache,
 )
 from backend.app.core.server_answers import MAX_MODELS, fetch, model_name, server_client
+from backend.app.core.server_keys import is_private
 from backend.app.db import crud, chat_crud
 from backend.app.db.models import (
     ENGINE_LABELS, ApiKeyStatus, BackendEngine, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole,
@@ -131,6 +132,7 @@ templates.env.globals["version"] = get_settings().app_version
 # through each route. See backend/app/services/branding.py.
 from backend.app.services import branding as branding_service  # noqa: E402
 templates.env.globals["branding"] = branding_service.get_branding
+templates.env.globals["is_private"] = is_private
 templates.env.filters["safe_link"] = branding_service.safe_link
 # base.html gates the Images nav link on image_access(user): the flag is
 # tri-state, so a raw truthiness test hides the link from every inheriting

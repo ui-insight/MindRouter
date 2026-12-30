@@ -280,10 +280,16 @@ async def test_a_list_that_needs_another_key_does_not_make_a_server_refused(monk
         return httpx.Response(401 if request.url.path == "/v1/models" else 200, json={"version": "1.2"})
 
     monkeypatch.setattr(server_keys, "httpx", _Httpx(httpx.MockTransport(server)))
-    adapter = VLLMAdapter("https://gpu-1:8001")
-    found = await adapter.discover_capabilities()
-    assert found.is_healthy and found.models == [] and found.engine_version == "1.2"
-    await adapter.close()
+    registry = registry_mod.BackendRegistry()
+    for engine, own_key in ((BackendEngine.VIDEO, True), (BackendEngine.STT, True), (BackendEngine.TTS, True), (BackendEngine.VLLM, False)):
+        adapter = registry._create_adapter(backend(1, "https://gpu-1:8001", engine=engine))
+        if own_key:
+            found = await adapter.discover_capabilities()
+            assert found.is_healthy and found.models == [] and found.engine_version == "1.2"
+        else:  # not remembered as a server without models: it is asked again
+            with pytest.raises(ServerRefused):
+                await adapter.discover_capabilities()
+        await adapter.close()
 
 
 async def test_a_key_is_really_stored_used_and_removed(monkeypatch, table):
@@ -510,13 +516,24 @@ async def test_check_says_how_every_address_reacts(database, servers):
         return [(a["name"], a["result"], a["key_sent"]) for a in await server_key_check.check(None, database.nodes[0])]
 
     assert await results() == [("model-1", "protected", True), ("model-2", "protected", True), ("sidecar", "protected", True)]
-    assert {(port, path) for port, path, _ in servers.asked} == {(8001, "/health"), (11434, "/api/tags"), (8007, "/gpu-info")}
+    assert {(port, path) for port, path, _ in servers.asked} == {(8001, "/v1/models"), (11434, "/api/tags"), (8007, "/gpu-info")}
     servers.accept = {8001: None, 11434: {NEW}, 8007: "off"}
     assert await results() == [("model-1", "open", True), ("model-2", "refused", True), ("sidecar", "unreachable", True)]
     database.backends = [backend(1, "http://gpu-1:8001")]
     database.nodes[0].sidecar_url = None
     assert await results() == [("model-1", "open", False)]
     assert servers.asked[-1][2] is None
+
+
+@pytest.mark.parametrize("engine,path", [
+    ("VLLM", "/v1/models"), ("DIFFUSION", "/v1/models"), ("MESH", "/v1/models"),
+    # Their list of models can need a key of their own:
+    ("VIDEO", "/health"), ("TTS", "/health"), ("STT", "/health"),
+    ("DECISION", "/health"), ("EXTRACT", "/health"), ("MATTING", "/health"), ("DLP", "/healthz"),
+])
+def test_what_the_check_asks(engine, path):
+    asked = backend(1, "https://gpu-1:8001", engine=BackendEngine[engine])
+    assert server_key_check._addresses(node(), [node()], [asked])[0].path == path
 
 
 async def test_the_new_key_is_tested_and_not_the_saved_one(database, servers, table):
@@ -559,6 +576,43 @@ async def test_a_sidecar_over_http_keeps_its_own_key(database, servers):
         servers.accept[8007] = {knows}
         with pytest.raises(server_key_check.KeyNotSaved, match="https"):
             await server_key_check.check_change(None, database.nodes[0], {"_clear_fields": ["sidecar_key"]})
+
+
+HTTP, HTTPS = "http://gpu-1:8007", "https://gpu-1:8007"
+
+
+@pytest.mark.parametrize("url,own_key,knows,change,message", [
+    # A sidecar that never used the server key does not keep it here.
+    (HTTP, None, SIDECAR, {"_clear_fields": ["server_key"]}, None),
+    (HTTPS, None, SIDECAR, {"_clear_fields": ["server_key"]}, None),
+    # Its own key works, and goes in the same request in which the server gets one.
+    (HTTP, SIDECAR, SIDECAR, {"server_key": NEW, "_clear_fields": ["sidecar_key"]}, "does not accept"),
+    (HTTPS, SIDECAR, SIDECAR, {"server_key": NEW, "_clear_fields": ["sidecar_key"]}, "does not accept"),
+    # The address changes in the same request.
+    (HTTPS, None, KEY, {"_clear_fields": ["server_key", "sidecar_url"]}, None),
+    (HTTP, SIDECAR, KEY, {"sidecar_url": HTTPS, "_clear_fields": ["sidecar_key"]}, None),
+    (HTTPS, SIDECAR, KEY, {"sidecar_url": HTTP, "_clear_fields": ["sidecar_key"]}, "https"),
+    # What to do depends on who refuses: the sidecar, or the gate in front of it.
+    (HTTPS, None, KEY, {"_clear_fields": ["server_key"]}, "under Edit"),
+    (HTTPS, SIDECAR, KEY, {"_clear_fields": ["server_key"]}, "in the gate"),
+])
+async def test_the_sidecar_in_a_change(database, servers, monkeypatch, url, own_key, knows, change, message):
+    database.nodes[0].sidecar_url, database.nodes[0].sidecar_key = url, own_key
+    servers.accept = {8001: None, 11434: None, 8007: {knows}}
+    if message == "in the gate":  # it wants the server key in the gate's own header
+        monkeypatch.setattr(server_key_check, "_accepts", AsyncMock(
+            side_effect=lambda address, headers: not address.is_sidecar or headers.get(server_keys.HEADER) == KEY))
+    try:
+        await server_key_check.check_change(None, database.nodes[0], change)
+        assert message is None
+    except server_key_check.KeyNotSaved as error:
+        assert message and message in str(error)
+
+
+async def test_removing_a_key_that_is_not_there_changes_nothing(database, servers):
+    database.nodes[0].server_key = None
+    servers.accept[8007] = {SIDECAR}
+    await server_key_check.check_change(None, database.nodes[0], {"name": "x", "_clear_fields": ["server_key"]})
 
 
 async def test_only_changes_of_the_server_key_ask_the_server(database, servers):
@@ -704,9 +758,9 @@ def test_the_key_stays_out_of_exports():
 @pytest.mark.parametrize("read_only", [False, True])
 @pytest.mark.parametrize("key", [KEY, None])
 @pytest.mark.parametrize("sidecar_key", [SIDECAR, None])
-@pytest.mark.parametrize("scheme", ["https", "http"])
-def test_the_page_never_contains_a_key(read_only, key, sidecar_key, scheme):
-    shown = node(key=key, sidecar_url=f"{scheme}://gpu-1:8007", sidecar_key=sidecar_key)
+@pytest.mark.parametrize("url,private", [("https://gpu-1:8007", True), ("http://gpu-1:8007", False), ("http://localhost:8007", True)])
+def test_the_page_never_contains_a_key(read_only, key, sidecar_key, url, private):
+    shown = node(key=key, sidecar_url=url, sidecar_key=sidecar_key)
     template = routes.templates.env.get_template("admin/nodes.html")
     html = "".join(template.blocks["content"](template.new_context({
         "nodes": [{"node": shown, "backends": [], "gpu_devices": []}], "is_read_only": read_only, "success": None, "error": None,
@@ -715,5 +769,5 @@ def test_the_page_never_contains_a_key(read_only, key, sidecar_key, scheme):
     assert ("Not set" in html) is (key is None)
     assert ("btn-key-new" in html) is ("btn-key-check" in html) is ("key-editor" in html) is not read_only
     assert ('data-field="server_key"' in html) is (bool(key) and not read_only)
-    assert ('data-field="sidecar_key"' in html) is (bool(key and sidecar_key) and scheme == "https" and not read_only)
-    assert (">Server key</span>" in html) is (bool(key) and not sidecar_key and scheme == "https")
+    assert ('data-field="sidecar_key"' in html) is (bool(key and sidecar_key) and private and not read_only)
+    assert (">Server key</span>" in html) is (bool(key) and not sidecar_key and private)

@@ -28,9 +28,16 @@ from backend.app.settings import get_settings
 
 TIMEOUT_SECONDS = 5.0
 
-# The health checks, elsewhere /health. Other paths can need a key of the server's
-# own, and its refusal would look like one of the server key.
-_PATHS = {BackendEngine.OLLAMA: "/api/tags", BackendEngine.DLP: "/healthz"}
+# What to ask, elsewhere /health. The list of models says more than /health, which
+# a server may leave open to everybody. But on video and speech servers the list can
+# need a key of their own, and their refusal would look like one of the server key.
+_PATHS = {
+    BackendEngine.OLLAMA: "/api/tags",
+    BackendEngine.DLP: "/healthz",
+    BackendEngine.VLLM: "/v1/models",
+    BackendEngine.DIFFUSION: "/v1/models",
+    BackendEngine.MESH: "/v1/models",
+}
 
 
 class KeyNotSaved(Exception):
@@ -148,22 +155,24 @@ async def check_change(db: AsyncSession, node: Any, changes: dict) -> None:
 
     after = SimpleNamespace(
         id=node.id,
-        sidecar_url=node.sidecar_url,
+        sidecar_url=None if "sidecar_url" in cleared else changes.get("sidecar_url", node.sidecar_url),
         server_key=None if "server_key" in cleared else key or node.server_key,
         sidecar_key=None if "sidecar_key" in cleared else changes.get("sidecar_key", node.sidecar_key),
     )
     nodes, backends = nodes or await crud.get_all_nodes(db), await crud.get_all_backends(db)
+    only_sidecar_key = "sidecar_key" in cleared and "server_key" not in cleared
 
     async def locks_out(old: _Address, new: _Address) -> bool:
         if await _accepts(new, new.headers) is not False:
             return False
-        # A sidecar without any key never works, whether or not it does today.
-        return new.is_sidecar and not new.headers or bool(await _accepts(old, old.headers))
+        if only_sidecar_key and new.is_sidecar and not new.headers:
+            return True  # without any key it never works, whether or not it does today
+        return bool(await _accepts(old, old.headers))
 
     pairs = [
         (old, new)
         for old, new in zip(_addresses(node, nodes, backends), _addresses(after, nodes, backends))
-        if key is None or not old.is_sidecar
+        if key is None or not old.is_sidecar or "sidecar_key" in cleared
     ]
     refused = await asyncio.gather(*(locks_out(old, new) for old, new in pairs))
     names = ", ".join(old.name for (old, _), r in zip(pairs, refused) if r)
@@ -171,9 +180,12 @@ async def check_change(db: AsyncSession, node: Any, changes: dict) -> None:
         what = "does not accept this key yet" if key is not None else "still asks for the key you are removing"
         first = "Change the server first, then save here."
         if key is None and names == "sidecar":
-            first = "Enter the key that the sidecar uses now under Edit first." if "server_key" in cleared else (
-                "Give the sidecar the server key first. That works only with an https address."
-            )
+            if only_sidecar_key:
+                first = "Give the sidecar the server key first. That works only with an https address."
+            elif after.sidecar_key:
+                first = "Open the sidecar's port in the gate on the server first."
+            else:
+                first = "Enter the key that the sidecar uses now under Edit first."
         raise KeyNotSaved(
             f"Not saved: the server {what} ({names}), so MindRouter could no longer use it. {first}"
         )

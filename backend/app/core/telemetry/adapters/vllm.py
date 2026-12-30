@@ -56,9 +56,10 @@ class VLLMAdapter:
     - GET /metrics - Prometheus metrics (optional)
     """
 
-    def __init__(self, base_url: str, timeout: float = 10.0):
+    def __init__(self, base_url: str, timeout: float = 10.0, has_own_key: bool = False):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self._has_own_key = has_own_key  # its list of models can need a key MindRouter sends only with requests
         self._settings = get_settings()
         self._client: Optional[httpx.AsyncClient] = None
 
@@ -239,10 +240,10 @@ class VLLMAdapter:
 
         try:
             response = await self._get(client, "/v1/models")
-            if response.status_code in REFUSED and not (await self.health_check()).is_healthy:
+            if response.status_code in REFUSED and not (
+                self._has_own_key and (await self.health_check()).is_healthy
+            ):
                 raise ServerRefused(f"HTTP {response.status_code}")
-            # Refused, but healthy: only this list needs a key of the server's own,
-            # such as a video worker's.
             if response.status_code != 200:
                 return models
 
