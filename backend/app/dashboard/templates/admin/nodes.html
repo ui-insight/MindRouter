@@ -21,7 +21,7 @@
                 {% elif success == 'brought_online' %}Node brought online. Backends re-enabled.
                 {% elif success == 'taken_offline' %}Node taken offline. All backends disabled.
                 {% elif success == 'force_drained' %}Remaining requests force-cancelled.
-                {% elif success == 'keys' %}Key change saved. All MindRouter processes follow within five minutes. <a href="/documentation#server-keys">What to do on the server</a>
+                {% elif success == 'keys' %}Key change saved. All MindRouter processes follow within five minutes. <a href="/documentation/server-keys">What to do on the server</a>
                 {% else %}Operation completed successfully.{% endif %}
                 <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
             </div>
@@ -281,7 +281,7 @@
                         </h6>
                         <p class="small text-muted mb-2">
                             MindRouter sends this key with every request to this server. It protects the server only
-                            once the server asks for it: press Check to see. <a href="/documentation#server-keys">How to set up the server</a>
+                            once the server asks for it: press Check to see. <a href="/documentation/server-keys">How to set up the server</a>
                         </p>
                         {% if not is_read_only %}
                         <button type="button" class="btn btn-sm btn-outline-primary btn-key-new">
@@ -307,7 +307,7 @@
                                 {% else %}
                                 <li>Copy this key now: MindRouter does not show it again.</li>
                                 <li>Save here. MindRouter sends it from now on, and a server that does not know it ignores it.</li>
-                                <li>Set up the server to ask for the key.</li>
+                                <li>Set up the server to ask for the key: <a href="/documentation/server-keys" target="_blank">all steps</a>.</li>
                                 {% endif %}
                                 <li>Press Check.</li>
                             </ol>

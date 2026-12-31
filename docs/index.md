@@ -1793,7 +1793,7 @@ The canonical pair is `think` (bool) + `reasoning_effort` (gateway level). A leg
 
 ### Server Keys
 
-Inference servers usually answer anybody who can reach them, past MindRouter's API keys, quotas and audit log. A **server key** closes that way: MindRouter sends it with every request to that server, and a small nginx file on the server refuses requests without it. The same file can check MindRouter's address, alone or together with the key. [server-keys.md](server-keys.md) has the steps for the server.
+Inference servers usually answer anybody who can reach them, past MindRouter's API keys, quotas and audit log. A **server key** closes that way: MindRouter sends it with every request to that server, and a small nginx file on the server refuses requests without it. The same file can check MindRouter's address, alone or together with the key. [server-keys.md](server-keys.md) has the steps for the server; a running MindRouter shows the same guide at `/documentation/server-keys`. The recommended setting in the end is `both`: MindRouter's address and the key. A port that MindRouter uses over plain `http` stays at `address`, because no key is sent there.
 
 - **One key per server (node), for everything on it:** its models, scan, decision, speech and image services, and its sidecar. MindRouter sends it in the `X-MindRouter-Server-Key` header.
 - **On Admin → Nodes**, *Create key* makes one in the browser and shows it once; MindRouter never shows a saved key again. *Check* asks each server on the node whether it lets MindRouter in, and whether it also answers without a key. A key alone protects nothing: the server must ask for it.

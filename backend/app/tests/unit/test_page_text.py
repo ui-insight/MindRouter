@@ -57,6 +57,7 @@ def test_only_cleaned_html_is_marked_as_safe():
         ("admin/settings.html", "agreement_html|safe if agreement_html else '<em class=\"text-muted\">No agreement text configured.</em>'|safe"),
         ("blog/post.html", "content_html | safe"),
         ("chat.html", "chat_notice.html|safe"),
+        ("public/guide.html", "guide.html|safe"),
         ("user/agreement.html", "agreement_text|safe"),
         ("user/use_agreement.html", "agreement_text|safe"),
     }
