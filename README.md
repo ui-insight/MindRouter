@@ -466,6 +466,7 @@ make docker-migrate # Run Alembic migrations via docker-compose
 | POST | `/api/generate` | Ollama-compatible generate |
 | GET | `/api/tags` | Ollama-compatible model list |
 | POST | `/anthropic/v1/messages` | Anthropic Messages API compatible |
+| POST | `/anthropic/v1/messages/count_tokens` | Count the input tokens of a Messages request |
 
 #### Voice API Endpoints
 

@@ -740,6 +740,7 @@ This endpoint accepts and returns data in the Anthropic Messages API format. Ant
 |--------|------|------|-------------|
 | POST | `/anthropic/v1/messages` | API Key | Anthropic Messages API (streaming and non-streaming) |
 | POST | `/v1/messages` | API Key | Same handler, also mounted at the OpenAI base path for clients that append `/v1/messages` to a bare host |
+| POST | `/anthropic/v1/messages/count_tokens` | API Key | Count the input tokens of a Messages request without answering it. Also at `/v1/messages/count_tokens` |
 | GET | `/anthropic/v1/models` | API Key | Model list served at the Anthropic base path (the text models of `/v1/models`; `type` is always `"model"`, as in Anthropic's list, and `?type=` has no effect) |
 
 #### Messages
@@ -806,6 +807,29 @@ message = client.messages.create(
     messages=[{"role": "user", "content": "Hello!"}],
 )
 ```
+
+#### Counting tokens
+
+`POST /anthropic/v1/messages/count_tokens` takes the same body as a Messages request and returns how many input tokens it has. `max_tokens` can be left out. The model writes no answer.
+
+```bash
+curl -X POST http://localhost:8000/anthropic/v1/messages/count_tokens \
+  -H "Authorization: Bearer mr2_your-api-key" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "llama3.2", "system": "Be brief.", "messages": [{"role": "user", "content": "Hello!"}]}'
+```
+
+```json
+{"input_tokens": 13}
+```
+
+In Python, use `client.messages.count_tokens(model=..., messages=...)`.
+
+- **vLLM:** the model server counts, so the number includes the chat template, tools and images. If it cannot be asked, the number is an estimate.
+- **Ollama:** the number is an estimate, and images are not counted.
+- **Limits:** a count is one request for the [requests-per-minute limits](#rate-limiting). It uses nothing of the token budget and is not in the request log. An input of more than `TOKENIZE_MAX_INPUT_CHARS` characters (2,000,000) gets a 413.
+
+`/v1/tokenize` gives the same number for an OpenAI-style request, along with the model's context length and whether the number is an estimate.
 
 **Supported features:**
 - System prompts (string or content block array)

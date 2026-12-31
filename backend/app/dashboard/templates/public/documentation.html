@@ -937,6 +937,7 @@ curl -L "http://localhost:8000/v1/meshes/$MESH/content?variant=preview" -H "Auth
                     </thead>
                     <tbody>
                         <tr><td>POST</td><td><code>/anthropic/v1/messages</code></td><td>API Key</td><td>Anthropic Messages API (streaming and non-streaming)</td></tr>
+                        <tr><td>POST</td><td><code>/anthropic/v1/messages/count_tokens</code></td><td>API Key</td><td>Count the input tokens of a Messages request without answering it. Also at <code>/v1/messages/count_tokens</code></td></tr>
                     </tbody>
                 </table>
 
@@ -1002,6 +1003,12 @@ message = client.messages.create(
                     <li>Structured output via <code>output_config.format</code> with <code>type: "json_schema"</code></li>
                     <li>Parameters: <code>max_tokens</code>, <code>temperature</code>, <code>top_p</code>, <code>top_k</code>, <code>stop_sequences</code>, <code>stream</code></li>
                     <li><code>metadata.user_id</code> mapping</li>
+                </ul>
+                <p><strong>Counting tokens:</strong> <code>POST /anthropic/v1/messages/count_tokens</code> takes the same body as a Messages request (<code>max_tokens</code> can be left out) and returns <code>{"input_tokens": 13}</code>. The model writes no answer. In Python, use <code>client.messages.count_tokens(model=..., messages=...)</code>.</p>
+                <ul>
+                    <li><strong>vLLM:</strong> the model server counts, so the number includes the chat template, tools and images. If it cannot be asked, the number is an estimate.</li>
+                    <li><strong>Ollama:</strong> the number is an estimate, and images are not counted.</li>
+                    <li><strong>Limits:</strong> a count is one request for the requests-per-minute limits. It uses nothing of the token budget and is not in the request log.</li>
                 </ul>
                 <p><strong>Note:</strong> This is inbound-only &mdash; there are no Anthropic backends. Requests are translated to canonical format and routed to Ollama/vLLM backends like any other request.</p>
 
@@ -4462,7 +4469,7 @@ Content-Type: application/json
                     <li><strong>System One:</strong> <a href="#decisions-api"><code>/v1/systemone</code></a> and
                         <a href="#extract-api"><code>/v1/systemone/extract</code></a>, where the state and the
                         caller's instructions are scanned, and for extractions from images the extracted values.</li>
-                    <li><strong>Not covered:</strong> rerank, score, tokenize, moderation, OCR, images, video, 3D
+                    <li><strong>Not covered:</strong> rerank, score, counting tokens, moderation, OCR, images, video, 3D
                         and speech.</li>
                 </ul>
                 <p><strong>Long texts:</strong> the scan starts with the oldest message and stops at

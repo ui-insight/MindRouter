@@ -413,6 +413,7 @@ _BY_MODEL = [
     ("/v1/score", {"text_1": "a", "text_2": "b"}),
     ("/v1/images/generations", {"prompt": "a hedgehog"}),
     ("/v1/tokenize", {"prompt": "hi"}),
+    ("/v1/messages/count_tokens", {"messages": _MESSAGES}),
 ]
 
 
