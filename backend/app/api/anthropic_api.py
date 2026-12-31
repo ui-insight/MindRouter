@@ -30,6 +30,8 @@ from backend.app.api.model_availability import (
     unavailable_message,
 )
 from backend.app.api.auth import authenticate_request
+from backend.app.api.token_count import count_request_tokens
+from backend.app.core.canonical_schemas import CanonicalChatRequest
 from backend.app.core.telemetry.registry import get_registry
 from backend.app.core.translators.anthropic_in import AnthropicInTranslator
 from backend.app.db.models import ApiKey, User
@@ -64,61 +66,20 @@ async def messages(
     """
     user, api_key = auth
 
-    # Parse request body
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid JSON body",
-        )
-
     # Generate Anthropic-style request ID
     request_id = f"msg_{uuid.uuid4().hex[:24]}"
     bind_request_context(request_id=request_id, user_id=user.id)
 
-    # Translate to canonical format
-    try:
-        canonical = AnthropicInTranslator.translate_messages_request(body)
-        canonical.request_id = request_id
-        canonical.user_id = user.id
-        canonical.api_key_id = api_key.id
-    except Exception as e:
-        logger.warning("anthropic_translation_error", error=str(e))
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid request format: {str(e)}",
-        )
-
-    model = body.get("model", canonical.model)
+    canonical = await _read_request(request)
+    canonical.request_id = request_id
+    canonical.user_id = user.id
+    canonical.api_key_id = api_key.id
+    model = canonical.model  # as the client wrote it
 
     # Early model validation — reject unknown models before queuing
-    registry = get_registry()
-    canonical.model, _ = registry.resolve_alias(canonical.model)
-    _availability = await model_availability(registry, canonical.model)
-    if _availability != AVAILABLE:
-        logger.warning(
-            "anthropic_model_unavailable",
-            model=canonical.model,
-            raw_model=body.get("model"),
-            availability=_availability,
-        )
-        _unavailable = _availability == UNAVAILABLE
-        return JSONResponse(
-            status_code=(
-                status.HTTP_503_SERVICE_UNAVAILABLE
-                if _unavailable
-                else status.HTTP_404_NOT_FOUND
-            ),
-            content={
-                "type": "error",
-                "error": {
-                    "type": "overloaded_error" if _unavailable else "not_found_error",
-                    "message": unavailable_message(canonical.model, _availability),
-                },
-            },
-            headers={"Retry-After": str(RETRY_AFTER_SECONDS)} if _unavailable else None,
-        )
+    unavailable = await _find_model(get_registry(), canonical)
+    if unavailable:
+        return unavailable
 
     # Create inference service
     service = InferenceService(db)
@@ -156,6 +117,79 @@ async def messages(
         except DlpBlockedError as e:
             return _dlp_blocked(e)
         return AnthropicInTranslator.format_response(response, model)
+
+
+@router.post("/anthropic/v1/messages/count_tokens")
+@router.post("/v1/messages/count_tokens")
+async def count_tokens(
+    request: Request,
+    db: AsyncSession = Depends(get_async_db),
+    auth: Tuple[User, ApiKey] = Depends(authenticate_request),
+):
+    """
+    Count the input tokens of a Messages request without answering it.
+
+    A vLLM server counts itself, with the chat template, tools and images. For
+    models on Ollama the number is an estimate.
+    """
+    user, api_key = auth
+    bind_request_context(user_id=user.id)
+
+    canonical = await _read_request(request)
+    registry = get_registry()
+    unavailable = await _find_model(registry, canonical)
+    if unavailable:
+        return unavailable
+
+    count, _, _ = await count_request_tokens(canonical, registry, db, user, api_key)
+    return {"input_tokens": count}
+
+
+async def _read_request(request: Request) -> CanonicalChatRequest:
+    """The request in canonical format."""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid JSON body",
+        )
+    try:
+        return AnthropicInTranslator.translate_messages_request(body)
+    except Exception as e:
+        logger.warning("anthropic_translation_error", error=str(e))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid request format: {str(e)}",
+        )
+
+
+async def _find_model(registry: Any, canonical: CanonicalChatRequest) -> Optional[JSONResponse]:
+    """Replace an alias by the model's own name. If no server has the model
+    right now, return the error to answer with."""
+    asked = canonical.model
+    canonical.model, _ = registry.resolve_alias(asked)
+    availability = await model_availability(registry, canonical.model)
+    if availability == AVAILABLE:
+        return None
+    logger.warning(
+        "anthropic_model_unavailable",
+        model=canonical.model,
+        raw_model=asked,
+        availability=availability,
+    )
+    down = availability == UNAVAILABLE
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE if down else status.HTTP_404_NOT_FOUND,
+        content={
+            "type": "error",
+            "error": {
+                "type": "overloaded_error" if down else "not_found_error",
+                "message": unavailable_message(canonical.model, availability),
+            },
+        },
+        headers={"Retry-After": str(RETRY_AFTER_SECONDS)} if down else None,
+    )
 
 
 def _dlp_blocked(e: DlpBlockedError) -> JSONResponse:

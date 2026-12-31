@@ -82,9 +82,7 @@ def _message_tokens(
             text = getattr(block, "text", None)
             if text:
                 total += estimator(text)
-    for tc in msg.tool_calls or []:
-        total += estimator(tc.function.arguments or "")
-        total += estimator(tc.function.name or "")
+    total += sum(map(estimator, msg.tool_call_texts()))
     if msg.reasoning:
         total += estimator(msg.reasoning)
     return total

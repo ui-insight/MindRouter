@@ -31,6 +31,7 @@ from backend.app.api.model_availability import (
     openai_error,
 )
 from backend.app.api.auth import authenticate_request, get_current_api_key
+from backend.app.api.token_count import count_request_tokens
 from backend.app.core.canonical_schemas import (
     CanonicalChatRequest,
     CanonicalEmbeddingRequest,
@@ -47,12 +48,7 @@ from backend.app.db.models import ApiKey, BackendEngine, Modality, RequestStatus
 from backend.app.db.session import get_async_db
 from backend.app.logging_config import bind_request_context, get_logger
 from backend.app.services.image_policy import CATEGORY_OK
-from backend.app.services.inference import (
-    InferenceService,
-    apply_reasoning_history_policy,
-    count_request_text_chars,
-    prefilter_reasoning_history,
-)
+from backend.app.services.inference import InferenceService
 from backend.app.settings import get_settings
 
 logger = get_logger(__name__)
@@ -382,19 +378,11 @@ async def tokenize(
             detail="Invalid JSON body",
         )
 
-    model = body.get("model")
-    if not model:
+    if not isinstance(body, dict) or not body.get("model"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="'model' is required",
         )
-
-    registry = get_registry()
-    model, _ = registry.resolve_alias(model)
-    _availability = await model_availability(registry, model)
-    if _availability != AVAILABLE:
-        _code, _detail, _headers = openai_error(model, _availability)
-        raise HTTPException(status_code=_code, detail=_detail, headers=_headers)
 
     # Translate to canonical format for token counting
     try:
@@ -405,42 +393,14 @@ async def tokenize(
             detail=f"Invalid request format: {str(e)}",
         )
 
-    # Admission control: this endpoint runs the (possibly backend-round-trip)
-    # tokenizer, so it must respect the same RPM limit as the metered inference
-    # endpoints, and reject inputs too large to count cheaply. No token-cost
-    # quota is debited here — counting tokens is not billed generation.
-    service = InferenceService(db)
-    await service._check_quota(user, api_key, model=model)
+    registry = get_registry()
+    canonical.model, _ = registry.resolve_alias(canonical.model)
+    _availability = await model_availability(registry, canonical.model)
+    if _availability != AVAILABLE:
+        _code, _detail, _headers = openai_error(canonical.model, _availability)
+        raise HTTPException(status_code=_code, detail=_detail, headers=_headers)
 
-    settings = get_settings()
-    max_chars = getattr(settings, "tokenize_max_input_chars", 2_000_000)
-    # Reasoning that can't be forwarded to this model doesn't count toward
-    # the size gate (it is never sent).
-    await prefilter_reasoning_history(canonical)
-    if count_request_text_chars(canonical) > max_chars:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="Input too large to tokenize",
-        )
-
-    # Find a backend that has this model
-    backends = await registry.get_backends_with_model(model)
-    if not backends:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="No healthy backends available for this model",
-        )
-
-    backend = backends[0]
-
-    # Get model context length
-    models = await crud.get_models_for_backend(db, backend.id)
-    target = next((m for m in models if (m.name or "").casefold() == (model or "").casefold()), None)
-    max_model_len = target.context_length if target else None
-
-    # Count what would be sent: earlier reasoning is kept or dropped per model.
-    await apply_reasoning_history_policy(canonical, model, target)
-    count, is_estimate = await service._count_input_tokens(canonical, backend)
+    count, max_model_len, is_estimate = await count_request_tokens(canonical, registry, db, user, api_key)
 
     return {
         "count": count,

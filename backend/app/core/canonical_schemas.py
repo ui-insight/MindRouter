@@ -18,6 +18,7 @@ These schemas serve as the internal representation that all incoming requests
 are converted to, and from which backend-specific requests are generated.
 """
 
+import json
 import re
 from datetime import datetime
 from enum import Enum
@@ -111,6 +112,34 @@ class CanonicalStreamToolCallDelta(BaseModel):
     function: Optional[Dict[str, Any]] = None  # name, arguments (partial)
 
 
+# Replacements that turn a JSON text into one JSON string in which only the
+# escapes of letters are still escapes. The order matters.
+_ONLY_LETTERS_ESCAPED = (
+    ("\\\\", "\0"),  # a backslash, held by "\0": a "u" after it is just a letter
+    ("\\u005c", "\0"), ("\\u005C", "\0"), ("\\u0022", '\\"'),  # JSON has to escape these two
+    ("\\", "\\\\"), ("\\\\u", "\\u"),
+    ("\\u000", "\\\\u000"), ("\\u001", "\\\\u001"),  # and control characters
+    ('"', '\\"'),
+)
+
+
+def _with_letters(text: str) -> str:
+    """JSON text with letters in place of their ``\\uXXXX`` escapes.
+
+    The text is not parsed: that is slow for a long one, and a repeated key or
+    spaces would be missing from the count.
+    """
+    if "\\u" not in text:
+        return text
+    quoted = text
+    for old, new in _ONLY_LETTERS_ESCAPED:
+        quoted = quoted.replace(old, new)
+    try:
+        return json.loads(f'"{quoted}"', strict=False).replace("\0", "\\\\")
+    except ValueError:  # a broken escape: measure the text as it is
+        return text
+
+
 class CanonicalMessage(BaseModel):
     """Canonical message representation."""
     role: MessageRole
@@ -133,6 +162,17 @@ class CanonicalMessage(BaseModel):
             elif isinstance(block, dict) and block.get("type") == "text":
                 text_parts.append(block.get("text", ""))
         return " ".join(text_parts)
+
+    def tool_call_texts(self) -> List[str]:
+        """The names and arguments of the called tools, for measuring them.
+
+        Arguments are JSON, where a letter outside ASCII is often written as an
+        escape of six characters. The model reads the letter.
+        """
+        texts = []
+        for call in self.tool_calls or []:
+            texts += [call.function.name, _with_letters(call.function.arguments)]
+        return texts
 
     def has_images(self) -> bool:
         """Check if message contains images."""
