@@ -7,6 +7,17 @@ The gate can check two things:
 - **the address** a call comes from: is it MindRouter's?
 - **the server key**: a secret that MindRouter sends with every call to this server, in the header `X-MindRouter-Server-Key`. Every server has a key of its own.
 
+## In short
+
+| Where | What you do |
+|---|---|
+| MindRouter, on Admin -> Nodes | Create the key and save it (step 1). At the end, press *Check* (step 5). |
+| The model server | Put the key into a file (step 1), install the gate and watch who calls (steps 2 and 3), then close the ports (step 4). |
+
+Ollama, vLLM and the other model servers themselves do not change. A key alone protects nothing: nginx on the server must ask for it.
+
+**Recommended:** watch with the mode `log` for some days, change to `address`, and finish with `both`. Then only calls from MindRouter's address that also have the right key get in. A server that MindRouter uses over plain `http` stays at `address`.
+
 You need no change in your own nginx files, except in the few cases listed under [Special cases in your own nginx files](#special-cases-in-your-own-nginx-files).
 
 ## Before you start
@@ -46,7 +57,7 @@ A key has 32 to 46 characters: letters, digits, `_` and `-`. Every server gets i
 
 ## Step 2: install the gate, and only watch
 
-Copy `deploy/nginx/mindrouter-gate.conf` from the MindRouter repository to the server. Then:
+Copy [deploy/nginx/mindrouter-gate.conf](../deploy/nginx/mindrouter-gate.conf) from the MindRouter repository to the server. Then:
 
 ```bash
 sudo install -m 644 mindrouter-gate.conf /etc/nginx/conf.d/00-mindrouter-gate.conf
@@ -131,7 +142,7 @@ Change `log` to one of these, first for one port, and later for the others:
 | `key` | calls with the right key, from any address |
 | `both` | calls with the right key **from** the listed addresses |
 
-`both` is the strictest. `key` is right if MindRouter's address changes from time to time. `address` is right for servers with plain `http`.
+`both` is the strictest, and the recommended setting in the end. `key` is right if MindRouter's address changes from time to time. `address` is right for servers with plain `http`.
 
 List MindRouter's address also when you use `key`. It refuses nothing then, but the log shows it when somebody uses the key from another address.
 

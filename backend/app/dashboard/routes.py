@@ -37,6 +37,7 @@ from itsdangerous import URLSafeTimedSerializer
 
 from backend.app.core.scheduler.policy import get_scheduler
 from backend.app.core.telemetry.registry import get_registry
+from backend.app.dashboard import guide
 from backend.app.dashboard.azure_auth import azure_router
 from backend.app.dashboard.sso import enabled_providers, sso_router
 from backend.app.core.quota_budget import (
@@ -393,6 +394,23 @@ async def documentation(
     return templates.TemplateResponse(
         request, "public/documentation.html",
         {"request": request, "user": user, "office_ocr_available": office_ocr_available()},
+    )
+
+
+@dashboard_router.get("/documentation/server-keys", response_class=HTMLResponse)
+async def server_keys_guide(
+    request: Request,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """The guide for the inference servers (docs/server-keys.md), public like
+    the documentation."""
+    page = guide.load(guide.SERVER_KEYS)
+    if page is None:
+        return RedirectResponse(guide.REPOSITORY + guide.SERVER_KEYS, status_code=302)
+    user_id = get_session_user_id(request)
+    user = await crud.get_user_by_id(db, user_id) if user_id else None
+    return templates.TemplateResponse(
+        request, "public/guide.html", {"request": request, "user": user, "guide": page}
     )
 
 

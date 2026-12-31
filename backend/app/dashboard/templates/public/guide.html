@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+
+{% block title %}{{ guide.title }} - MindRouter{% endblock %}
+
+{% block extra_css %}
+<style>
+    .guide h2 { margin-top: 2.5rem; padding-bottom: 0.5rem; border-bottom: 1px solid var(--bs-border-color); }
+    .guide pre { background: #1e1e1e; color: #d4d4d4; padding: 1rem; margin-bottom: 1rem; border-radius: 0.375rem; overflow-x: auto; }
+    .guide pre code { color: inherit; }
+    .guide table { margin-bottom: 1rem; }
+    .guide h1, .guide h2 { scroll-margin-top: 70px; }
+    .guide-contents { position: sticky; top: 72px; font-size: 0.875rem; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="container-xl py-4">
+    <p class="small"><a class="text-decoration-none" href="/documentation#server-keys"><i class="bi bi-arrow-left"></i> Documentation</a></p>
+    <div class="row">
+        <nav class="col-lg-3 order-lg-2 mb-4" aria-label="Contents of this guide">
+            <div class="guide-contents">
+                <h2 class="h6 text-muted">On this page</h2>
+                <ul class="list-unstyled mb-0">
+                    {% for id, heading in guide.contents %}
+                    <li class="mb-1"><a href="#{{ id }}">{{ heading }}</a></li>
+                    {% endfor %}
+                </ul>
+            </div>
+        </nav>
+        <article class="col-lg-9 order-lg-1 guide">
+            {{ guide.html|safe }}
+        </article>
+    </div>
+</div>
+{% endblock %}

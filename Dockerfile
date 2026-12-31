@@ -188,6 +188,8 @@ print('TrustMark runtime-stage roundtrip verified')"
 COPY backend/ backend/
 COPY scripts/ scripts/
 COPY alembic.ini ./
+# Shown as the page /documentation/server-keys.
+COPY docs/server-keys.md docs/
 
 # Create directories
 RUN mkdir -p /data/artifacts /data/chat_files /data/branding /var/log/mindrouter && \
