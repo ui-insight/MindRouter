@@ -47,6 +47,7 @@ async def export_data():
                 "hostname": n.hostname,
                 "sidecar_url": n.sidecar_url,
                 "sidecar_key": n.sidecar_key,
+                "server_key": n.server_key,
                 "gpu_count": n.gpu_count,
                 "driver_version": n.driver_version,
                 "cuda_version": n.cuda_version,
@@ -72,10 +73,6 @@ async def export_data():
                 "priority": b.priority,
                 "node_name": node_name,
                 "gpu_indices": b.gpu_indices,
-                "supports_multimodal": b.supports_multimodal,
-                "supports_structured_output": b.supports_structured_output,
-                "supports_thinking": b.supports_thinking,
-                "supports_tools": b.supports_tools,
             })
 
     print(json.dumps(data, indent=2))
@@ -101,6 +98,7 @@ async def import_data(filepath: str):
                     hostname=ndata.get("hostname"),
                     sidecar_url=ndata.get("sidecar_url"),
                     sidecar_key=ndata.get("sidecar_key"),
+                    server_key=ndata.get("server_key"),
                 )
                 if ndata.get("gpu_count"):
                     await crud.update_node_hardware(
@@ -141,10 +139,6 @@ async def import_data(filepath: str):
             # Update fields not covered by create_backend
             if bdata.get("priority"):
                 backend.priority = bdata["priority"]
-            backend.supports_multimodal = bdata.get("supports_multimodal", False)
-            backend.supports_structured_output = bdata.get("supports_structured_output", True)
-            backend.supports_thinking = bdata.get("supports_thinking", False)
-            backend.supports_tools = bdata.get("supports_tools", False)
             db.add(backend)
             print(f"  Created backend: {bdata['name']} ({bdata['url']})")
 

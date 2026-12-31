@@ -26,6 +26,7 @@ from typing import Any, Dict, Optional, Protocol
 
 import httpx
 
+from backend.app.core import server_keys
 from backend.app.settings import get_settings
 
 
@@ -108,10 +109,12 @@ class HttpVideoWorkerClient:
     async def submit(self, base_url: str, payload: Dict[str, Any]) -> str:
         url = f"{base_url.rstrip('/')}/v1/videos"
         try:
-            async with httpx.AsyncClient(timeout=self._control_timeout, verify=_tls_verify()) as client:
+            async with server_keys.client(timeout=self._control_timeout, verify=_tls_verify()) as client:
                 resp = await client.post(url, json=payload, headers=self._headers())
         except httpx.HTTPError as exc:
             raise WorkerSubmitError(f"submit connect error: {exc}", retryable=True) from exc
+        if resp.status_code in server_keys.REFUSED:
+            raise WorkerSubmitError(f"the video server refused MindRouter ({resp.status_code})", retryable=True)
         if resp.status_code >= 500:
             raise WorkerSubmitError(f"submit 5xx: {resp.status_code}", retryable=True)
         if resp.status_code >= 400:
@@ -124,7 +127,7 @@ class HttpVideoWorkerClient:
 
     async def poll(self, base_url: str, worker_job_id: str) -> Dict[str, Any]:
         url = f"{base_url.rstrip('/')}/v1/videos/{worker_job_id}"
-        async with httpx.AsyncClient(timeout=self._control_timeout, verify=_tls_verify()) as client:
+        async with server_keys.client(timeout=self._control_timeout, verify=_tls_verify()) as client:
             resp = await client.get(url, headers=self._headers())
         resp.raise_for_status()
         return resp.json()
@@ -134,7 +137,7 @@ class HttpVideoWorkerClient:
         hasher = hashlib.sha256()
         size = 0
         max_bytes = _fetch_max_bytes()
-        async with httpx.AsyncClient(timeout=self._fetch_timeout, verify=_tls_verify()) as client:
+        async with server_keys.client(timeout=self._fetch_timeout, verify=_tls_verify()) as client:
             async with client.stream("GET", url, headers=self._headers()) as resp:
                 resp.raise_for_status()
                 with open(dest_path, "wb") as fh:
@@ -157,7 +160,7 @@ class HttpVideoWorkerClient:
     async def cancel(self, base_url: str, worker_job_id: str) -> None:
         url = f"{base_url.rstrip('/')}/v1/videos/{worker_job_id}"
         try:
-            async with httpx.AsyncClient(timeout=self._control_timeout, verify=_tls_verify()) as client:
+            async with server_keys.client(timeout=self._control_timeout, verify=_tls_verify()) as client:
                 await client.delete(url, headers=self._headers())
         except httpx.HTTPError:
             # Best effort — the worker frees the GPU on its own deadline anyway.

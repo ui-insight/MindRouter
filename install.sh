@@ -1096,6 +1096,10 @@ rollback_note() {  # from-version backup-dir old-commit
     say "Before these commands, follow deploy/DEPLOYMENT.md, \"Upgrading an install from"
     say "before $needs\": going back past that version needs a step first."
   }
+  ver_ge "$1" 2.9.146 || {
+    say "If a model server asks for its server key, or a sidecar uses it, first follow"
+    say "docs/server-keys.md, \"Undo\": $1 sends no server key."
+  }
   say "To go back to $1:"
   say "  git checkout $3"
   say "  cp $2/env .env"

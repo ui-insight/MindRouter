@@ -30,6 +30,7 @@ from backend.app.core.server_answers import (
     text,
     whole_number,
 )
+from backend.app.core.server_keys import REFUSED, ServerRefused
 from backend.app.core.telemetry.models import (
     ERROR_KIND_TIMEOUT,
     BackendCapabilities,
@@ -55,9 +56,10 @@ class VLLMAdapter:
     - GET /metrics - Prometheus metrics (optional)
     """
 
-    def __init__(self, base_url: str, timeout: float = 10.0):
+    def __init__(self, base_url: str, timeout: float = 10.0, has_own_key: bool = False):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self._has_own_key = has_own_key  # its list of models can need a key MindRouter sends only with requests
         self._settings = get_settings()
         self._client: Optional[httpx.AsyncClient] = None
 
@@ -162,6 +164,8 @@ class VLLMAdapter:
 
             caps.is_healthy = True
 
+        except ServerRefused:
+            raise  # nothing was learned, so nothing may be remembered
         except Exception as e:
             logger.warning("vllm_capability_discovery_failed", error=error_text(e))
             caps.is_healthy = False
@@ -236,6 +240,10 @@ class VLLMAdapter:
 
         try:
             response = await self._get(client, "/v1/models")
+            if response.status_code in REFUSED and not (
+                self._has_own_key and (await self.health_check()).is_healthy
+            ):
+                raise ServerRefused(f"HTTP {response.status_code}")
             if response.status_code != 200:
                 return models
 
@@ -294,6 +302,8 @@ class VLLMAdapter:
                     )
                 )
 
+        except ServerRefused:
+            raise  # not the same as a server without models
         except Exception as e:
             logger.warning("vllm_get_models_failed", url=self.base_url, error=error_text(e))
 

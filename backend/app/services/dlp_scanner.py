@@ -27,6 +27,7 @@ import httpx
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
+from backend.app.core import server_keys
 from backend.app.core.server_answers import MAX_COLUMN_INT, whole_number
 from backend.app.logging_config import get_logger
 
@@ -446,7 +447,7 @@ async def scan_gliner_remote(
 
     owns_client = client is None
     if owns_client:
-        client = httpx.AsyncClient(timeout=timeout, verify=remote_verify)
+        client = server_keys.client(timeout=timeout, verify=remote_verify)
     try:
         resp = await client.post(endpoint, json=payload, headers=headers)
     except httpx.HTTPError as e:
@@ -470,8 +471,8 @@ async def scan_gliner_remote(
         raise DlpRemoteOversubscribed(
             f"gliner remote oversubscribed (queue_depth={depth}, max_queue={maxq})"
         )
-    if status == 401:
-        raise DlpScannerError("gliner remote rejected worker key (401)")
+    if status in server_keys.REFUSED:
+        raise DlpScannerError(f"gliner remote refused MindRouter ({status}): worker key or server key")
     if status != 200:
         raise DlpScannerError(f"gliner remote returned HTTP {status}")
 

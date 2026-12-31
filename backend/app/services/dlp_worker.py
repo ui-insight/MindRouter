@@ -547,6 +547,7 @@ async def _internal_chat(model: str, messages: list) -> str:
     """
     import httpx
 
+    from backend.app.core.server_keys import client as server_client
     from backend.app.core.telemetry.registry import get_registry
     from backend.app.db.models import BackendEngine
 
@@ -572,7 +573,7 @@ async def _internal_chat(model: str, messages: list) -> str:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
 
     timeout = httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with server_client(timeout=timeout) as client:
         resp = await client.post(f"{backend.url}/v1/chat/completions", json=payload)
         resp.raise_for_status()
         data = resp.json()

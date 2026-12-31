@@ -65,7 +65,7 @@ async def audit(monkeypatch):
         async def context():
             yield db
 
-        node = NS(id=3, name="gpu-1", hostname=None, sidecar_url="https://gpu-1:8007", sidecar_key=KEY,
+        node = NS(id=3, name="gpu-1", hostname=None, sidecar_url="https://gpu-1:8007", sidecar_key=KEY, server_key=None,
                   status=NodeStatus.ONLINE, gpu_count=1, driver_version=None, cuda_version=None, sidecar_version=None)
         registry = NS(update_node=AsyncMock(return_value=node))
         for module in (admin_api, routes):
@@ -148,7 +148,7 @@ def worker(monkeypatch):
         yield MagicMock(commit=AsyncMock())
 
     def node():
-        return NS(id=1, sidecar_url="http://gpu-1:8007", sidecar_key=database.key)
+        return NS(id=1, sidecar_url="http://gpu-1:8007", sidecar_key=database.key, server_key=None)
 
     async def nodes(db):
         if database.down:

@@ -39,7 +39,7 @@ import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from backend.app.core import redis_client
+from backend.app.core import redis_client, server_keys
 from backend.app.core.client_ip import get_client_ip
 from backend.app.core.scheduler.queue import JobModality
 from backend.app.core.scheduler.upstream_dispatch import (
@@ -354,7 +354,7 @@ class _Audio:
 
 
 async def _open_audio(url: str, api_key: Optional[str], payload: dict) -> _Audio:
-    client = httpx.AsyncClient(timeout=httpx.Timeout(TTS_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS))
+    client = server_keys.client(timeout=httpx.Timeout(TTS_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS))
     resp = None
     try:
         resp = await client.send(
@@ -450,7 +450,7 @@ def unknown_stt_model(model: str, default: str) -> HTTPException:
 async def _post_recording(url: str, api_key: Optional[str], file: tuple, data: dict, timeout: float,
                           default: str) -> httpx.Response:
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=CONNECT_TIMEOUT_SECONDS)) as client:
+        async with server_keys.client(timeout=httpx.Timeout(timeout, connect=CONNECT_TIMEOUT_SECONDS)) as client:
             resp = await client.post(
                 f"{url}/v1/audio/transcriptions", files={"file": file}, data=data, headers=_headers(api_key))
     except httpx.TimeoutException as e:

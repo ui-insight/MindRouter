@@ -1231,6 +1231,7 @@ client.conversations.delete(conv.id)               # delete state anytime</code>
                         <tr><td>PATCH</td><td><code>/api/admin/nodes/{id}</code></td><td>Update node properties</td></tr>
                         <tr><td>DELETE</td><td><code>/api/admin/nodes/{id}</code></td><td>Delete a node (fails if backends reference it)</td></tr>
                         <tr><td>POST</td><td><code>/api/admin/nodes/{id}/refresh</code></td><td>Force-refresh sidecar data</td></tr>
+                        <tr><td>POST</td><td><code>/api/admin/nodes/{id}/check-key</code></td><td>Ask each server of the node whether it accepts MindRouter's key and whether it needs one (see <a href="#server-keys">Server Keys</a>)</td></tr>
                     </tbody>
                 </table>
 
@@ -2935,6 +2936,22 @@ Anthropic Request --&gt; AnthropicInTranslator --&gt; CanonicalChatRequest
             <!-- Section 10: Telemetry & Monitoring -->
             <section id="telemetry-monitoring">
                 <h2>Telemetry &amp; Monitoring</h2>
+
+                <h3 id="server-keys">Server Keys</h3>
+                <p>Inference servers usually answer anybody who can reach them, past MindRouter's API keys, quotas and audit log. A <strong>server key</strong> closes that way: MindRouter sends it with every request to that server, and a small nginx file on the server refuses requests without it. The same file can check MindRouter's address, alone or together with the key.</p>
+                <ol>
+                    <li>On <strong>Admin &rarr; Nodes</strong>, press <em>Create key</em>, copy the key and save it. MindRouter does not show it again. A server that does not know the key ignores it, so nothing changes yet.</li>
+                    <li>On the server, put the key and the file <code>deploy/nginx/mindrouter-gate.conf</code> in place. Its first mode, <code>log</code>, lets every request in and writes down those that are not from MindRouter. The steps are in <code>docs/server-keys.md</code> in the MindRouter repository.</li>
+                    <li>When the log shows nobody you want to keep, change the mode to <code>address</code>, <code>key</code> or <code>both</code>.</li>
+                    <li>Press <em>Check</em>. <em>Protected</em> means that the server lets MindRouter in and refuses the same request without the key.</li>
+                </ol>
+                <ul>
+                    <li><strong>One key per server (node), for everything on it:</strong> its models, scan, decision, speech and image services, and its sidecar. A sidecar with a key of its own (<code>sidecar_key</code>) keeps using that one.</li>
+                    <li><strong>MindRouter tests a change before saving it.</strong> If a server that accepts MindRouter today would refuse it afterwards, the change is not saved. <em>Check</em> covers the backends of the node and its sidecar. The test covers the backends, and the sidecar only when a key is removed: after replacing a server key that the sidecar uses, give the sidecar the new one too. Neither covers a service that is only an address in the settings.</li>
+                    <li><strong>The key is never sent over plain <code>http</code></strong> (except to <code>localhost</code>), nor to a model server address that two nodes share. A sidecar with an <code>http</code> address therefore needs a key of its own.</li>
+                    <li><strong>With the API</strong>, set <code>server_key</code> with <code>PATCH /api/admin/nodes/{id}</code>, and remove it with <code>null</code>. It has 32 to 46 characters: letters, digits, <code>-</code> and <code>_</code>.</li>
+                    <li><strong>When a server refuses MindRouter</strong> (401 or 403), another server of the same model takes the request. If there is none, a chat, completion, embedding, rerank, score or image request gets a 503 that says the problem is not the user's API key.</li>
+                </ul>
 
                 <h3>GPU Sidecar Agent</h3>
                 <p>Each GPU node runs a lightweight FastAPI sidecar agent (<code>sidecar/gpu_agent.py</code>) that exposes per-GPU hardware metrics:</p>
@@ -4691,6 +4708,7 @@ server {
         proxy_pass http://127.0.0.1:18001;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-MindRouter-Server-Key "";    # keep the server key from the program behind
         proxy_read_timeout 300s;    # Long timeout for inference
         proxy_send_timeout 300s;
     }
@@ -4710,6 +4728,7 @@ server {
     location / {
         proxy_pass http://127.0.0.1:18001;
         proxy_set_header Host $host;
+        proxy_set_header X-MindRouter-Server-Key "";
         proxy_read_timeout 300s;
         proxy_send_timeout 300s;
     }

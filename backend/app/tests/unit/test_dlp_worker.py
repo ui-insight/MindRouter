@@ -205,10 +205,11 @@ class TestInternalChat:
         engines.OLLAMA = "ollama"
 
         saved = {k: sys.modules.get(k) for k in
-                 ("httpx", "backend.app.core.telemetry.registry", "backend.app.db.models",
+                 ("httpx", "backend.app.core.server_keys", "backend.app.core.telemetry.registry", "backend.app.db.models",
                   "backend.app.core", "backend.app.core.telemetry", "backend.app.db")}
         sys.modules["httpx"] = MagicMock(AsyncClient=_Client, Timeout=MagicMock())
         sys.modules.setdefault("backend.app.core", MagicMock())
+        sys.modules["backend.app.core.server_keys"] = MagicMock(client=_Client)
         sys.modules.setdefault("backend.app.core.telemetry", MagicMock())
         sys.modules.setdefault("backend.app.db", MagicMock())
         sys.modules["backend.app.core.telemetry.registry"] = MagicMock(

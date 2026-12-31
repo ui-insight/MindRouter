@@ -18,12 +18,15 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
+from backend.app.core import server_keys
+
 _SVC = Path(__file__).resolve().parents[2] / "services"
 _MISSING = object()
 _settings = SimpleNamespace(internal_tls_verify=True, mesh_worker_fetch_max_mb=512, video_worker_fetch_max_mb=2048)
 _STUBS = {
     "backend": MagicMock(),
     "backend.app": MagicMock(),
+    "backend.app.core": MagicMock(server_keys=server_keys),
     "backend.app.services": MagicMock(),
     "backend.app.settings": MagicMock(get_settings=lambda: _settings),
 }
@@ -88,7 +91,7 @@ def _fake_client(calls, responses):
     """An AsyncClient stand-in that answers from `responses` (a list, in order)."""
 
     class Fake:
-        def __init__(self, timeout=None, verify=None):
+        def __init__(self, timeout=None, verify=None, event_hooks=None):
             calls.append(("init", {"timeout": timeout, "verify": verify}))
 
         async def __aenter__(self):

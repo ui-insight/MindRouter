@@ -399,7 +399,7 @@ The sidecar requires a `SIDECAR_SECRET_KEY` for authentication. Generate one per
 ssh user@gpu-server
 
 sudo mkdir -p /etc/mindrouter
-python3 -c "import secrets; print('SIDECAR_SECRET_KEY=' + secrets.token_hex(32))" | sudo tee /etc/mindrouter/sidecar.env
+python3 -c "import secrets; print('SIDECAR_SECRET_KEY=' + secrets.token_hex(20))" | sudo tee /etc/mindrouter/sidecar.env
 sudo chmod 600 /etc/mindrouter/sidecar.env
 ```
 
@@ -456,6 +456,7 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Sidecar-Key $http_x_sidecar_key;
+        proxy_set_header X-MindRouter-Server-Key "";
         proxy_connect_timeout 5s;
         proxy_read_timeout 10s;
     }
@@ -500,6 +501,8 @@ curl -X POST https://mindrouter.example.com/api/admin/nodes/register \
 ```
 
 Or use the admin dashboard at `/admin/nodes`.
+
+To let nobody but MindRouter use the servers on this node, give it a server key: see [docs/server-keys.md](../docs/server-keys.md).
 
 ### Register backends on the node:
 
@@ -694,9 +697,9 @@ docker compose -f docker-compose.prod.yml ps
 
 The schema command exits with status 0 when the database matches the new image, 1 when migrations are still pending (or there is no schema), 5 when a newer release migrated the database, and 6 when it cannot reach the database. The app runs the same check at startup and logs `schema_current`, or an error (`schema_behind`, `schema_missing`, `schema_ahead`) that names the revisions and the fix; `/readyz` reports it as `"schema": false`.
 
-Read the release notes before upgrading, and see [Upgrading an install from before 2.9.144](#upgrading-an-install-from-before-29144), [before 2.9.143](#upgrading-an-install-from-before-29143), [before 2.9.142](#upgrading-an-install-from-before-29142), [before 2.9.141](#upgrading-an-install-from-before-29141), [before 2.9.140](#upgrading-an-install-from-before-29140), [before 2.9.139](#upgrading-an-install-from-before-29139), [before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
+Read the release notes before upgrading, and see [Upgrading an install from before 2.9.146](#upgrading-an-install-from-before-29146), [before 2.9.144](#upgrading-an-install-from-before-29144), [before 2.9.143](#upgrading-an-install-from-before-29143), [before 2.9.142](#upgrading-an-install-from-before-29142), [before 2.9.141](#upgrading-an-install-from-before-29141), [before 2.9.140](#upgrading-an-install-from-before-29140), [before 2.9.139](#upgrading-an-install-from-before-29139), [before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
 
-Going back to a version before 2.9.139 needs a step first: see [Upgrading an install from before 2.9.139](#upgrading-an-install-from-before-29139), or [before 2.9.138](#upgrading-an-install-from-before-29138) when going back that far.
+Going back to a version before 2.9.146 needs a step first if a server asks for its server key or a sidecar uses it: see [Upgrading an install from before 2.9.146](#upgrading-an-install-from-before-29146). Going back to a version before 2.9.139 always needs one: see [Upgrading an install from before 2.9.139](#upgrading-an-install-from-before-29139), or [before 2.9.138](#upgrading-an-install-from-before-29138) when going back that far.
 
 To roll back, check out the previous commit and run the previous image: `git checkout "$(cat ../mindrouter-rollback-commit)"`, `docker tag mindrouter-app:rollback <project>-app` (the image name `docker compose -f docker-compose.prod.yml images app` shows), then `docker compose -f docker-compose.prod.yml up -d`. A rollback does not undo migrations; if the new release changed the schema in a way the old code cannot use, restore the backup from step 4.
 
@@ -782,6 +785,14 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 ```
 
 **Going back.** MariaDB cannot run an upgraded data directory on an older version, so going back means restoring the backup from step 1 into an empty data directory. Leave the upgraded one where it is: set `MARIADB_IMAGE_TAG` to the old version and `MARIADB_HOST_PATH` (and `ARCHIVE_DB_HOST_PATH`) to new, empty directories in `.env`, start the databases, restore the dumps as in Backup and Restore, then start the app.
+
+## Upgrading an install from before 2.9.146
+
+Nothing has to be done. The upgrade adds an empty column for a key per server (migration 100), and without keys MindRouter works as before.
+
+- **New: a server can refuse everybody but MindRouter.** See [docs/server-keys.md](../docs/server-keys.md).
+- **A server that answers 401 or 403** is no longer passed on to the user as such, because it means MindRouter's access and not the user's key. Another server of the model takes the request, or the user gets a server error (503 or 502).
+- **Going back:** a version before 2.9.146 sends no key. First follow docs/server-keys.md, "Undo": set every server that asks for one to `address` or `log`, and enter the key of a sidecar that uses the server key. Otherwise they refuse MindRouter after going back. The new column can stay.
 
 ## Upgrading an install from before 2.9.144
 

@@ -43,7 +43,7 @@ def server(backend_id, engine, models, *, status="healthy", max_concurrent=2, ur
 
 
 class _Httpx:
-    """httpx as services/speech.py sees it, on another transport."""
+    """httpx as core/server_keys.py sees it, on another transport."""
 
     def __init__(self, transport):
         self._transport = transport
@@ -59,6 +59,7 @@ def make_voice_env(monkeypatch, *, upstream=None, servers=None, config=None):
     """The app with everything around it. ``upstream`` answers for the speech
     servers (an httpx transport or a handler); None dials them for real."""
     from backend.app.api import voice_api
+    from backend.app.core import server_keys
     from backend.app.core.scheduler import policy, routing, upstream_dispatch
     from backend.app.dashboard import chat
     from backend.app.services import speech
@@ -147,7 +148,7 @@ def make_voice_env(monkeypatch, *, upstream=None, servers=None, config=None):
     monkeypatch.setattr(chat, "_get_chat_user", env.chat_user)
     if upstream is not None:
         transport = upstream if isinstance(upstream, httpx.AsyncBaseTransport) else httpx.MockTransport(upstream)
-        monkeypatch.setattr(speech, "httpx", _Httpx(transport))
+        monkeypatch.setattr(server_keys, "httpx", _Httpx(transport))
 
     env.app = FastAPI()
     env.app.include_router(voice_api.router)

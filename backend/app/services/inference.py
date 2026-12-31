@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 _tracer = trace.get_tracer(__name__)
 
+from backend.app.core import server_keys
 from backend.app.core.redis_client import incr_inflight_tokens, decr_inflight_tokens
 from backend.app.core.canonical_schemas import (
     CanonicalChatRequest,
@@ -64,7 +65,7 @@ from backend.app.core.translators.vllm_out import (
 )
 from backend.app.core.quota_budget import effective_token_budget, token_quota_exceeded
 from backend.app.core.rpm_limits import enforce_rpm
-from backend.app.core.server_answers import MAX_COLUMN_INT, whole_number
+from backend.app.core.server_answers import MAX_COLUMN_INT, text as one_line, whole_number
 from backend.app.db import crud
 from backend.app.db.models import ApiKey, Backend, BackendEngine, BackendStatus, Modality, User
 from backend.app.logging_config import get_logger
@@ -702,7 +703,7 @@ class InferenceService:
     async def _get_http_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client with per-attempt timeout."""
         if self._http_client is None or self._http_client.is_closed:
-            self._http_client = httpx.AsyncClient(
+            self._http_client = server_keys.client(
                 timeout=httpx.Timeout(
                     connect=10.0,
                     read=float(self._settings.backend_request_timeout_per_attempt),
@@ -732,7 +733,7 @@ class InferenceService:
         """
         if read_timeout is None:
             read_timeout = float(self._settings.backend_request_timeout_per_attempt)
-        return httpx.AsyncClient(
+        return server_keys.client(
             timeout=httpx.Timeout(
                 connect=10.0,
                 read=read_timeout,
@@ -2557,6 +2558,37 @@ class InferenceService:
                 },
             ) from None
 
+    async def _refused_by_server(
+        self, error: httpx.HTTPStatusError, job: Job, backend: Backend, attempt: int
+    ) -> None:
+        """A server answered 401 or 403. It means MindRouter, whose key it does
+        not accept, so another server may still answer the user's request. The
+        health check marks a server that refuses everything. This one refusal
+        is not counted: some servers refuse a single request for what is in it."""
+        logger.error(
+            "backend_refused_mindrouter",
+            backend_id=backend.id,
+            status=error.response.status_code,
+            attempt=attempt + 1,
+            # Only here: the user is told to ask the administrator.
+            detail=one_line(error.response.text, 300),
+        )
+        await self._scheduler.on_job_failed(job, backend.id)
+
+    @staticmethod
+    def _was_refused(error: Optional[Exception]) -> bool:
+        return (
+            isinstance(error, httpx.HTTPStatusError)
+            and error.response.status_code in server_keys.REFUSED
+        )
+
+    def _raise_if_refused(self, last_error: Optional[Exception]) -> None:
+        if self._was_refused(last_error):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=server_keys.REFUSED_DETAIL,
+            ) from None
+
     async def _proxy_with_retry(
         self,
         request,
@@ -2600,6 +2632,8 @@ class InferenceService:
         last_5xx_backend_id: Optional[int] = None
         # Backends this request has already charged (see _charge_live_failure).
         charged_backends: Set[int] = set()
+        # Backends that answered 401 or 403: not asked again for this request.
+        refused_backends: Set[int] = set()
 
         for attempt in range(max_attempts):
             # First attempt waits normally for capacity; retries fail fast.
@@ -2615,10 +2649,12 @@ class InferenceService:
                 # can retry a previously-tried backend (e.g. single-backend model
                 # with a transient 5xx).
                 if tried_backends:
-                    tried_backends.clear()
+                    tried_backends = set(refused_backends)
                     try:
                         backend, models = await self._route_request(
-                            job, user, modality, max_wait=retry_wait,
+                            job, user, modality,
+                            exclude_backend_ids=tried_backends or None,
+                            max_wait=retry_wait,
                         )
                     except HTTPException:
                         # Still no backends — all are circuit-broken.  Fail fast.
@@ -2749,7 +2785,11 @@ class InferenceService:
                 last_error = e
 
             except httpx.HTTPStatusError as e:
-                if e.response.status_code >= 500:
+                if self._was_refused(e):
+                    await self._refused_by_server(e, job, backend, attempt)
+                    refused_backends.add(backend.id)
+                    last_error = e
+                elif e.response.status_code >= 500:
                     _fp = self._error_fingerprint(e)
                     if self._is_output_parse_fault(e):
                         # The engine could not parse what the model wrote. The
@@ -2868,6 +2908,7 @@ class InferenceService:
                 await self._charge_live_failure(backend.id, charged_backends)
                 last_error = e
 
+        self._raise_if_refused(last_error)
         # All attempts exhausted. str() of an httpx timeout is empty, so name
         # the exception class as well — otherwise the audit row reads
         # "Last error: " and says nothing.
@@ -2946,6 +2987,8 @@ class InferenceService:
         last_5xx_backend_id: Optional[int] = None
         # Backends this request has already charged (see _charge_live_failure).
         charged_backends: Set[int] = set()
+        # Backends that answered 401 or 403: not asked again for this request.
+        refused_backends: Set[int] = set()
 
         for attempt in range(max_attempts):
             # First attempt waits normally for capacity; retries fail fast.
@@ -2958,10 +3001,12 @@ class InferenceService:
                 )
             except HTTPException:
                 if tried_backends:
-                    tried_backends.clear()
+                    tried_backends = set(refused_backends)
                     try:
                         backend, _models = await self._route_request(
-                            job, user, modality, max_wait=retry_wait,
+                            job, user, modality,
+                            exclude_backend_ids=tried_backends or None,
+                            max_wait=retry_wait,
                         )
                     except HTTPException:
                         break
@@ -3038,8 +3083,10 @@ class InferenceService:
                             status=e.status_code,
                             error=str(e),
                         )
-                        # The callers end the stream with this error.
-                        raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+                        # The callers end the stream with this error. A 401 or 403
+                        # is about MindRouter's access to the server, not the user's.
+                        code = 502 if e.status_code in server_keys.REFUSED else e.status_code
+                        raise HTTPException(status_code=code, detail=str(e)) from e
                     # Nothing was sent yet: the same as an answer with this
                     # status, so it is retried or passed on below.
                     raise httpx.HTTPStatusError(
@@ -3076,6 +3123,11 @@ class InferenceService:
                 last_error = e
 
             except httpx.HTTPStatusError as e:
+                if self._was_refused(e):
+                    await self._refused_by_server(e, job, backend, attempt)
+                    refused_backends.add(backend.id)
+                    last_error = e
+                    continue
                 if e.response.status_code < 500:
                     # 4xx — not retryable, but must release slot
                     await self._scheduler.on_job_failed(job, backend.id)
@@ -3180,6 +3232,7 @@ class InferenceService:
                 await self._charge_live_failure(backend.id, charged_backends)
                 last_error = e
 
+        self._raise_if_refused(last_error)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"All {max_attempts} streaming attempts failed. Last error: {last_error}",

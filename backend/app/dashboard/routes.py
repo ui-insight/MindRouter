@@ -53,11 +53,13 @@ from backend.app.core.rpm_limits import (
     reset_rpm_settings_cache,
 )
 from backend.app.core.server_answers import MAX_MODELS, fetch, model_name, server_client
+from backend.app.core.server_keys import is_private
 from backend.app.db import crud, chat_crud
 from backend.app.db.models import (
     ENGINE_LABELS, ApiKeyStatus, BackendEngine, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole,
 )
 from backend.app.db.session import get_async_db, get_async_db_context
+from backend.app.services import server_key_check
 from backend.app.services.inference import InferenceService
 from backend.app.logging_config import get_logger
 from backend.app.security import generate_api_key, hash_password, verify_password
@@ -130,6 +132,7 @@ templates.env.globals["version"] = get_settings().app_version
 # through each route. See backend/app/services/branding.py.
 from backend.app.services import branding as branding_service  # noqa: E402
 templates.env.globals["branding"] = branding_service.get_branding
+templates.env.globals["is_private"] = is_private
 templates.env.filters["safe_link"] = branding_service.safe_link
 # base.html gates the Images nav link on image_access(user): the flag is
 # tri-state, so a raw truthiness test hides the link from every inheriting
@@ -2577,7 +2580,7 @@ async def register_node(
 
         hostname_val = hostname if hostname else None
         sidecar_url_val = sidecar_url if sidecar_url else None
-        sidecar_key_val = sidecar_key if sidecar_key else None
+        sidecar_key_val = (sidecar_key or "").strip() or None
 
         registry = get_registry()
         await registry.register_node(
@@ -2597,6 +2600,79 @@ async def register_node(
         return RedirectResponse(url="/admin/nodes?success=registered", status_code=302)
     except Exception:
         return RedirectResponse(url="/admin/nodes?error=Registration+failed", status_code=302)
+
+
+@dashboard_router.post("/admin/nodes/{node_id}/keys")
+async def change_node_keys(
+    request: Request,
+    node_id: int,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Set or remove the node's server key, or remove its separate sidecar key.
+
+    The body has one of ``{"server_key": "..."}``, ``{"server_key": null}`` and
+    ``{"sidecar_key": null}``. No answer ever contains a key."""
+    node, refusal = await _node_for_admin(request, node_id, db)
+    if refusal:
+        return refusal
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if body == {"sidecar_key": None}:
+        changes = {"_clear_fields": ["sidecar_key"]}
+    elif isinstance(body, dict) and set(body) == {"server_key"}:
+        key = body["server_key"]
+        changes = {"_clear_fields": ["server_key"]} if key is None else {
+            "server_key": key.strip() if isinstance(key, str) else ""  # "" is refused below
+        }
+    else:
+        return JSONResponse({"ok": False, "error": "Nothing to change"}, status_code=400)
+    try:
+        await server_key_check.check_change(db, node, changes)
+    except server_key_check.KeyNotSaved as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=e.status_code)
+    await get_registry().update_node(node_id, **changes)
+    async with get_async_db_context() as audit_db:
+        await crud.log_admin_action(
+            audit_db, user_id=get_session_user_id(request), action="node.keys",
+            entity_type="node", entity_id=str(node_id),
+            after_value=body,  # stored without the key
+            ip_address=get_client_ip(request),
+        )
+        await audit_db.commit()
+    return JSONResponse({"ok": True})
+
+
+@dashboard_router.post("/admin/nodes/{node_id}/check-key")
+async def check_node_key(
+    request: Request,
+    node_id: int,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """How each address of the node reacts to its key, and to a request without it."""
+    node, refusal = await _node_for_admin(request, node_id, db)
+    if refusal:
+        return refusal
+    return JSONResponse({
+        "ok": True,
+        "server_key_set": bool(node.server_key),
+        "addresses": await server_key_check.check(db, node),
+    })
+
+
+async def _node_for_admin(request: Request, node_id: int, db: AsyncSession):
+    """The node, or the answer for somebody who may not change it."""
+    user_id = get_session_user_id(request)
+    if not user_id:
+        return None, JSONResponse({"ok": False, "error": "Not authenticated"}, status_code=401)
+    user = await crud.get_user_by_id(db, user_id)
+    if not user or (not user.group or not user.group.is_admin):
+        return None, JSONResponse({"ok": False, "error": "Forbidden"}, status_code=403)
+    node = await crud.get_node_by_id(db, node_id)
+    if not node:
+        return None, JSONResponse({"ok": False, "error": "Node not found"}, status_code=404)
+    return node, None
 
 
 @dashboard_router.post("/admin/nodes/{node_id}/edit")
@@ -7588,6 +7664,8 @@ async def admin_backup_restore(
 
     try:
         summary = await crud.import_config_tables(db, data)
+        # Every process reads the restored servers and their keys, this one too.
+        await crud.bump_registry_version(db)
         await crud.log_admin_action(
             db, user_id=user_id, action="backup.restore",
             entity_type="config",

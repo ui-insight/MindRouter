@@ -26,6 +26,7 @@ from typing import Any, Dict, Protocol
 
 import httpx
 
+from backend.app.core import server_keys
 from backend.app.services.video_worker_client import (
     WorkerFetchError,
     WorkerSubmitError,
@@ -87,10 +88,12 @@ class HttpMeshWorkerClient:
     async def submit(self, base_url: str, payload: Dict[str, Any]) -> str:
         url = f"{base_url.rstrip('/')}/v1/meshes"
         try:
-            async with httpx.AsyncClient(timeout=self._control_timeout, verify=_tls_verify()) as client:
+            async with server_keys.client(timeout=self._control_timeout, verify=_tls_verify()) as client:
                 resp = await client.post(url, json=payload, headers=self._headers())
         except httpx.HTTPError as exc:
             raise WorkerSubmitError(f"submit connect error: {type(exc).__name__}", retryable=True) from exc
+        if resp.status_code in server_keys.REFUSED:
+            raise WorkerSubmitError(f"the 3D server refused MindRouter ({resp.status_code})", retryable=True)
         # 503 = the worker's queue is full: transient, try again later.
         if resp.status_code >= 500:
             raise WorkerSubmitError(f"submit {resp.status_code}", retryable=True)
@@ -107,7 +110,7 @@ class HttpMeshWorkerClient:
 
     async def poll(self, base_url: str, worker_job_id: str) -> Dict[str, Any]:
         url = f"{base_url.rstrip('/')}/v1/meshes/{worker_job_id}"
-        async with httpx.AsyncClient(timeout=self._control_timeout, verify=_tls_verify()) as client:
+        async with server_keys.client(timeout=self._control_timeout, verify=_tls_verify()) as client:
             resp = await client.get(url, headers=self._headers())
         resp.raise_for_status()
         return resp.json()
@@ -121,7 +124,7 @@ class HttpMeshWorkerClient:
         # (should that ever happen) can never interleave into one.
         tmp_path = f"{dest_path}.{uuid.uuid4().hex[:12]}.part"
         try:
-            async with httpx.AsyncClient(timeout=self._fetch_timeout, verify=_tls_verify()) as client:
+            async with server_keys.client(timeout=self._fetch_timeout, verify=_tls_verify()) as client:
                 async with client.stream(
                     "GET", url, params={"variant": variant}, headers=self._headers()
                 ) as resp:
@@ -148,7 +151,7 @@ class HttpMeshWorkerClient:
     async def cancel(self, base_url: str, worker_job_id: str) -> None:
         url = f"{base_url.rstrip('/')}/v1/meshes/{worker_job_id}"
         try:
-            async with httpx.AsyncClient(timeout=self._control_timeout, verify=_tls_verify()) as client:
+            async with server_keys.client(timeout=self._control_timeout, verify=_tls_verify()) as client:
                 await client.delete(url, headers=self._headers())
         except httpx.HTTPError:
             # Best effort: the worker frees the GPU at its own deadline anyway.

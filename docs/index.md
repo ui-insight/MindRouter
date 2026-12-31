@@ -1101,6 +1101,7 @@ These endpoints are mounted under `/api/admin/`. Authorization is not uniform:
 | PATCH | `/api/admin/nodes/{id}` | Update node properties |
 | DELETE | `/api/admin/nodes/{id}` | Delete a node (fails if backends reference it) |
 | POST | `/api/admin/nodes/{id}/refresh` | Force-refresh sidecar data |
+| POST | `/api/admin/nodes/{id}/check-key` | Ask each server of the node whether it accepts MindRouter's key and whether it needs one (see [Server Keys](#server-keys)) |
 
 #### User Management
 
@@ -1588,6 +1589,8 @@ curl -X POST http://localhost:8000/api/admin/nodes/register \
   }'
 ```
 
+Leave out `sidecar_key` only when the sidecar has an `https` address and uses the server key: see [Server Keys](#server-keys).
+
 **Register a backend on that node:**
 ```bash
 curl -X POST http://localhost:8000/api/admin/backends/register \
@@ -1788,6 +1791,20 @@ The canonical pair is `think` (bool) + `reasoning_effort` (gateway level). A leg
 
 ## Telemetry & Monitoring
 
+### Server Keys
+
+Inference servers usually answer anybody who can reach them, past MindRouter's API keys, quotas and audit log. A **server key** closes that way: MindRouter sends it with every request to that server, and a small nginx file on the server refuses requests without it. The same file can check MindRouter's address, alone or together with the key. [server-keys.md](server-keys.md) has the steps for the server.
+
+- **One key per server (node), for everything on it:** its models, scan, decision, speech and image services, and its sidecar. MindRouter sends it in the `X-MindRouter-Server-Key` header.
+- **On Admin → Nodes**, *Create key* makes one in the browser and shows it once; MindRouter never shows a saved key again. *Check* asks each server on the node whether it lets MindRouter in, and whether it also answers without a key. A key alone protects nothing: the server must ask for it.
+- **With the API**, set `server_key` with `PATCH /api/admin/nodes/{id}` or when registering a node, and remove it with `null`. It has 32 to 46 characters (letters, digits, `-` and `_`) and must differ for every node. Answers only contain `server_key_set`.
+- **MindRouter tests a change before saving it.** If a server that accepts MindRouter today would refuse it afterwards, the change is not saved (409). Servers that do not answer are not counted. *Check* covers the backends of the node and its sidecar. The test covers the backends, and the sidecar only when a key is removed: after replacing a server key that the sidecar uses, give the sidecar the new one too. Neither covers a service that is only an address in the settings.
+- **The key is never sent over plain `http`** (except to `localhost`), nor to a model server address that two nodes share. If `INTERNAL_TLS_VERIFY` is off, somebody who can redirect the connection can read it.
+- **Sidecar:** a node's `sidecar_key` is used for the sidecar while there is one. Without it, a sidecar with an `https` address gets the server key.
+- **When a server refuses MindRouter** (401 or 403), another server of the same model takes the request. If there is none, a chat, completion, embedding, rerank, score or image request gets a 503 that says the problem is not the user's API key, and `backend_refused_mindrouter` is logged. Other services answer 502 and log the status. Once a health check was refused too, the model counts as unavailable.
+- **All MindRouter processes** use a changed key within five minutes.
+- **Backups:** a restored database dump, or a configuration backup restored into a new database, has the keys from the time of the backup. Compare them with the servers. A configuration backup does not change nodes that exist.
+
 ### GPU Sidecar Agent
 
 Each GPU node runs a lightweight FastAPI sidecar agent (`sidecar/gpu_agent.py`) that exposes per-GPU hardware metrics:
@@ -1802,7 +1819,7 @@ Each GPU node runs a lightweight FastAPI sidecar agent (`sidecar/gpu_agent.py`) 
 - Device identity (name, UUID, compute capability)
 - Driver and CUDA versions
 
-**Authentication:** Requires `SIDECAR_SECRET_KEY` env var. All requests must include `X-Sidecar-Key` header (constant-time comparison).
+**Authentication:** Requires `SIDECAR_SECRET_KEY` env var. All requests must include `X-Sidecar-Key` header (constant-time comparison). It can be the [server key](#server-keys) or a key of its own.
 
 **What MindRouter accepts:** A sidecar runs on another machine, so its answer is checked like any other input. MindRouter accepts at most 1 MB of data, uncompressed and within `SIDECAR_TIMEOUT` (after a timeout it asks once more), and at most 64 GPUs per node, each with its own index from 0 to 63. A value outside its possible range is stored as missing, text is cut to the length of its column, and control characters are removed. An answer that is not usable at all counts as a failed poll (`sidecar_bad_answer` in the app's log). These checks cannot tell whether a plausible value is true.
 

@@ -52,6 +52,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 from prometheus_client import Counter
 
+from backend.app.core import server_keys
 from backend.app.core.image_formats import DOCUMENT_FORMATS
 from backend.app.logging_config import get_logger
 
@@ -244,7 +245,7 @@ def new_client(config: MattingConfig) -> httpx.AsyncClient:
 
     verify = bool(getattr(get_settings(), "internal_tls_verify", True))
     timeout = httpx.Timeout(connect=10.0, read=config.timeout, write=config.timeout, pool=10.0)
-    return httpx.AsyncClient(timeout=timeout, verify=verify)
+    return server_keys.client(timeout=timeout, verify=verify)
 
 
 async def _request_matte(client: httpx.AsyncClient, image_bytes: bytes, config: MattingConfig) -> bytes:
