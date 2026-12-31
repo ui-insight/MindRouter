@@ -41,8 +41,6 @@ import codecs
 import json
 from typing import Any, AsyncIterator, Dict, List, Union
 
-from backend.app.core.server_keys import REFUSED
-
 
 class BackendStreamError(Exception):
     """A model server reported an error inside a stream it had answered with 200.
@@ -89,8 +87,7 @@ def raise_for_stream_error(data: Dict[str, Any]) -> None:
         message = error.get("message") or json.dumps(error)
     raise BackendStreamError(
         f"The model server reported an error: {str(message)[:2000]}",
-        # 401 and 403 are about MindRouter's access to the server, not the user's.
-        code if isinstance(code, int) and 400 <= code < 500 and code not in REFUSED else 502,
+        code if isinstance(code, int) and 400 <= code < 500 else 502,
         {"error": error},
     )
 

@@ -2623,7 +2623,9 @@ async def change_node_keys(
         changes = {"_clear_fields": ["sidecar_key"]}
     elif isinstance(body, dict) and set(body) == {"server_key"}:
         key = body["server_key"]
-        changes = {"_clear_fields": ["server_key"]} if key is None else {"server_key": str(key).strip()}
+        changes = {"_clear_fields": ["server_key"]} if key is None else {
+            "server_key": key.strip() if isinstance(key, str) else ""  # "" is refused below
+        }
     else:
         return JSONResponse({"ok": False, "error": "Nothing to change"}, status_code=400)
     try:

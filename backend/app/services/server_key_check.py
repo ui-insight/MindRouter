@@ -21,7 +21,7 @@ from typing import Any, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.server_answers import BadAnswer, fetch, server_client
-from backend.app.core.server_keys import HEADER, KEY_FORM, REFUSED, ServerKeys, sidecar_key
+from backend.app.core.server_keys import HEADER, KEY_FORM, REFUSED, ServerKeys, is_private, sidecar_key
 from backend.app.db import crud
 from backend.app.db.models import BackendEngine
 from backend.app.settings import get_settings
@@ -137,7 +137,10 @@ async def check_change(db: AsyncSession, node: Any, changes: dict) -> None:
     does the sidecar when the server key is replaced: it knows one key at a time,
     so it can only follow afterwards, and it carries no requests of users.
     """
-    cleared = changes.get("_clear_fields", [])
+    cleared = [
+        field for field in changes.get("_clear_fields", [])
+        if field != "sidecar_key" or node is not None and node.sidecar_key  # else there is none to remove
+    ]
     key = changes.get("server_key")
     nodes = await crud.get_all_nodes(db) if key is not None else []
     if key is not None:
@@ -177,11 +180,18 @@ async def check_change(db: AsyncSession, node: Any, changes: dict) -> None:
     refused = await asyncio.gather(*(locks_out(old, new) for old, new in pairs))
     names = ", ".join(old.name for (old, _), r in zip(pairs, refused) if r)
     if names:
+        if only_sidecar_key and names == "sidecar" and not is_private(after.sidecar_url):
+            key = None  # a new server key never goes there: the sidecar needs the key being removed
         what = "does not accept this key yet" if key is not None else "still asks for the key you are removing"
         first = "Change the server first, then save here."
         if key is None and names == "sidecar":
             if only_sidecar_key:
                 first = "Give the sidecar the server key first. That works only with an https address."
+            elif changes.get("sidecar_key"):
+                first = (
+                    "Check the sidecar key you entered. If it is right, open the sidecar's port "
+                    "in the gate on the server first."
+                )
             elif after.sidecar_key:
                 first = "Open the sidecar's port in the gate on the server first."
             else:

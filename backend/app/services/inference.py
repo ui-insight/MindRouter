@@ -65,7 +65,7 @@ from backend.app.core.translators.vllm_out import (
 )
 from backend.app.core.quota_budget import effective_token_budget, token_quota_exceeded
 from backend.app.core.rpm_limits import enforce_rpm
-from backend.app.core.server_answers import MAX_COLUMN_INT, whole_number
+from backend.app.core.server_answers import MAX_COLUMN_INT, text as one_line, whole_number
 from backend.app.db import crud
 from backend.app.db.models import ApiKey, Backend, BackendEngine, BackendStatus, Modality, User
 from backend.app.logging_config import get_logger
@@ -2570,6 +2570,8 @@ class InferenceService:
             backend_id=backend.id,
             status=error.response.status_code,
             attempt=attempt + 1,
+            # Only here: the user is told to ask the administrator.
+            detail=one_line(error.response.text, 300),
         )
         await self._scheduler.on_job_failed(job, backend.id)
 
@@ -3081,8 +3083,10 @@ class InferenceService:
                             status=e.status_code,
                             error=str(e),
                         )
-                        # The callers end the stream with this error.
-                        raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+                        # The callers end the stream with this error. A 401 or 403
+                        # is about MindRouter's access to the server, not the user's.
+                        code = 502 if e.status_code in server_keys.REFUSED else e.status_code
+                        raise HTTPException(status_code=code, detail=str(e)) from e
                     # Nothing was sent yet: the same as an answer with this
                     # status, so it is retried or passed on below.
                     raise httpx.HTTPStatusError(

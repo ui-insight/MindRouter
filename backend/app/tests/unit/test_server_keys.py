@@ -27,11 +27,11 @@ from backend.app.core.server_keys import HEADER, ServerKeys, ServerRefused
 from backend.app.core.telemetry import registry as registry_mod
 from backend.app.core.telemetry.adapters.ollama import OllamaAdapter
 from backend.app.core.telemetry.adapters.vllm import VLLMAdapter
-from backend.app.core.text_stream import BackendStreamError, raise_for_stream_error
+from backend.app.core.text_stream import raise_for_stream_error
 from backend.app.dashboard import routes
 from backend.app.db import crud
 from backend.app.db.models import BackendEngine, BackendStatus, Base, Node, NodeStatus
-from backend.app.services import mesh_worker_client, server_key_check, video_worker_client
+from backend.app.services import inference, mesh_worker_client, server_key_check, video_worker_client
 from backend.app.services.decisions import DecisionBackendError, vllm_logprobs
 from backend.app.services.decisions.schema import BooleanQuestion, DecisionRequest
 from backend.app.tests.unit.test_single_backend_breaker import JOB, REQUEST, _service, _status_error
@@ -433,11 +433,42 @@ def test_a_refusing_server_is_not_asked_again_but_a_stumbling_one_is(monkeypatch
     assert svc.attempts == [1, 2, 2]
 
 
-@pytest.mark.parametrize("code,shown", [(401, 502), (403, 502), (400, 400), (404, 404), (500, 502)])
-def test_a_refusal_inside_a_stream_is_not_the_users_either(code, shown):
-    with pytest.raises(BackendStreamError) as error:
-        raise_for_stream_error({"error": {"message": "no", "code": code}})
-    assert error.value.status_code == shown
+@pytest.mark.parametrize("code", [401, 403])
+@pytest.mark.parametrize("servers", [1, 2])
+def test_a_refusal_inside_a_stream_is_not_the_users_either(monkeypatch, code, servers):
+    """Before the first text it is a refusal like any other: every server is asked
+    once, and nobody's requests can take a server offline."""
+    svc = _service(monkeypatch, [], backends=tuple(range(1, servers + 1)))
+    late = False
+
+    async def stream(request, backend):
+        svc.attempts.append(backend.id)
+        backend.url = "https://gpu-1:8001"
+        if late:
+            yield {"text": "Hel"}
+        raise_for_stream_error({"error": {"message": "policy 12", "code": code}})
+        yield
+
+    svc._proxy_stream_request = stream
+    with pytest.raises(HTTPException) as error:
+        _run(svc, True)
+    assert (error.value.status_code, error.value.detail) == (503, server_keys.REFUSED_DETAIL)
+    assert svc.attempts == list(range(1, servers + 1)) and svc._registry.failures == []
+    late = True
+    with pytest.raises(HTTPException) as error:
+        _run(svc, True)
+    assert error.value.status_code == 502
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_the_administrator_finds_the_servers_reason_in_the_log(monkeypatch, streaming):
+    logged = MagicMock()
+    monkeypatch.setattr(inference, "logger", logged)
+    with pytest.raises(HTTPException) as error:
+        _run(_gated(monkeypatch, {1: False}), streaming)
+    assert "401 from" not in str(error.value.detail)
+    entry = next(c for c in logged.error.call_args_list if c.args == ("backend_refused_mindrouter",))
+    assert "401 from https://gpu-1:8001" in entry.kwargs["detail"]
 
 
 @pytest.mark.parametrize("status", [401, 403])
@@ -586,7 +617,9 @@ HTTP, HTTPS = "http://gpu-1:8007", "https://gpu-1:8007"
     (HTTP, None, SIDECAR, {"_clear_fields": ["server_key"]}, None),
     (HTTPS, None, SIDECAR, {"_clear_fields": ["server_key"]}, None),
     # Its own key works, and goes in the same request in which the server gets one.
-    (HTTP, SIDECAR, SIDECAR, {"server_key": NEW, "_clear_fields": ["sidecar_key"]}, "does not accept"),
+    (HTTP, SIDECAR, SIDECAR, {"server_key": NEW, "_clear_fields": ["sidecar_key"]}, "https"),
+    (HTTP, None, SIDECAR, {"server_key": NEW, "_clear_fields": ["sidecar_key"]}, None),  # there was none
+    (HTTPS, None, KEY, {"server_key": NEW, "_clear_fields": ["sidecar_key"]}, None),
     (HTTPS, SIDECAR, SIDECAR, {"server_key": NEW, "_clear_fields": ["sidecar_key"]}, "does not accept"),
     # The address changes in the same request.
     (HTTPS, None, KEY, {"_clear_fields": ["server_key", "sidecar_url"]}, None),
@@ -594,12 +627,13 @@ HTTP, HTTPS = "http://gpu-1:8007", "https://gpu-1:8007"
     (HTTPS, SIDECAR, KEY, {"sidecar_url": HTTP, "_clear_fields": ["sidecar_key"]}, "https"),
     # What to do depends on who refuses: the sidecar, or the gate in front of it.
     (HTTPS, None, KEY, {"_clear_fields": ["server_key"]}, "under Edit"),
-    (HTTPS, SIDECAR, KEY, {"_clear_fields": ["server_key"]}, "in the gate"),
+    (HTTPS, SIDECAR, KEY, {"_clear_fields": ["server_key"]}, "Open the sidecar's port"),
+    (HTTPS, None, KEY, {"_clear_fields": ["server_key"], "sidecar_key": "mistyped"}, "you entered"),
 ])
 async def test_the_sidecar_in_a_change(database, servers, monkeypatch, url, own_key, knows, change, message):
     database.nodes[0].sidecar_url, database.nodes[0].sidecar_key = url, own_key
     servers.accept = {8001: None, 11434: None, 8007: {knows}}
-    if message == "in the gate":  # it wants the server key in the gate's own header
+    if message and "port" in message:  # it wants the server key in the gate's own header
         monkeypatch.setattr(server_key_check, "_accepts", AsyncMock(
             side_effect=lambda address, headers: not address.is_sidecar or headers.get(server_keys.HEADER) == KEY))
     try:
@@ -688,7 +722,7 @@ async def test_the_page_saves_and_removes_keys(admin, servers):
     assert NEW not in str([crud._hide_secrets(entry["after_value"]) for entry in logged])
 
 
-@pytest.mark.parametrize("body", [b"", b"no json", b"[]", {}, {"sidecar_key": "x"}, {"server_key": KEY, "name": "x"}, {"server_key": 5}])
+@pytest.mark.parametrize("body", [b"", b"no json", b"[]", {}, {"sidecar_key": "x"}, {"server_key": KEY, "name": "x"}, {"server_key": 5}, {"server_key": int("7" * 40)}])
 async def test_the_page_takes_nothing_else(admin, body):
     status, answer = await admin.post(body)
     assert status == 400 and not answer["ok"]

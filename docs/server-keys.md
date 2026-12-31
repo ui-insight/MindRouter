@@ -169,7 +169,7 @@ These are the right answers. 401 means refused. 200 means let in; it is the answ
 | `key` | 401 / 401 / 200 | 401 / 401 / 200 |
 | `both` | 401 / 401 / 401 | 401 / 401 / 200 |
 
-This test does not work for the sidecar's port (8007). The sidecar asks for its own key as well, and answers 401 every time. Use *Check* there, and the gate log: `"gate":"refuse"` means that the gate refused, `"gate":"pass"` that the sidecar did.
+This test does not work for the sidecar's port (8007). The sidecar asks for its own key as well, and answers 401 every time. Use *Check* there. If it says *Refused*, look at the new lines of the gate log for this port. Every *Check* also asks once without the key; that leaves one line with `"key":"missing"` (none in the mode `address`), which does not count. If there is another new line with `"gate":"refuse"`, the gate refused. If there is none, the sidecar did: the gate lets in a call with the right key from a listed address and does not write it down.
 
 For an Ollama server, also try to delete a model that does not exist. From another machine and without a key the answer must be 401, also in the mode `log`:
 
