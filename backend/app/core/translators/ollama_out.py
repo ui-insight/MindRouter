@@ -19,6 +19,8 @@ import time
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 from backend.app.core.text_stream import Utf8StreamDecoder, end_last_line, incomplete_stream, raise_for_stream_error
+from backend.app.core.server_answers import MAX_COLUMN_INT, whole_number
+from backend.app.core.whole_characters import whole_characters
 from backend.app.core.canonical_schemas import (
     CanonicalChatRequest,
     CanonicalChatResponse,
@@ -244,14 +246,7 @@ class OllamaOutTranslator:
         )
 
         # Extract usage info
-        usage = UsageInfo(
-            prompt_tokens=ollama_response.get("prompt_eval_count", 0),
-            completion_tokens=ollama_response.get("eval_count", 0),
-            total_tokens=(
-                ollama_response.get("prompt_eval_count", 0)
-                + ollama_response.get("eval_count", 0)
-            ),
-        )
+        usage = OllamaOutTranslator._usage(ollama_response)
 
         return CanonicalChatResponse(
             id=request_id,
@@ -305,7 +300,7 @@ class OllamaOutTranslator:
                     continue
 
                 try:
-                    data = json.loads(line)
+                    data = json.loads(whole_characters(line))
                     raise_for_stream_error(data)
 
                     message = data.get("message", {})
@@ -358,14 +353,7 @@ class OllamaOutTranslator:
                     # Include usage in final chunk, if the server counted
                     usage = None
                     if is_done and ("prompt_eval_count" in data or "eval_count" in data):
-                        usage = UsageInfo(
-                            prompt_tokens=data.get("prompt_eval_count", 0),
-                            completion_tokens=data.get("eval_count", 0),
-                            total_tokens=(
-                                data.get("prompt_eval_count", 0)
-                                + data.get("eval_count", 0)
-                            ),
-                        )
+                        usage = OllamaOutTranslator._usage(data)
 
                     yield CanonicalStreamChunk(
                         id=request_id or f"chatcmpl-{int(time.time())}",
@@ -413,6 +401,19 @@ class OllamaOutTranslator:
         )
 
     @staticmethod
+    def _usage(answer: Dict[str, Any]) -> UsageInfo:
+        """The server's token counts. One that cannot be is 0, as on /api/chat."""
+        prompt_tokens, completion_tokens = (
+            whole_number(answer.get(key), 0, MAX_COLUMN_INT // 2) or 0  # their sum has a column too
+            for key in ("prompt_eval_count", "eval_count")
+        )
+        return UsageInfo(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+        )
+
+    @staticmethod
     def _translate_message(msg: CanonicalMessage) -> Dict[str, Any]:
         """Translate canonical message to Ollama format."""
         result: Dict[str, Any] = {
@@ -457,7 +458,7 @@ class OllamaOutTranslator:
                 args = tc.function.arguments
                 if isinstance(args, str):
                     try:
-                        args = json.loads(args)
+                        args = json.loads(whole_characters(args))
                     except (json.JSONDecodeError, TypeError):
                         args = {}
                 result["tool_calls"].append({

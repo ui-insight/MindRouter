@@ -27,6 +27,8 @@ chunk, so text comes out whole. Bytes that are not valid UTF-8 at all become
 U+FFFD instead of ending the stream: one bad byte from a model is not worth a
 failed request.
 
+``read_event`` reads the JSON of one event from vLLM.
+
 ``raise_for_stream_error`` finds an error that a server reports inside a
 stream. The status was already sent as 200 by then, so nothing else shows it.
 ``incomplete_stream`` is the error for a stream that just stops.
@@ -39,7 +41,44 @@ as Ollama does when it only loads a model. The readers wait for that break.
 
 import codecs
 import json
+import math
 from typing import Any, AsyncIterator, Dict, List, Union
+
+from backend.app.core.whole_characters import whole_characters
+
+
+def _refuse(name: str) -> None:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _finite(digits: str) -> float:
+    number = float(digits)
+    return number if math.isfinite(number) else _refuse(digits)
+
+
+def _whole(digits: str) -> Union[int, float]:
+    if len(digits) < 19 or -2**63 <= int(digits) < 2**64:
+        return int(digits)
+    return _finite(digits)
+
+
+_EVENT = json.JSONDecoder(parse_constant=_refuse, parse_float=_finite, parse_int=_whole)
+
+
+def read_event(text: str) -> Any:
+    """The JSON of one event from vLLM. Half a character becomes U+FFFD.
+
+    The fields of an event are passed on as they are, so this is stricter than
+    Python: NaN and infinite numbers are errors, and a whole number beyond 64
+    bits becomes a float. Every error is a ``json.JSONDecodeError``, also for
+    nesting that is too deep.
+    """
+    try:
+        return _EVENT.decode(whole_characters(text))
+    except json.JSONDecodeError:
+        raise
+    except (ValueError, RecursionError) as e:
+        raise json.JSONDecodeError(str(e), "", 0) from None
 
 
 class BackendStreamError(Exception):

@@ -32,6 +32,7 @@ from backend.app.core.canonical_schemas import (
     TextContent,
 )
 from backend.app.core.reasoning import history_reasoning_text
+from backend.app.core.whole_characters import whole_characters
 
 
 class AnthropicInTranslator:
@@ -204,7 +205,7 @@ class AnthropicInTranslator:
                     # Parse JSON string arguments to dict for Anthropic format
                     if isinstance(args, str):
                         try:
-                            args = json.loads(args)
+                            args = json.loads(whole_characters(args))
                         except (json.JSONDecodeError, TypeError):
                             args = {}
                     content_blocks.append({

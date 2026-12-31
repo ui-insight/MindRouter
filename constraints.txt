@@ -97,7 +97,6 @@ opentelemetry-proto==1.45.3
 opentelemetry-sdk==1.45.3
 opentelemetry-semantic-conventions==0.66b3
 opentelemetry-util-http==0.66b3
-orjson==3.12.0
 packaging==26.3
 passlib==1.7.4
 pdf2image==1.17.0
