@@ -14,14 +14,20 @@
 
 """Canonical schema to vLLM (OpenAI-compatible) API format translator."""
 
+import json
 import re
 import time
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
-import orjson
 import structlog
 
-from backend.app.core.text_stream import Utf8StreamDecoder, end_last_line, incomplete_stream, raise_for_stream_error
+from backend.app.core.text_stream import (
+    Utf8StreamDecoder,
+    end_last_line,
+    incomplete_stream,
+    raise_for_stream_error,
+    read_event,
+)
 from backend.app.core.canonical_schemas import (
     CanonicalChatRequest,
     CanonicalChatResponse,
@@ -534,8 +540,8 @@ class VLLMOutTranslator:
                             return
 
                         try:
-                            data = orjson.loads(data_str)
-                        except orjson.JSONDecodeError:
+                            data = read_event(data_str)
+                        except json.JSONDecodeError:
                             continue
                         raise_for_stream_error(data)
 

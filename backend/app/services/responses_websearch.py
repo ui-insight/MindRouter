@@ -57,6 +57,7 @@ from backend.app.core.translators.responses_in import (
     _gen_id,
 )
 from backend.app.core.translators import responses_stream as rs
+from backend.app.core.whole_characters import whole_characters
 from backend.app.logging_config import get_logger
 from backend.app.services.search.dlp_gate import WebSearchBlockedError
 from backend.app.settings import get_settings
@@ -153,7 +154,7 @@ def build_web_search_call_item(query: str) -> Dict[str, Any]:
 
 def _parse_query(arguments: str) -> str:
     try:
-        parsed = json.loads(arguments or "{}")
+        parsed = json.loads(whole_characters(arguments or "{}"))
         if isinstance(parsed, dict) and parsed.get("query"):
             return str(parsed["query"])
     except (json.JSONDecodeError, TypeError):

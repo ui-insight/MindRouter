@@ -22,7 +22,6 @@ from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, NamedTuple, Optional, Set, Tuple
 
 import httpx
-import orjson
 import tiktoken
 from fastapi import HTTPException, Request, status
 from opentelemetry import trace
@@ -66,12 +65,29 @@ from backend.app.core.translators.vllm_out import (
 from backend.app.core.quota_budget import effective_token_budget, token_quota_exceeded
 from backend.app.core.rpm_limits import enforce_rpm
 from backend.app.core.server_answers import MAX_COLUMN_INT, text as one_line, whole_number
+from backend.app.core.whole_characters import whole_characters
 from backend.app.db import crud
 from backend.app.db.models import ApiKey, Backend, BackendEngine, BackendStatus, Modality, User
 from backend.app.logging_config import get_logger
 from backend.app.settings import get_settings
 
 logger = get_logger(__name__)
+
+# One encoder for every event of a stream: json.dumps would make one per call.
+_compact_json = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+
+
+def _stream_event(chunk: Dict[str, Any]) -> bytes:
+    """``chunk`` as one server-sent event."""
+    return b"data: " + _compact_json(chunk).encode() + b"\n\n"
+
+
+def _answer_json(response: httpx.Response) -> Any:
+    """``response.json()`` without halves of characters. The bytes are decoded as
+    json.loads does it, whatever charset the server names."""
+    body = response.content
+    return json.loads(whole_characters(body.decode(json.detect_encoding(body), "surrogatepass")))
+
 
 # What routing answers when a configured model has no healthy backend: the
 # status, wording and Retry-After of the API surfaces' availability check
@@ -1366,7 +1382,7 @@ class InferenceService:
                 # exclude_none serialization) and coalesce socket writes
                 if as_text_completion:
                     chunk = chat_to_text_completion(chunk)
-                event = b"data: " + orjson.dumps(chunk) + b"\n\n"
+                event = _stream_event(chunk)
                 out = coalescer.add(event, force=force_flush)
                 if out is not None:
                     yield out
@@ -3275,7 +3291,7 @@ class InferenceService:
         async with self._make_inference_client() as client:
             response = await client.post(url, json=payload)
             response.raise_for_status()
-            data = response.json()
+            data = _answer_json(response)
 
         # Translate response to OpenAI format
         if backend.engine == BackendEngine.OLLAMA:
@@ -3636,7 +3652,7 @@ class InferenceService:
         async with self._make_inference_client() as client:
             response = await client.post(url, json=payload)
             response.raise_for_status()
-            data = response.json()
+            data = _answer_json(response)
 
         # Convert OpenAI format to Ollama format when backend is not Ollama
         if backend.engine != BackendEngine.OLLAMA:
@@ -3715,7 +3731,7 @@ class InferenceService:
                     args = func.get("arguments", "")
                     if isinstance(args, str):
                         try:
-                            args = json.loads(args)
+                            args = json.loads(whole_characters(args))
                         except (json.JSONDecodeError, TypeError):
                             args = {}
                     ollama_tool_calls.append({
@@ -3754,7 +3770,7 @@ class InferenceService:
             if not text and (last["done_reason"] != "length" or func is not functions[-1]):
                 text = "{}"   # a tool without arguments: only the last call can be cut off
             try:
-                args = json.loads(text, strict=False)   # a raw line break in a string is fine
+                args = json.loads(whole_characters(text), strict=False)   # a raw line break in a string is fine
             except json.JSONDecodeError:
                 args = text
             if args is None:
@@ -3818,7 +3834,7 @@ class InferenceService:
                                 yield end
                             return
                         try:
-                            data = json.loads(data_str)
+                            data = json.loads(whole_characters(data_str))
                         except json.JSONDecodeError:
                             continue
                         raise_for_stream_error(data)
@@ -3845,7 +3861,7 @@ class InferenceService:
                     else:
                         # Native Ollama format
                         try:
-                            data = json.loads(line)
+                            data = json.loads(whole_characters(line))
                         except json.JSONDecodeError:
                             continue
                         raise_for_stream_error(data)

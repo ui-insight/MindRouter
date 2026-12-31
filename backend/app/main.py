@@ -752,6 +752,13 @@ def create_app() -> FastAPI:
         **_docs_kwargs,
     )
 
+    # Half an emoji in a request would fail it later. Registered first, so it is
+    # the innermost: what the guards below refuse is not looked at.
+    # The decisions API refuses it itself (422): it answers with the caller's own
+    # names for the options, and those must not change.
+    from backend.app.core.whole_characters import WholeCharactersMiddleware
+    app.add_middleware(WholeCharactersMiddleware, not_for=("/v1/decisions", "/v1/systemone"))
+
     # CORS middleware
     app.add_middleware(
         CORSMiddleware,

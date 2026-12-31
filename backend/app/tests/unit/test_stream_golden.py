@@ -1,7 +1,7 @@
 """Golden-stream tests for the vLLM SSE translation + framing pipeline.
 
 The fixture ``fixtures/golden_vllm_stream.json`` was captured from the
-pre-orjson pipeline (Pydantic CanonicalStreamChunk +
+first pipeline (Pydantic CanonicalStreamChunk +
 ``model_dump_json(exclude_none=True, by_alias=True)`` framing).  These
 tests pin the refactored dict pipeline to that exact wire behavior:
 semantically identical JSON per event and identical event partitioning
@@ -20,7 +20,6 @@ T-ms, force/finish, error-path drain, disabled passthrough).
 import json
 import os
 
-import orjson
 import pytest
 
 from backend.app.core.canonical_schemas import (
@@ -33,6 +32,7 @@ from backend.app.core.canonical_schemas import (
 from backend.app.core.stream_coalesce import StreamCoalescer
 from backend.app.core.translators.ollama_out import OllamaOutTranslator
 from backend.app.core.translators.vllm_out import VLLMOutTranslator
+from backend.app.services.inference import _stream_event
 
 FIXTURE_PATH = os.path.join(
     os.path.dirname(__file__), "fixtures", "golden_vllm_stream.json"
@@ -75,7 +75,7 @@ async def _consume(chunk_aiter, include_usage):
             if not choices and not include_usage:
                 continue
 
-        events.append(b"data: " + orjson.dumps(chunk) + b"\n\n")
+        events.append(_stream_event(chunk))
 
         for choice in choices:
             delta = choice.get("delta") or {}
@@ -130,9 +130,9 @@ async def test_golden_scenario(name):
 
 
 @pytest.mark.asyncio
-async def test_pydantic_chunk_normalization_orjson_safe():
+async def test_pydantic_chunk_is_written_as_pydantic_would():
     """The Ollama normalize path (model_dump with a MessageRole enum)
-    must serialize through orjson identically to model_dump_json."""
+    must be written identically to model_dump_json."""
     chunk = CanonicalStreamChunk(
         id="chatcmpl-x",
         created=1700000000,
@@ -149,11 +149,37 @@ async def test_pydantic_chunk_normalization_orjson_safe():
         usage=UsageInfo(prompt_tokens=1, completion_tokens=2, total_tokens=3),
     )
     dumped = chunk.model_dump(exclude_none=True, by_alias=True)
-    via_orjson = json.loads(orjson.dumps(dumped))
+    written = _parse_event(_stream_event(dumped))
     via_pydantic = json.loads(chunk.model_dump_json(exclude_none=True, by_alias=True))
-    assert via_orjson == via_pydantic
-    assert via_orjson["choices"][0]["delta"]["role"] == "assistant"
-    assert via_orjson["choices"][0]["delta"]["reasoning_content"] == "think"
+    assert written == via_pydantic
+    assert written["choices"][0]["delta"]["role"] == "assistant"
+    assert written["choices"][0]["delta"]["reasoning_content"] == "think"
+
+
+def test_an_event_is_compact_utf_8():
+    """The exact bytes: no spaces, no \\u escapes for letters and emoji."""
+    chunk = {"a": 'Ж😀 "q" \\ / \n\x01\x7f\u2028', "b": [1, 1.5, True, None], "c": {}, "d": []}
+    assert _stream_event(chunk) == (
+        'data: {"a":"Ж😀 \\"q\\" \\\\ / \\n\\u0001\x7f\u2028","b":[1,1.5,true,null],"c":{},"d":[]}\n\n'
+    ).encode()
+
+
+@pytest.mark.parametrize("event, text", [
+    ('{"choices": [{"index": 0, "delta": {"content": "a \\ud83d b"}}]}', "a \ufffd b"),
+    ('{"choices": [{"index": 0, "delta": {"content": "\\ud83d\\ude00"}}]}', "😀"),
+    ('{"choices": [' + "9" * 5000 + "]}", None),
+    ("[" * 200_000, None),
+    ('{"choices": [', None),
+    ('{"created": NaN, "choices": [{"index": 0, "delta": {"content": "x"}}]}', None),
+    ('{"choices": [], "usage": {"prompt_tokens": 1e999}}', None),
+], ids=["half an emoji", "an emoji as two codes", "a number too long", "nesting too deep", "cut off", "NaN", "infinite"])
+async def test_an_odd_event_does_not_end_the_stream(event, text):
+    """Python's own reader accepts some of these and gives different errors for others."""
+    say = 'data: {"choices": [{"index": 0, "delta": {"content": "%s"}%s}]}\n\n'
+    stream = [say % ("before ", ""), f"data: {event}\n\n", say % (" after", ', "finish_reason": "stop"'), "data: [DONE]\n\n"]
+    events, *_ = await _consume(VLLMOutTranslator.translate_chat_stream(_aiter(stream), "r", "m"), False)
+    said = [_parse_event(e)["choices"][0]["delta"].get("content") for e in events[:-1]]
+    assert said == ["before ", *([text] if text else []), " after"]
 
 
 @pytest.mark.asyncio

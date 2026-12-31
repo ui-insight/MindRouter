@@ -89,7 +89,7 @@ async def world(monkeypatch):
     monkeypatch.setattr(get_settings(), "secret_key", "k3" * 24)  # importing main starts the app
     from backend.app.main import app
 
-    w = NS(engine=VLLM, answers=[], asked=[], completed=[], failed=[], released=[], charged=[], scanned=[])
+    w = NS(engine=VLLM, answers=[], asked=[], sent=[], completed=[], failed=[], released=[], charged=[], scanned=[])
     registry = MagicMock(report_live_success=AsyncMock(), latency_tracker=AsyncMock())
     registry.resolve_alias.side_effect = lambda m: (m, None)
 
@@ -115,6 +115,7 @@ async def world(monkeypatch):
 
     def answer(request):
         w.asked.append(request.url.host)
+        w.sent.append(request.content)
         body = w.answers.pop(0)
         return httpx.Response(200, json=body) if isinstance(body, dict) else httpx.Response(200, content=body.encode())
 
