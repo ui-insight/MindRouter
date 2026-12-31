@@ -125,6 +125,14 @@ async def test_all_lists_every_kind_with_its_endpoint(site):
     assert "secret" not in site.text and ".test" not in site.text        # neither keys nor addresses
 
 
+async def test_an_embedding_model_without_embed_in_its_name(site):
+    """Ollama says what "bge-m3" is; the type and the capability must agree."""
+    site.servers[1][1].append(("bge-m3", Modality.EMBEDDING))
+    models = await site.ask()
+    assert {n for n, m in models.items() if m["type"] == "embedding"} == {"bge-embed", "bge-m3"}
+    assert {n for n, m in models.items() if m["capabilities"]["embeddings"]} == {"bge-embed", "bge-m3"}
+
+
 @pytest.mark.parametrize("kind,names", [
     ("tts", {"kokoro", "my-voice"}), ("decision", {"clef"}), ("CHAT", {"qwen", "old", "default-llm"}), ("mesh", {"tencent/Hunyuan3D-2.1"})])
 async def test_one_kind(site, kind, names):

@@ -46,6 +46,7 @@ ADDRESSES = [
 EMBEDDINGS = [
     ("/v1/embeddings", {"input": SAY}), ("/v1/embeddings", {"input": ["fine", SAY]}),
     ("/api/embeddings", {"prompt": SAY}), ("/api/embeddings", {"input": ["fine", SAY]}),
+    ("/api/embed", {"input": SAY}), ("/api/embed", {"input": ["fine", SAY]}),
 ]
 ALL = [(path, body, stream) for path, body in ADDRESSES for stream in (False, True)]
 ALL += [(path, body, None) for path, body in EMBEDDINGS]

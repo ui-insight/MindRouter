@@ -203,6 +203,20 @@ class OllamaInTranslator:
         )
 
     @staticmethod
+    def translate_embed_request(data: Dict[str, Any]) -> CanonicalEmbeddingRequest:
+        """Translate a request to Ollama's /api/embed, which takes one text or a
+        list in ``input``. As in Ollama, no ``input`` is an empty list, and a text
+        that is too long is cut unless ``truncate`` is false."""
+        texts = data.get("input")
+        truncate = data.get("truncate")
+        return CanonicalEmbeddingRequest(
+            model=data["model"],
+            input=[] if texts is None else texts,
+            dimensions=data.get("dimensions"),
+            truncate=True if truncate is None else truncate,
+        )
+
+    @staticmethod
     def _translate_message(msg: Dict[str, Any]) -> CanonicalMessage:
         """Translate a single Ollama message to canonical format."""
         role_str = msg.get("role", "user")

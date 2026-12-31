@@ -409,6 +409,7 @@ _BY_MODEL = [
     ("/v1/responses/input_tokens", {"input": "hi"}),
     ("/v1/embeddings", {"input": "hi"}),
     ("/api/embeddings", {"prompt": "hi"}),
+    ("/api/embed", {"input": "hi"}),
     ("/v1/rerank", {"query": "a", "documents": ["b"]}),
     ("/v1/score", {"text_1": "a", "text_2": "b"}),
     ("/v1/images/generations", {"prompt": "a hedgehog"}),

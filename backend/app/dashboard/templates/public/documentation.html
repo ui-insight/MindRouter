@@ -525,6 +525,8 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
   -H "Authorization: Bearer mr2_your-api-key" \
   -H "Content-Type: application/json" \
   -d '{"model": "nomic-embed-text", "input": "Hello world"}'</code></pre>
+                <p><code>input</code> is one text or a list; a list gets one entry in <code>data</code> for each text, in the same order. A text that is too long for the model is an error, never cut. A model on an Ollama server needs Ollama 0.2.6 or newer (0.11.11 for <code>dimensions</code>), and its embeddings have length 1.</p>
+                <p><strong>Before 2.9.151</strong>, a model on an Ollama server embedded only the first text of a list. Embeddings stored from such lists have to be made again. For some models, such as <code>nomic-embed-text</code>, the embeddings also had another length than 1: if you compare by dot product or Euclidean distance, make the stored ones again.</p>
 
                 <h4>Reranking</h4>
                 <pre><code>curl -X POST http://localhost:8000/v1/rerank \
@@ -873,7 +875,8 @@ curl -L "http://localhost:8000/v1/meshes/$MESH/content?variant=preview" -H "Auth
                     <tbody>
                         <tr><td>POST</td><td><code>/api/chat</code></td><td>API Key</td><td>Ollama chat (streaming by default)</td></tr>
                         <tr><td>POST</td><td><code>/api/generate</code></td><td>API Key</td><td>Ollama text generation (streaming by default), the text in <code>response</code>. Before 2.9.141 a streamed answer had it in <code>message.content</code></td></tr>
-                        <tr><td>POST</td><td><code>/api/embeddings</code></td><td>API Key</td><td>Ollama embeddings &mdash; one text in <code>prompt</code> returns <code>embedding</code>; a list in <code>input</code> returns <code>embeddings</code>, as Ollama&rsquo;s <code>/api/embed</code> does (a model on an Ollama server embeds only the first text). Before 2.9.141 the answer had OpenAI&rsquo;s format (<code>data[].embedding</code>)</td></tr>
+                        <tr><td>POST</td><td><code>/api/embeddings</code></td><td>API Key</td><td>Ollama embeddings &mdash; one text in <code>prompt</code> returns <code>embedding</code>; a list in <code>input</code> returns <code>embeddings</code>, as <code>/api/embed</code> does. A text that is too long is an error. Before 2.9.141 the answer had OpenAI&rsquo;s format (<code>data[].embedding</code>)</td></tr>
+                        <tr><td>POST</td><td><code>/api/embed</code></td><td>API Key</td><td>Ollama embeddings &mdash; one text or a list in <code>input</code> returns <code>embeddings</code>. <code>dimensions</code> and <code>truncate</code> are passed on. On an Ollama server a text that is too long is cut unless <code>truncate</code> is <code>false</code>; on a vLLM server it is always an error. <code>options</code> and <code>keep_alive</code> have no effect</td></tr>
                         <tr><td>GET</td><td><code>/api/tags</code></td><td>API Key</td><td>List models (Ollama format)</td></tr>
                     </tbody>
                 </table>
@@ -2890,7 +2893,7 @@ Anthropic Request --&gt; AnthropicInTranslator --&gt; CanonicalChatRequest
                     <li><strong>ContentBlock</strong> &mdash; TextContent, ImageUrlContent, or ImageBase64Content</li>
                     <li><strong>CanonicalToolCall</strong> / <strong>CanonicalFunctionCall</strong> &mdash; tool call with id, function name, and arguments (JSON string)</li>
                     <li><strong>CanonicalToolDefinition</strong> &mdash; tool definition with function name, description, and parameters schema</li>
-                    <li><strong>CanonicalEmbeddingRequest</strong> &mdash; model, input, encoding_format, dimensions</li>
+                    <li><strong>CanonicalEmbeddingRequest</strong> &mdash; model, input, encoding_format, dimensions, truncate</li>
                     <li><strong>CanonicalChatResponse</strong> / <strong>CanonicalStreamChunk</strong> &mdash; response and streaming types (including tool call deltas)</li>
                 </ul>
 
@@ -4465,7 +4468,7 @@ Content-Type: application/json
                         The web chat removes a message that is blocked for its own text, with its attachments.
                         Only the text of messages is scanned: not images, tool definitions, tool-call
                         arguments or output schemas, and not the reasoning in an answer.</li>
-                    <li><strong>Embeddings:</strong> <code>/v1/embeddings</code> and <code>/api/embeddings</code>
+                    <li><strong>Embeddings:</strong> <code>/v1/embeddings</code>, <code>/api/embeddings</code> and <code>/api/embed</code>
                         (prompt only). Their text is never stored, so it raises an alert only when it is blocked
                         or redacted.</li>
                     <li><strong>System One:</strong> <a href="#decisions-api"><code>/v1/systemone</code></a> and

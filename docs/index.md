@@ -596,6 +596,12 @@ Additional embedding parameters:
 - **`encoding_format`** -- Response encoding (`"float"` or `"base64"`, default `"float"`).
 - **`dimensions`** -- Desired output dimensionality (model-dependent).
 
+`input` is one text or a list; a list gets one entry in `data` for each text, in the same order. A text that is too long for the model is an error, never cut.
+
+A model on an Ollama server needs Ollama 0.2.6 or newer. Versions before 0.11.11 ignore `dimensions`, and versions before 0.6.4 do not say which models make embeddings: there, only a model with "embed" in its name is one. The embeddings have length 1, as from Ollama's own `/v1/embeddings` and `/api/embed`; its older `/api/embeddings` gives another length for some models.
+
+> **Before 2.9.151**, a model on an Ollama server embedded only the first text of a list, and the answer had one entry. Embeddings stored from such lists belong to the first text of each list and have to be made again. For some models, such as `nomic-embed-text`, the embeddings also had another length than 1. Cosine similarity is the same for old and new ones; if you compare by dot product or Euclidean distance, make the stored ones again.
+
 #### List Models
 
 ```bash
@@ -664,7 +670,8 @@ These endpoints accept and return data in Ollama's native format. Ollama clients
 |--------|------|------|-------------|
 | POST | `/api/chat` | API Key | Ollama chat (streaming by default) |
 | POST | `/api/generate` | API Key | Ollama text generation (streaming by default), the text in `response` |
-| POST | `/api/embeddings` | API Key | Ollama embeddings: one text in `prompt` returns `embedding`; a list in `input` returns `embeddings`, as Ollama's `/api/embed` does (a model on an Ollama server embeds only the first text) |
+| POST | `/api/embeddings` | API Key | Ollama embeddings: one text in `prompt` returns `embedding`; a list in `input` returns `embeddings`, as `/api/embed` does. A text that is too long is an error |
+| POST | `/api/embed` | API Key | Ollama embeddings: one text or a list in `input` returns `embeddings`. `dimensions` and `truncate` are passed on. On an Ollama server a text that is too long is cut unless `truncate` is `false`; on a vLLM server it is always an error. `options` and `keep_alive` have no effect |
 | GET | `/api/tags` | API Key | List models (Ollama format) |
 
 #### Ollama Chat
@@ -1758,7 +1765,7 @@ The canonical internal representation (`backend/app/core/canonical_schemas.py`) 
 - **ContentBlock** -- TextContent, ImageUrlContent, or ImageBase64Content
 - **CanonicalToolCall** / **CanonicalFunctionCall** -- tool call with id, function name, and arguments (JSON string)
 - **CanonicalToolDefinition** -- tool definition with function name, description, and parameters schema
-- **CanonicalEmbeddingRequest** -- model, input, encoding_format, dimensions
+- **CanonicalEmbeddingRequest** -- model, input, encoding_format, dimensions, truncate
 - **CanonicalChatResponse** / **CanonicalStreamChunk** -- response and streaming types (including tool call deltas)
 
 ### Key Translation Mappings
