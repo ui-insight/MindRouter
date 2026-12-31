@@ -165,14 +165,19 @@ class Encoded:
 MODEL_FACTORY: Optional[Callable[[ServiceConfig], Any]] = None
 
 
-def _fast_path_available() -> Optional[bool]:
-    """Whether the backbone runs its fused kernels (flash-linear-attention +
-    causal-conv1d) rather than the plain-torch fallback. None if unknown."""
+def _fast_path_available() -> bool:
+    """Whether the backbone can run its fused kernels (flash-linear-attention +
+    causal-conv1d) rather than the plain-torch fallback.
+
+    transformers imports these same functions and falls back in silence when
+    an import fails, for example for a causal-conv1d built for another torch.
+    Call this before the model is loaded, so both see the same packages."""
     try:
-        from transformers.models.qwen3_5 import modeling_qwen3_5
-        return bool(modeling_qwen3_5.is_fast_path_available)
+        from causal_conv1d import causal_conv1d_fn
+        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
     except Exception:
-        return None
+        return False
+    return callable(causal_conv1d_fn) and callable(chunk_gated_delta_rule)
 
 
 class ClefEngine:
@@ -184,6 +189,7 @@ class ClefEngine:
 
         import torch
         from huggingface_hub import snapshot_download
+        from tokenizers import Tokenizer
 
         path = Path(config.model)
         if not path.is_dir():
@@ -196,12 +202,20 @@ class ClefEngine:
         self._max_length = config.max_length
         if not config.cudnn_attention:
             torch.backends.cuda.enable_cudnn_sdp(False)
-        self.model, self.processor = release.load_release_model(path, device=config.device)
-        self.device = str(next(self.model.parameters()).device)
         self.fast_path = _fast_path_available()
+        # use_kernels=False: by default transformers fetches compiled kernels
+        # from the Hub on a CUDA machine and runs them. This service runs only
+        # what is installed, and with HF_HUB_OFFLINE=1 the load would fail.
+        self.model, self.processor = release.load_release_model(path, device=config.device, use_kernels=False)
+        # Split text by the rule in the release's own tokenizer.json. Newer
+        # transformers put another rule in its place, which gives other tokens
+        # for scripts with combining marks (Hindi, Thai, ...).
+        self.processor.tokenizer.backend_tokenizer.pre_tokenizer = (
+            Tokenizer.from_file(str(path / "tokenizer.json")).pre_tokenizer)
+        self.device = str(next(self.model.parameters()).device)
         if not self.fast_path:
-            logger.warning("clef_slow_path: flash-linear-attention and causal-conv1d are not both installed; "
-                           "requests take about 2.5x longer (see README)")
+            logger.warning("clef_slow_path: flash-linear-attention and causal-conv1d cannot both be loaded (not "
+                           "installed, or built for another torch); requests take about 2.5x longer (see README)")
 
     def encode(self, request: Dict[str, Any]) -> Encoded:
         release, tokenizer = self._release, self.processor.tokenizer
@@ -234,7 +248,11 @@ class ClefEngine:
                 with Image.open(io.BytesIO(blob), formats=["PNG", "JPEG", "WEBP"]) as image:
                     if image.width * image.height > MAX_IMAGE_PIXELS:
                         raise ValueError(f"image {index} exceeds {MAX_IMAGE_PIXELS // 1_000_000} megapixels")
-                    pictures.append(image.convert("RGB"))
+                    picture = image.convert("RGB")
+                    # Pillow keeps a note of the "transparent" colour, and
+                    # transformers would paint every pixel of that colour white.
+                    picture.info.pop("transparency", None)
+                    pictures.append(picture)
             except ValueError:
                 raise
             except Exception:

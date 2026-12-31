@@ -15,7 +15,7 @@ import pytest
 from config import DEFAULT_CKPT, DEFAULT_MODEL, MODES, WorkerConfig
 from engines import build_engine
 from engines.base import Cancelled, StageTracker
-from engines.common import check_rembg_allowed, gltf_axes, stage_hooks, trimesh_preview_png
+from engines.common import adapt_dinov3, check_rembg_allowed, gltf_axes, stage_hooks, trimesh_preview_png
 from engines.hunyuan3d21 import Hunyuan3D21Engine, paint_plan
 from engines.trellis_family import Pixal3DEngine, Trellis2Engine, pixal3d_camera_from_fov
 
@@ -78,6 +78,22 @@ def test_rmbg_weights_refused(name):
             build_engine(WorkerConfig(mode=mode, birefnet=name))
 
 
+class _HubModel:
+    """What transformers returns, reduced to what the adapters touch: weights
+    in half precision, and the attribute names given by the test."""
+    def __init__(self, **attrs):
+        self.dtype = "float16"
+        self.__dict__.update(attrs)
+
+    def float(self):
+        self.dtype = "float32"
+        return self
+
+
+def _dinov3_v5():
+    return _HubModel(rotary_emb="rope", model=types.SimpleNamespace(layer=["block0", "block1"]))
+
+
 def _fake_stack(monkeypatch, package, rembg_name="BiRefNet"):
     """Install a fake upstream package whose from_pretrained behaves like the
     real one: it builds the remover named in pipeline.json with
@@ -87,6 +103,7 @@ def _fake_stack(monkeypatch, package, rembg_name="BiRefNet"):
     class BiRefNet:
         def __init__(self, model_name="ZhengPeng7/BiRefNet"):
             built["rembg"].append(model_name)
+            self.model = _HubModel()
 
     class OtherRemover:
         def __init__(self, model_name=None):
@@ -95,6 +112,7 @@ def _fake_stack(monkeypatch, package, rembg_name="BiRefNet"):
     class DinoV3FeatureExtractor:
         def __init__(self, model_name, image_size=512):
             built["dino"].append(model_name)
+            self.model = _dinov3_v5()
 
     rembg = types.ModuleType(f"{package}.pipelines.rembg")
     rembg.BiRefNet = BiRefNet
@@ -138,8 +156,11 @@ def test_rmbg_is_never_built_birefnet_is(monkeypatch, mode, package, cls):
     assert pipeline.path == "/weights/ckpt"
     assert built["rembg"] == ["/weights/BiRefNet"]
     assert not any("rmbg" in name.lower() for name in built["rembg"])
+    assert pipeline.rembg_model.model.dtype == "float32"         # upstream feeds it float32
     if mode == "trellis2":
         assert built["dino"] == ["/weights/dinov3-vitl16"]       # gated weights from the staged dir
+        dino = pipeline.image_cond_model.model
+        assert (dino.rope_embeddings, dino.layer, dino.dtype) == ("rope", ["block0", "block1"], "float32")
     # Patches are scoped to the load.
     assert rembg.BiRefNet is original_birefnet and ife.DinoV3FeatureExtractor is original_dino
 
@@ -148,6 +169,40 @@ def test_load_refuses_a_remover_it_did_not_vet(monkeypatch):
     built, *_ = _fake_stack(monkeypatch, "trellis2", rembg_name="OtherRemover")
     with pytest.raises(RuntimeError, match="review its license"):
         Trellis2Engine(WorkerConfig(mode="trellis2"))._build_pipeline()
+
+
+# ── transformers 5: names and precision upstream relies on ────────────────
+
+def test_adapt_dinov3_keeps_transformers_4_names():
+    old = _HubModel(rope_embeddings="rope", layer=["block0"])
+    assert adapt_dinov3(old) is old
+    assert (old.rope_embeddings, old.layer, old.dtype) == ("rope", ["block0"], "float32")
+
+
+def test_adapt_dinov3_fails_at_load_when_the_model_has_neither_name():
+    with pytest.raises(AttributeError):
+        adapt_dinov3(_HubModel(rope_embeddings="rope", model=types.SimpleNamespace(blocks=[])))
+    with pytest.raises(AttributeError):
+        adapt_dinov3(_HubModel(layer=[]))
+
+
+def test_adapt_dinov3_with_the_real_model():
+    """Upstream's hand-written walk gives the model's own result, and the
+    aliases add nothing to the parameters. Needs torch and transformers."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    config = transformers.DINOv3ViTConfig(hidden_size=32, num_attention_heads=2, num_hidden_layers=2,
+                                          intermediate_size=64, num_register_tokens=4)
+    model = transformers.DINOv3ViTModel(config).eval().half()
+    names = list(model.state_dict())
+    adapt_dinov3(model)
+    assert list(model.state_dict()) == names and next(model.parameters()).dtype == torch.float32
+    image = torch.rand(1, 3, 64, 64)
+    with torch.no_grad():
+        hidden, rope = model.embeddings(image, bool_masked_pos=None), model.rope_embeddings(image)
+        for block in model.layer:
+            hidden = block(hidden, position_embeddings=rope)
+        assert torch.equal(model.norm(hidden), model(image).last_hidden_state)
 
 
 # ── stage hooks / helpers ─────────────────────────────────────────────────
