@@ -94,9 +94,22 @@ with the newer transformers:
 - It drops the note about a "transparent" colour that Pillow leaves on an
   image. transformers would paint every pixel of that colour white.
 
-To move a running installation, make a **new** venv next to the old one, build
-the fast path in it (see below), and point the unit at it. The old venv is then
-the way back.
+To move a running installation:
+
+1. Update the code first. `server.py` also works with the old packages, but an
+   older `server.py` does not start with the new ones.
+2. With the old service running, save the answers and times for a fixed set of
+   requests: short and long texts, many options, a script such as Hindi or
+   Thai, a PNG and a JPEG.
+3. Make a **new** venv next to the old one, install into it as above, and build
+   the fast path in it (see below).
+4. Stop the old service and start the new one. Do not run both on one GPU: each
+   needs 55 GB for the weights alone.
+5. `/health` (with the key) must show `"fast_path": true`. Send the same
+   requests again. Probabilities should agree within about 0.01, and the times
+   should be close after the first requests.
+6. To go back, point `ExecStart` at the old venv, `systemctl daemon-reload` and
+   restart.
 
 ## Performance (measured on one H200, 2026-10-04)
 
@@ -112,6 +125,7 @@ decisions).
    `causal-conv1d` compiles against CUDA:
 
    ```bash
+   . /path/to/.venv-clef/bin/activate    # the venv the service runs from
    pip install flash-linear-attention==0.5.2 wheel setuptools ninja
    CUDA_HOME=/usr/local/cuda-12.8 PATH=/usr/local/cuda-12.8/bin:$PATH \
        CAUSAL_CONV1D_FORCE_BUILD=TRUE pip install --no-cache-dir --no-build-isolation --no-deps causal-conv1d==1.7.0
@@ -120,9 +134,9 @@ decisions).
    Any CUDA 12 toolkit from 12.8 on will do: torch refuses a toolkit of another
    major version and only warns about another minor one. torch 2.13 builds
    extensions as C++20, so the host compiler must be GCC 10 or newer
-   (`gcc --version`). Build it again after
-   every change of torch, and keep `--no-cache-dir`: pip would otherwise take
-   the copy it built for the older torch, which may not load.
+   (`gcc --version`). Build it again after every change of torch, and keep
+   `--no-cache-dir`: pip would otherwise take the copy it built for the older
+   torch, which may not load.
 
    `/health` (with the key) reports `"fast_path": true` when both can be loaded,
    and the service logs `clef_slow_path` at start when they cannot. Point

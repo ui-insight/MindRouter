@@ -172,7 +172,8 @@ one, so that going back is one line in the unit:
 3. Stop the second copy, point `ExecStart` at the new venv,
    `systemctl daemon-reload` and restart. Requests during the restart get
    their opaque picture.
-4. To go back, point `ExecStart` at the old venv again and restart.
+4. To go back, point `ExecStart` at the old venv again, `systemctl
+   daemon-reload` and restart.
 
 What was compared for torch 2.13.0, torchvision 0.28.0, transformers 5.25.1 and
 Pillow 13.0.0 against torch 2.11.0, torchvision 0.26.0, transformers 5.1.0 and
@@ -181,9 +182,10 @@ Pillow 12.3.0 (2026-12-30, full precision on a CPU, model commit
 WebP, with and without transparency, 1 x 1 to 2048 x 2048). Every weight was
 loaded, every matte was the same in every pixel, and the time per picture was
 the same. Four portrait sizes tried afterwards (such as 800 x 1100) differed by
-at most 10 of 255, on average by less than 0.04. Half precision was compared on 6 of them on a GPU that is not an
-NVIDIA one (mean difference at most 0.02 on the 0-255 scale, largest 15, at
-hair); on a CUDA card step 2 has to show it.
+at most 10 of 255, on average by less than 0.04. Half precision was compared on
+6 of the 22 drawn pictures, on a GPU that is not an NVIDIA one (mean difference
+at most 0.02 on the 0-255 scale, largest 15, at hair); on a CUDA card step 2 has
+to show it.
 
 ## Connecting it to MindRouter
 

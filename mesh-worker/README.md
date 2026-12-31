@@ -245,12 +245,13 @@ copy them to the node.
    (context = `mesh-worker/`). Likewise `docker/hunyuan3d21/Dockerfile`.
    - 0.2.0 of the trellis2 image has not run on a GPU yet (see the open point in
      the checklist below). Keep an existing 0.1.0 image, and change `MESH_IMAGE`
-     only after a test.
+     only after a test ("Testing a new image" below).
    - Both images target CUDA 12.4 and sm_90 (`TORCH_CUDA_ARCH_LIST=9.0`), and
      run as non-root uid 10001.
    - Python: trellis2 uses 3.11, built from the python.org source release with
      a pinned hash (a few minutes more on the first build), because the fixed
-     versions of Pillow and transformers need it. hunyuan3d21 uses 3.10.
+     versions of Pillow and transformers need it. hunyuan3d21 uses 3.10,
+     where Pillow 13 is not available.
    - Torch pins: trellis2 uses 2.6.0 (TRELLIS.2 README); hunyuan3d21 uses 2.5.1
      (Hunyuan README).
    - The trellis2 build ends with `docker/trellis2/check_image.py`: it fails
@@ -264,6 +265,23 @@ copy them to the node.
 3. `deploy/nginx-mesh-worker.conf`: TLS on a gateway-reachable port. Note
    `listen <port> ssl;` **without** `http2` (CVE-2026-123007 fleet rule),
    `client_max_body_size 64m`, `proxy_buffering off`.
+
+### Testing a new image
+
+1. Build it under its new tag. The build of the trellis2 image must end with
+   `image ok`.
+2. Start a second worker with an env file of its own: the new `MESH_IMAGE`, a
+   free `MESH_HOST_PORT`, its own `MESH_DATA_DIR`, and a GPU with enough free
+   memory.
+3. The log must show `Warm-up job done.` After `Warm-up job failed` the service
+   still runs, but the image is not usable.
+4. Send the same jobs with the same seed to both: a PNG with transparency, a
+   JPEG (this one uses BiRefNet), and one with `texture=false`. Compare
+   previews, face counts, times and peak memory. The meshes need not be equal
+   bit for bit.
+5. For the trellis2 image, repeat this with `MESH_WORKER_MODE=pixal3d` if you
+   use it.
+6. Change `MESH_IMAGE` and restart. To go back, set the old tag and restart.
 
 ## Register with the gateway (after it's up)
 

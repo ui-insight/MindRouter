@@ -186,6 +186,28 @@ def test_adapt_dinov3_fails_at_load_when_the_model_has_neither_name():
         adapt_dinov3(_HubModel(layer=[]))
 
 
+def test_pixal3d_extractors_are_adapted(monkeypatch):
+    class Extractor:
+        def __init__(self, model_name, **cfg):
+            self.model = _dinov3_v5()
+
+        def eval(self):
+            return self
+
+    name = "pixal3d.trainers.flow_matching.mixins.image_conditioned_proj"
+    parts = name.split(".")
+    for i in range(1, len(parts) + 1):
+        package = ".".join(parts[:i])
+        monkeypatch.setitem(sys.modules, package, types.ModuleType(package))
+    sys.modules[name].DinoV3ProjFeatureExtractor = Extractor
+    engine = Pixal3DEngine(WorkerConfig(mode="pixal3d", low_vram=True, pixal3d_fov=0.8))
+    engine._torch = types.SimpleNamespace(hub=types.SimpleNamespace(load=None))
+    engine.pipeline = types.SimpleNamespace()
+    engine._after_load()
+    dino = engine.pipeline.image_cond_model_tex_1024.model
+    assert (dino.rope_embeddings, dino.layer, dino.dtype) == ("rope", ["block0", "block1"], "float32")
+
+
 def test_adapt_dinov3_with_the_real_model():
     """Upstream's hand-written walk gives the model's own result, and the
     aliases add nothing to the parameters. Needs torch and transformers."""
