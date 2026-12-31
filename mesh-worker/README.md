@@ -213,7 +213,10 @@ copy them to the node.
     where the loader looks first. The other option is the HF cache under
     `/weights/hf`.
   - `ZhengPeng7/BiRefNet` → `/weights/ZhengPeng7/BiRefNet`. Take the full
-    repo, including its `*.py`: the model loads with `trust_remote_code`.
+    repo, including its `*.py`: the model loads with `trust_remote_code`. Use
+    revision `e2bf8e4460fc` (2026-02-04) or later: with older code the worker
+    stops at startup, because it does not load with transformers 5
+    (`no attribute 'all_tied_weights_keys'`).
   - DINOv3 (gated; accept the license first) →
     `/weights/facebook/dinov3-vitl16-pretrain-lvd1689m`.
 - **pixal3d:**
@@ -238,12 +241,23 @@ copy them to the node.
 ## Deploy (GPU node)
 
 1. Build **on the node**, never locally:
-   `docker build -f docker/trellis2/Dockerfile -t mindrouter-mesh-trellis2:0.1.0 .`
+   `docker build -f docker/trellis2/Dockerfile -t mindrouter-mesh-trellis2:0.2.0 .`
    (context = `mesh-worker/`). Likewise `docker/hunyuan3d21/Dockerfile`.
-   - Both images target CUDA 12.4, sm_90 (`TORCH_CUDA_ARCH_LIST=9.0`) and
-     Python 3.10, and run as non-root uid 10001.
+   - 0.2.0 of the trellis2 image has not run on a GPU yet (see the open point in
+     the checklist below). Keep an existing 0.1.0 image, and change `MESH_IMAGE`
+     only after a test ("Testing a new image" below).
+   - Both images target CUDA 12.4 and sm_90 (`TORCH_CUDA_ARCH_LIST=9.0`), and
+     run as non-root uid 10001.
+   - Python: trellis2 uses 3.11, built from the python.org source release with
+     a pinned hash (a few minutes more on the first build), because the fixed
+     versions of Pillow and transformers need it. hunyuan3d21 uses 3.10,
+     where Pillow 13 is not available.
    - Torch pins: trellis2 uses 2.6.0 (TRELLIS.2 README); hunyuan3d21 uses 2.5.1
      (Hunyuan README).
+   - The trellis2 build ends with `docker/trellis2/check_image.py`: it fails
+     the build when Pillow or transformers is not the pinned version, when
+     huggingface_hub does not fit transformers, or when DINOv3 can no longer be
+     run the way TRELLIS.2 and Pixal3D do it.
    - `pip freeze` is saved at `/opt/mesh-worker/pip-freeze.txt` in each image.
 2. `deploy/mesh-worker@.service` + `deploy/mesh-worker.env.example`: one
    container per GPU (`--gpus device=N`), published only on
@@ -251,6 +265,23 @@ copy them to the node.
 3. `deploy/nginx-mesh-worker.conf`: TLS on a gateway-reachable port. Note
    `listen <port> ssl;` **without** `http2` (CVE-2026-123007 fleet rule),
    `client_max_body_size 64m`, `proxy_buffering off`.
+
+### Testing a new image
+
+1. Build it under its new tag. The build of the trellis2 image must end with
+   `image ok`.
+2. Start a second worker with an env file of its own: the new `MESH_IMAGE`, a
+   free `MESH_HOST_PORT`, its own `MESH_DATA_DIR`, and a GPU with enough free
+   memory.
+3. The log must show `Warm-up job done.` After `Warm-up job failed` the service
+   still runs, but the image is not usable.
+4. Send the same jobs with the same seed to both: a PNG with transparency, a
+   JPEG (this one uses BiRefNet), and one with `texture=false`. Compare
+   previews, face counts, times and peak memory. The meshes need not be equal
+   bit for bit.
+5. For the trellis2 image, repeat this with `MESH_WORKER_MODE=pixal3d` if you
+   use it.
+6. Change `MESH_IMAGE` and restart. To go back, set the old tag and restart.
 
 ## Register with the gateway (after it's up)
 
@@ -307,6 +338,11 @@ and profiling runs at or below 100k faces.
 - [ ] **Cancel latency and the timeout path on the GPU**: covered only by the
       mock tests.
 - [ ] **Seed determinism**: not checked.
+- [ ] **TRELLIS family with transformers 5 and Pillow 13**: the runs above used
+      transformers 4.57, Pillow 12 and Python 3.10. The new versions were
+      compared with them on a CPU only (DINOv3 features and BiRefNet's output
+      identical; at some sizes a resized mask differs by a few grey levels, up to
+      3 seen, in about 0.2 % of the pixels).
 - [x] **Hunyuan3D:**
   - [x] Where the time goes (py-spy; portrait, 40k / 2048; 82 s): mesh
         decimation (pymeshlab, one core) 41 s; texture inpainting 16 s; UV

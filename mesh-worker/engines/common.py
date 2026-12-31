@@ -48,6 +48,24 @@ def patched_attr(owner: Any, name: str, replacement: Any) -> Iterator[Any]:
         setattr(owner, name, original)
 
 
+def adapt_dinov3(model: Any) -> Any:
+    """Make a DINOv3ViTModel from transformers 5 usable by the upstream code,
+    which was written for transformers 4 and walks the model by hand:
+    model.rope_embeddings(image), then every block of model.layer.
+    transformers 5 renamed the two to rotary_emb and model.layer. The old names
+    are added as plain attributes, not as registered submodules, so parameters,
+    state_dict and device moves stay as they are. A model that has neither name
+    raises AttributeError here, at load, and not in the first job.
+
+    Also float32: transformers 5 keeps the precision a checkpoint is stored in,
+    where 4 always loaded float32."""
+    if not hasattr(model, "rope_embeddings"):
+        object.__setattr__(model, "rope_embeddings", model.rotary_emb)
+    if not hasattr(model, "layer"):
+        object.__setattr__(model, "layer", model.model.layer)
+    return model.float()
+
+
 @contextlib.contextmanager
 def stage_hooks(target: Any, tracker: StageTracker, hooks: Dict[str, Tuple[str, float]]) -> Iterator[None]:
     """Wrap target's bound methods so each call is a stage boundary: cancel

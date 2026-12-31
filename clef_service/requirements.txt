@@ -1,24 +1,35 @@
 # ############################################################
 # mindrouter - Clef System One service requirements
 #
-# These are the versions Cloudflare tested the Clef release
-# with ("torch 2.11 and transformers 5.10.2 on a single H200").
+# These are NOT the versions named on Clef's model card, which
+# says "torch 2.11 and transformers 5.10.2 on a single H200".
+# Those two have known security holes that are fixed in the
+# versions below.
+# README.md ("Versions") says what was compared and what not.
+#
 # Install torch FIRST from the CUDA wheel index, then the rest:
 #
-#   pip install torch==2.11.0 torchvision --index-url https://download.pytorch.org/whl/cu128
+#   pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cu129
 #   pip install -r clef_service/requirements.txt
+#
+# There is no cu128 build of torch 2.13. cu129 is the nearest one
+# and stays on CUDA 12, like the toolkit for causal-conv1d (README).
 #
 # accelerate is required: Clef's loader uses device_map.
 # ############################################################
 
-torch==2.11.0
+torch==2.13.0
 # Not listed on Clef's model card, but its processor (Qwen3VLVideoProcessor)
-# will not load without it. Install from the same CUDA index as torch.
-torchvision
-transformers==5.10.2
-accelerate
+# will not load without it. Install from the same CUDA index as torch; each
+# torchvision release fits one torch release.
+torchvision==0.28.0
+# Exact: other releases may split text or prepare images in another way.
+transformers==5.25.1
+# 1.14.0 and older have a known security hole.
+accelerate>=1.15.0
 safetensors
-pillow
+# Opens the callers' images; older releases have known security holes there.
+pillow>=13.0.0
 huggingface_hub[hf_xet]
 fastapi>=0.110
 uvicorn[standard]>=0.27

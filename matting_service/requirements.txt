@@ -1,28 +1,34 @@
 # ############################################################
 # mindrouter - matting (background-removal) service requirements
 #
-# Install torch FIRST from the CUDA wheel index for the node,
-# then the rest:
+# Python 3.11 or newer. Install torch FIRST from the CUDA
+# wheel index for the node, then the rest:
 #
-#   pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+#   pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cu129
 #   pip install -r matting_service/requirements.txt
 #
-# These are the versions the service runs with in production
-# (aspen4, since 2026-10-07). The model's own code is loaded
-# from its repository and imports timm, kornia and einops, so
-# a newer transformers or timm is a change to test, not a
-# routine upgrade.
+# There is no CUDA 12.8 build of torch 2.13; cu129 is the last
+# CUDA 12 one, and cu130 exists too.
+#
+# Exact versions, tested together: the model's own code is
+# loaded from its repository and imports timm, kornia and
+# einops, so a newer torch, transformers or timm is a change
+# to test (README.md, "Upgrading"), not a routine upgrade.
 # ############################################################
 
-torch==2.11.0
-torchvision==0.26.0
-transformers==5.1.0
+# 2.13.0 is the first version without CVE-2025-3000.
+torch==2.13.0
+torchvision==0.28.0
+# 5.25.0 is the first version without the holes known in December 2026.
+transformers==5.25.1
 # BiRefNet's own code (shipped in the model repo) imports these three.
 timm==1.0.30
 kornia==0.8.3
 einops==0.8.2
 numpy
-pillow
+# This service opens pictures that callers send. Older versions let a tiny
+# PNG or JPEG take hundreds of megabytes or more while it is being opened.
+pillow>=13.0.0
 huggingface_hub[hf_xet]
 fastapi>=0.110
 uvicorn[standard]>=0.27

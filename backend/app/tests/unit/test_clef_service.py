@@ -14,7 +14,8 @@
 # answered by one forward pass), the padded-token budget, a
 # bad request failing alone inside a batch, the bounded queue
 # (503), out-of-memory batches retried one request at a time,
-# and the invariant that request text never reaches the logs.
+# what the real engine asks of transformers, and the invariant
+# that request text never reaches the logs.
 #
 ############################################################
 
@@ -24,6 +25,7 @@ import asyncio
 import logging
 import sys
 import threading
+import types
 from pathlib import Path
 
 import pytest
@@ -583,6 +585,17 @@ class TestImages:
         assert [(p.mode, p.size) for p in out] == [("RGB", (12, 8))] * 3
         assert server.ClefEngine._open_images([]) == []
 
+    def test_a_transparent_colour_is_not_passed_on(self):
+        """transformers would paint every pixel of that colour white, also the ones that are meant to be seen."""
+        import io
+        from PIL import Image
+        for mode, colour in (("RGB", (0, 0, 0)), ("L", 0), ("P", 0)):
+            buf = io.BytesIO()
+            Image.new(mode, (8, 8)).save(buf, format="PNG", transparency=colour)
+            [picture] = server.ClefEngine._open_images([buf.getvalue()])
+            assert "transparency" not in picture.info, mode
+            assert picture.mode == "RGB" and picture.getpixel((0, 0)) == (0, 0, 0)
+
     def test_real_image_limits_are_the_callers_422(self, monkeypatch):
         import io
         from PIL import Image
@@ -601,6 +614,55 @@ class TestImages:
         engine_box["engine"].fast_path = True
         assert client.get("/health", headers=AUTH).json()["fast_path"] is True
         assert "fast_path" not in client.get("/health").json()          # detail needs the key
+
+    def test_the_fast_path_needs_both_packages_to_load(self, monkeypatch):
+        """transformers falls back in silence, so the service has to notice by itself."""
+        def package(name, **functions):
+            module = types.ModuleType(name)
+            module.__path__ = []
+            vars(module).update(functions)
+            monkeypatch.setitem(sys.modules, name, module)
+
+        monkeypatch.setitem(sys.modules, "causal_conv1d", None)                  # its import fails
+        package("fla"), package("fla.ops")
+        package("fla.ops.gated_delta_rule", chunk_gated_delta_rule=lambda: None)
+        assert server._fast_path_available() is False
+        package("causal_conv1d", causal_conv1d_fn=lambda: None)
+        assert server._fast_path_available() is True
+
+    def test_the_real_engine_loads_only_what_is_installed(self, monkeypatch, tmp_path):
+        """No kernels from the Hub, and text split by the release's own tokenizer file."""
+        loaded, own_rule = {}, object()
+
+        def load_release_model(path, device, **kwargs):
+            loaded.update(kwargs, path=path, device=device)
+            parameter = types.SimpleNamespace(device=device)
+            model = types.SimpleNamespace(parameters=lambda: iter([parameter]))
+            backend = types.SimpleNamespace(pre_tokenizer="the rule of transformers")
+            loaded["backend"] = backend
+            return model, types.SimpleNamespace(tokenizer=types.SimpleNamespace(backend_tokenizer=backend))
+
+        def from_file(file):
+            assert file == str(tmp_path / "tokenizer.json")
+            return types.SimpleNamespace(pre_tokenizer=own_rule)
+
+        cuda = types.SimpleNamespace(enable_cudnn_sdp=lambda on: loaded.update(cudnn=on))
+        for name, content in {
+            "torch": {"backends": types.SimpleNamespace(cuda=cuda)},
+            "huggingface_hub": {"snapshot_download": None},
+            "tokenizers": {"Tokenizer": types.SimpleNamespace(from_file=from_file)},
+            "joint_schema_model": {"load_release_model": load_release_model},
+        }.items():
+            module = types.ModuleType(name)
+            vars(module).update(content)
+            monkeypatch.setitem(sys.modules, name, module)
+        monkeypatch.setattr(sys, "path", list(sys.path))
+        monkeypatch.setattr(server, "_fast_path_available", lambda: True)
+
+        engine = server.ClefEngine(ServiceConfig(model=str(tmp_path), device="cpu"))
+        assert loaded["use_kernels"] is False and loaded["cudnn"] is False
+        assert loaded["backend"].pre_tokenizer is own_rule
+        assert engine.fast_path is True and engine.device == "cpu"
 
     def test_health_says_the_server_takes_images(self, client):
         assert client.get("/health", headers=AUTH).json()["images"] is True

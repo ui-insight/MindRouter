@@ -113,6 +113,9 @@ model than the distilled Klein the cluster runs.
 | CPU, 16 threads | 12.3 s | about 5 GiB |
 | CPU, 32 threads | 11.6 s | about 5 GiB |
 
+These times are from torch 2.11.0 (CUDA 12.8) and transformers 5.1.0, the
+versions in use at that date.
+
 The mattes are the same on all of them (mean difference 0.035 on a 0-255
 scale between half and full precision, and between CPU and GPU). The CPU
 path does not scale with threads (the process used about 4.4 cores whatever
@@ -127,8 +130,7 @@ service.
 (`/etc/nginx/conf.d/matting-proxy.conf`); key and settings in
 `/etc/mindrouter/matting.env` (root, 600). Code in
 `/zdata/data/vllm/mindrouter-matting`, venv `/zdata/data/vllm/.venv-matting`
-(torch 2.11.0+cu128, torchvision 0.26.0, transformers 5.1.0, timm 1.0.30,
-kornia 0.8.3, einops 0.8.2), model snapshot
+(versions: `requirements.txt`), model snapshot
 `280306042f57b7a33854319da62fd86aaa89ec4c` in `/zdata/data/vllm/models`
 (`MATTING_MODEL` points at the snapshot directory, so the commit is fixed by
 the path). Registered in MindRouter as backend `aspen4-gpu1-matting`, engine
@@ -136,9 +138,11 @@ the path). Registered in MindRouter as backend `aspen4-gpu1-matting`, engine
 
 ## Install and run
 
+Python 3.11 or newer.
+
 ```bash
 python3 -m venv /path/to/.venv-matting && . /path/to/.venv-matting/bin/activate
-pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cu129
 pip install -r matting_service/requirements.txt
 
 export HF_HOME=/path/to/hf-cache
@@ -153,6 +157,35 @@ curl -s -H "Authorization: Bearer $MATTING_API_KEY" --data-binary @picture.png \
 
 `deploy/matting-service.service` is a systemd unit template. Put nginx TLS in
 front of the port, as for the other node services.
+
+### Upgrading
+
+`git pull` does not change an installed venv. Build a new one next to the old
+one, so that going back is one line in the unit:
+
+1. Create a new venv and install into it as above.
+2. Start a second copy from it on a free port (`MATTING_PORT=18016`, same model
+   snapshot, same card; it needs about 2 GiB of GPU memory) and send the same
+   pictures to both ports. The mattes should look the same. Some pixels at soft
+   edges (hair) may differ by a few steps of 255: Pillow 13 rounds the resize of
+   some portrait sizes differently, and half precision adds a little.
+3. Stop the second copy, point `ExecStart` at the new venv,
+   `systemctl daemon-reload` and restart. Requests during the restart get
+   their opaque picture.
+4. To go back, point `ExecStart` at the old venv again, `systemctl
+   daemon-reload` and restart.
+
+What was compared for torch 2.13.0, torchvision 0.28.0, transformers 5.25.1 and
+Pillow 13.0.0 against torch 2.11.0, torchvision 0.26.0, transformers 5.1.0 and
+Pillow 12.3.0 (2026-12-30, full precision on a CPU, model commit
+`280306042f57b7a33854319da62fd86aaa89ec4c`): 22 drawn pictures (PNG, JPEG and
+WebP, with and without transparency, 1 x 1 to 2048 x 2048). Every weight was
+loaded, every matte was the same in every pixel, and the time per picture was
+the same. Four portrait sizes tried afterwards (such as 800 x 1100) differed by
+at most 10 of 255, on average by less than 0.04. Half precision was compared on
+6 of the 22 drawn pictures, on a GPU that is not an NVIDIA one (mean difference
+at most 0.02 on the 0-255 scale, largest 15, at hair); on a CUDA card step 2 has
+to show it.
 
 ## Connecting it to MindRouter
 

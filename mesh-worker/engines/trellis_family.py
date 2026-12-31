@@ -47,7 +47,7 @@ from PIL import Image, ImageDraw
 from config import DEFAULT_PIPELINE_TYPE, ENGINE_OPTIONS, WorkerConfig
 from engines.base import EngineInputError, StageTracker
 from engines.common import (
-    check_rembg_allowed, gltf_axes, jpeg_textures, patched_attr, release_cuda_memory, stage_hooks,
+    adapt_dinov3, check_rembg_allowed, gltf_axes, jpeg_textures, patched_attr, release_cuda_memory, stage_hooks,
     trimesh_preview_png,
 )
 
@@ -97,6 +97,9 @@ class _TrellisFamilyEngine:
             if requested != birefnet:
                 log.info("Background remover %r replaced by %r (license guard).", requested, birefnet)
             remover = original(model_name=birefnet)
+            # BiRefNet's weights are stored in half precision and transformers 5
+            # keeps that; the upstream wrapper feeds the model float32.
+            remover.model.float()
             built.append(remover)
             return remover
 
@@ -265,7 +268,9 @@ class Trellis2Engine(_TrellisFamilyEngine):
 
         def dinov3_factory(*args, **kwargs):
             kwargs.pop("model_name", None)
-            return original(dinov3, *args[1:], **kwargs)
+            extractor = original(dinov3, *args[1:], **kwargs)
+            adapt_dinov3(extractor.model)
+            return extractor
 
         # Verified on the GPU (bake-off, Nov 2026): pipeline.json names DinoV3FeatureExtractor(model_name=...).
         original = stack.enter_context(patched_attr(ife, "DinoV3FeatureExtractor", dinov3_factory))
@@ -382,6 +387,7 @@ class Pixal3DEngine(_TrellisFamilyEngine):
         p = self.pipeline
         for attr, cfg in PIXAL3D_IMAGE_COND.items():
             model = DinoV3ProjFeatureExtractor(model_name=self.config.dinov3, **cfg)
+            adapt_dinov3(model.model)
             model.eval()
             setattr(p, attr, model)
             if not self.config.low_vram:

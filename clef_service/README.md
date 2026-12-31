@@ -60,7 +60,7 @@ refused with 422.
 
 ```bash
 python3.11 -m venv /path/to/.venv-clef
-/path/to/.venv-clef/bin/pip install torch==2.11.0 torchvision --index-url https://download.pytorch.org/whl/cu128
+/path/to/.venv-clef/bin/pip install torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cu129
 /path/to/.venv-clef/bin/pip install -r clef_service/requirements.txt
 HF_HOME=/path/to/models /path/to/.venv-clef/bin/hf download Cloudflare/clef   # 55 GB
 
@@ -70,7 +70,50 @@ CLEF_API_KEY=... CUDA_VISIBLE_DEVICES=1 HF_HOME=/path/to/models \
 
 `deploy/clef-service.service` is a systemd unit template.
 
+### Versions
+
+Clef's model card names torch 2.11 and transformers 5.10.2. This service asks
+for newer ones (torch 2.13.0, transformers 5.25.1, Pillow 13), because the
+older ones have known security holes. The model's makers have not published a
+test with these.
+
+Both sets were compared on a CPU, with a small random model in the layout of
+the release: token ids and image tensors are the same, and the logits agree to
+about 2e-6 in float32. In the model's own bfloat16 they differ by rounding, so
+a probability can move a little and two options that are almost equal can
+change places. The real weights and the fused GPU kernels were not part of
+that comparison.
+
+Three things in `server.py` keep the service starting and its answers the same
+with the newer transformers:
+
+- It does not let transformers fetch compiled kernels from the Hugging Face
+  Hub. That is the default on a CUDA machine now, and with `HF_HUB_OFFLINE=1`
+  (as in the unit template) loading the model would fail.
+- It splits text by the rule in the release's own `tokenizer.json`.
+- It drops the note about a "transparent" colour that Pillow leaves on an
+  image. transformers would paint every pixel of that colour white.
+
+To move a running installation:
+
+1. Update the code first. `server.py` also works with the old packages, but an
+   older `server.py` does not start with the new ones.
+2. With the old service running, save the answers and times for a fixed set of
+   requests: short and long texts, many options, a script such as Hindi or
+   Thai, a PNG and a JPEG.
+3. Make a **new** venv next to the old one, install into it as above, and build
+   the fast path in it (see below).
+4. Stop the old service and start the new one. Do not run both on one GPU: each
+   needs 55 GB for the weights alone.
+5. `/health` (with the key) must show `"fast_path": true`. Send the same
+   requests again. Probabilities should agree within about 0.01, and the times
+   should be close after the first requests.
+6. To go back, point `ExecStart` at the old venv, `systemctl daemon-reload` and
+   restart.
+
 ## Performance (measured on one H200, 2026-10-04)
+
+Measured with torch 2.11.0 and transformers 5.10.2, and not again since.
 
 Three things decide how fast this is. Together they are worth about 6x on
 real traffic and do not change accuracy (0.726 vs 0.725 on 2,000 benchmark
@@ -82,13 +125,21 @@ decisions).
    `causal-conv1d` compiles against CUDA:
 
    ```bash
-   pip install flash-linear-attention wheel setuptools ninja
+   . /path/to/.venv-clef/bin/activate    # the venv the service runs from
+   pip install flash-linear-attention==0.5.2 wheel setuptools ninja
    CUDA_HOME=/usr/local/cuda-12.8 PATH=/usr/local/cuda-12.8/bin:$PATH \
-       CAUSAL_CONV1D_FORCE_BUILD=TRUE pip install --no-build-isolation --no-deps causal-conv1d
+       CAUSAL_CONV1D_FORCE_BUILD=TRUE pip install --no-cache-dir --no-build-isolation --no-deps causal-conv1d==1.7.0
    ```
 
-   `/health` (with the key) reports `"fast_path": true` when both are in use,
-   and the service logs `clef_slow_path` at start when they are not. Point
+   Any CUDA 12 toolkit from 12.8 on will do: torch refuses a toolkit of another
+   major version and only warns about another minor one. torch 2.13 builds
+   extensions as C++20, so the host compiler must be GCC 10 or newer
+   (`gcc --version`). Build it again after every change of torch, and keep
+   `--no-cache-dir`: pip would otherwise take the copy it built for the older
+   torch, which may not load.
+
+   `/health` (with the key) reports `"fast_path": true` when both can be loaded,
+   and the service logs `clef_slow_path` at start when they cannot. Point
    `TRITON_CACHE_DIR` at local disk; kernels are compiled on first use.
 
 2. **Leave the cuDNN attention backend off** (the default here). PyTorch's
