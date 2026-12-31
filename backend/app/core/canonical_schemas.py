@@ -112,6 +112,34 @@ class CanonicalStreamToolCallDelta(BaseModel):
     function: Optional[Dict[str, Any]] = None  # name, arguments (partial)
 
 
+# Replacements that turn a JSON text into one JSON string in which only the
+# escapes of letters are still escapes. The order matters.
+_ONLY_LETTERS_ESCAPED = (
+    ("\\\\", "\0"),  # a backslash, held by "\0": a "u" after it is just a letter
+    ("\\u005c", "\0"), ("\\u005C", "\0"), ("\\u0022", '\\"'),  # JSON has to escape these two
+    ("\\", "\\\\"), ("\\\\u", "\\u"),
+    ("\\u000", "\\\\u000"), ("\\u001", "\\\\u001"),  # and control characters
+    ('"', '\\"'),
+)
+
+
+def _with_letters(text: str) -> str:
+    """JSON text with letters in place of their ``\\uXXXX`` escapes.
+
+    The text is not parsed: that is slow for a long one, and a repeated key or
+    spaces would be missing from the count.
+    """
+    if "\\u" not in text:
+        return text
+    quoted = text
+    for old, new in _ONLY_LETTERS_ESCAPED:
+        quoted = quoted.replace(old, new)
+    try:
+        return json.loads(f'"{quoted}"', strict=False).replace("\0", "\\\\")
+    except ValueError:  # a broken escape: measure the text as it is
+        return text
+
+
 class CanonicalMessage(BaseModel):
     """Canonical message representation."""
     role: MessageRole
@@ -143,13 +171,7 @@ class CanonicalMessage(BaseModel):
         """
         texts = []
         for call in self.tool_calls or []:
-            arguments = call.function.arguments
-            if "\\u" in arguments:
-                try:
-                    arguments = json.dumps(json.loads(arguments), ensure_ascii=False)
-                except (ValueError, RecursionError):
-                    pass  # not JSON: measure it as it is
-            texts += [call.function.name, arguments]
+            texts += [call.function.name, _with_letters(call.function.arguments)]
         return texts
 
     def has_images(self) -> bool:

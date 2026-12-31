@@ -196,19 +196,82 @@ def test_letters_in_the_inputs_of_tools_count_as_letters(arguments):
     tool = {"type": "function", "function": {"name": "f", "description": RUSSIAN}}
     request = OpenAIInTranslator.translate_chat_request({"model": "m", "messages": _after("", "x"), "tools": [tool]})
     assert real < _tiktoken_estimate_sync(request, encoder, 2_000_000) < real + 80
+    assert len(RUSSIAN) < count_request_text_chars(request) < len(RUSSIAN) + 200
+
+
+def _measured(*arguments):
+    """The texts that are measured for an answer that calls f with each of these."""
+    from backend.app.core.canonical_schemas import CanonicalFunctionCall, CanonicalMessage, CanonicalToolCall
+
+    return CanonicalMessage(role="assistant", tool_calls=[
+        CanonicalToolCall(id="1", function=CanonicalFunctionCall(name="f", arguments=a)) for a in arguments]).tool_call_texts()
+
+
+@pytest.mark.parametrize("value", [
+    "Жук é 中 😀", 'a "Ж" b', "C:\\users\\Жук", "\\u0416 is Ж", "\\\\u0416 Ж\\", "one\nЖ\ttwo", "\x1b[31mЖ\x00\x1f",
+    {"Ж": ["Ж", 1.50, None, {"é": True}]}], ids=ascii)
+@pytest.mark.parametrize("indent", [None, 2])
+def test_only_the_escapes_of_letters_are_rewritten(value, indent):
+    """JSON has to escape quotes, backslashes and control characters. Some
+    programs write quotes and backslashes as \\u0022 and \\u005c."""
+    text, plain = json.dumps(value, indent=indent), json.dumps(value, indent=indent, ensure_ascii=False)
+    for written in (text, text.replace("\\\\", "\\u005c").replace('\\"', "\\u0022"), text.replace("\\\\", "\\u005C")):
+        assert _measured(written)[1] == plain
+
+
+def test_every_call_of_an_answer_is_measured():
+    assert _measured('"\\u0416"', "{}", '"\\u00e9"') == ["f", '"Ж"', "f", "{}", "f", '"é"']
 
 
 @pytest.mark.parametrize("arguments", ["", "{not json \\u0", "[" * 100_000 + "\\u0041", '"\\ud800"'])
-def test_odd_inputs_of_tools_are_measured_as_they_are(arguments):
+def test_odd_inputs_of_tools_are_measured_too(arguments):
     import tiktoken
 
-    from backend.app.core.canonical_schemas import CanonicalFunctionCall, CanonicalMessage, CanonicalToolCall
     from backend.app.services.inference import _encoded_length
 
-    call = CanonicalToolCall(id="1", function=CanonicalFunctionCall(name="f", arguments=arguments))
-    name, text = CanonicalMessage(role="assistant", tool_calls=[call]).tool_call_texts()
-    assert name == "f"
-    assert _encoded_length(tiktoken.get_encoding("cl100k_base"), text) >= bool(arguments)
+    assert _encoded_length(tiktoken.get_encoding("cl100k_base"), _measured(arguments)[1]) >= bool(arguments)
+
+
+@pytest.mark.parametrize("blank", [" ", "\t", "\u00a0", "\u3000"], ids=ascii)
+def test_a_million_blanks_in_a_row_can_be_measured(blank):
+    """tiktoken raises an error if it gets them at once."""
+    import tiktoken
+
+    from backend.app.services.inference import _encoded_length
+
+    encoder = tiktoken.get_encoding("cl100k_base")
+    tenth = len(encoder.encode(blank * 100_000))
+    assert 10 * tenth <= _encoded_length(encoder, blank * 1_000_000 + "x") <= 10 * tenth + 1
+
+
+@pytest.mark.parametrize("arguments", [
+    '{"a": "' + "x" * 201 + '", "a": "\\u0041"}', '{"a":' + " " * 201 + '"\\u0041"}', '{"a": "' + "x" * 201 + '\\u004"}',
+    '"' + "\\u0001" * 40 + '"', '"' + "\\u0022\\u005c" * 60 + '"',
+], ids=["repeated key", "spaces", "broken escape", "control characters", "quotes and backslashes"])
+async def test_a_long_input_of_a_tool_cannot_hide(world, arguments, monkeypatch):
+    """All of it goes to the model server, also what is lost when it is parsed."""
+    from backend.app.settings import get_settings
+
+    monkeypatch.setattr(get_settings(), "tokenize_max_input_chars", 200)
+    messages = _called("/v1/tokenize", "")
+    messages[1]["tool_calls"][0]["function"]["arguments"] = arguments
+    assert (await world.post("/v1/tokenize", {"model": "org/Model", "messages": messages})).status_code == 413
+    assert world.asked == []
+
+
+@pytest.mark.parametrize("engine", ["vllm", "ollama"])
+async def test_a_long_conversation_with_a_special_token_is_shortened(world, engine):
+    from backend.app.core.translators.openai_in import OpenAIInTranslator
+    from backend.app.services.inference import InferenceService
+
+    world.broken = True  # the vLLM server cannot count: both get the estimate
+    old = [{"role": "user", "content": SPECIAL + " word" * 5000}, {"role": "assistant", "content": SPECIAL}]
+    request = OpenAIInTranslator.translate_chat_request(
+        {"model": "org/Model", "max_tokens": 500, "messages": [*old, {"role": "user", "content": SPECIAL}]})
+    request.auto_truncate = True
+    await InferenceService(None).cap_max_tokens(request, getattr(world, engine), 4096)
+    assert [m.content for m in request.messages] == [SPECIAL, SPECIAL]  # without the long one
+    assert request.max_tokens == 500
 
 
 @pytest.mark.parametrize("stream", [False, True])

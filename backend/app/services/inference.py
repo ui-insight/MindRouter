@@ -119,8 +119,10 @@ def _ensure_encoder():
 
 def _encoded_length(encoder, text: str) -> int:
     """Tokens in a text. By default tiktoken raises an error for a text that
-    contains the name of a special token, such as ``<|endoftext|>``."""
-    return len(encoder.encode(text, disallowed_special=()))
+    contains the name of a special token, such as ``<|endoftext|>``. It also
+    raises one for a million spaces in a row, so a long text goes in pieces."""
+    size = 100_000
+    return sum(len(encoder.encode(text[i:i + size], disallowed_special=())) for i in range(0, len(text), size))
 
 
 def _tools_text(request: "CanonicalChatRequest") -> str:
