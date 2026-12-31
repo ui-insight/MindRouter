@@ -316,7 +316,7 @@ docker compose exec app python scripts/seed_dev_data.py</code></pre>
                         <tr><td>403</td><td>Insufficient permissions (e.g., non-admin accessing admin endpoint)</td></tr>
                         <tr><td>404</td><td>Resource not found</td></tr>
                         <tr><td>409</td><td>Conflict (duplicate name, URL, etc.)</td></tr>
-                        <tr><td>413</td><td>Request body exceeds the reverse proxy's <code>client_max_body_size</code> (<code>50m</code> in <code>nginx/nginx.conf</code>), or an uploaded OCR file exceeds <code>ocr.max_file_size_mb</code>. The application itself enforces no global body limit &mdash; see <a href="#configuration-reference"><code>MAX_REQUEST_SIZE</code></a>.</td></tr>
+                        <tr><td>413</td><td>Request body exceeds the reverse proxy's <code>client_max_body_size</code> (<code>50m</code> in <code>nginx/nginx.conf</code>), or an uploaded OCR file exceeds <code>ocr.max_file_size_mb</code>, or a request to count tokens has more than <code>TOKENIZE_MAX_INPUT_CHARS</code> characters. The application itself enforces no global body limit &mdash; see <a href="#configuration-reference"><code>MAX_REQUEST_SIZE</code></a>.</td></tr>
                         <tr><td>429</td><td>A requests-per-minute limit or your token budget is reached: <code>rate_limit</code> in the body says which one, what it is and when to retry (see <a href="#the-429-response">The 429 Response</a>). Or too many jobs in progress: <code>detail</code> says how many. When there is a <code>Retry-After</code> header, wait that long</td></tr>
                         <tr><td>500</td><td>Internal server error</td></tr>
                     </tbody>
@@ -1009,6 +1009,7 @@ message = client.messages.create(
                     <li><strong>vLLM:</strong> the model server counts, so the number includes the chat template, tools and images. If it cannot be asked, the number is an estimate.</li>
                     <li><strong>Ollama:</strong> the number is an estimate, and images are not counted.</li>
                     <li><strong>Limits:</strong> a count is one request for the requests-per-minute limits. It uses nothing of the token budget and is not in the request log.</li>
+                    <li><strong>Size:</strong> text of more than 2,000,000 characters, including tools and their inputs, gets a 413. <code>TOKENIZE_MAX_INPUT_CHARS</code> sets the number.</li>
                 </ul>
                 <p><strong>Note:</strong> This is inbound-only &mdash; there are no Anthropic backends. Requests are translated to canonical format and routed to Ollama/vLLM backends like any other request.</p>
 
@@ -4163,6 +4164,7 @@ Hello from MindRouter!</code></pre>
                     </thead>
                     <tbody>
                         <tr><td><code>DEFAULT_TOKENIZER</code></td><td>str</td><td><code>cl100k_base</code></td><td>Default tokenizer encoding</td></tr>
+                        <tr><td><code>TOKENIZE_MAX_INPUT_CHARS</code></td><td>int</td><td><code>2000000</code></td><td>Longest text, in characters, that <code>/v1/tokenize</code> and the other addresses that count tokens accept</td></tr>
                     </tbody>
                 </table>
             </section>

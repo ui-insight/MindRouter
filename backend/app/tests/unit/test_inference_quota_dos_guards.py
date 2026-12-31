@@ -138,7 +138,7 @@ def test_count_request_text_chars_block_content():
 
 class _FakeEncoder:
     """One token per character — makes token counts equal char counts."""
-    def encode(self, text):
+    def encode(self, text, disallowed_special=()):
         return list(text)
 
 

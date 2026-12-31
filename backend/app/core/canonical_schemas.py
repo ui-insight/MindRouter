@@ -18,6 +18,7 @@ These schemas serve as the internal representation that all incoming requests
 are converted to, and from which backend-specific requests are generated.
 """
 
+import json
 import re
 from datetime import datetime
 from enum import Enum
@@ -133,6 +134,23 @@ class CanonicalMessage(BaseModel):
             elif isinstance(block, dict) and block.get("type") == "text":
                 text_parts.append(block.get("text", ""))
         return " ".join(text_parts)
+
+    def tool_call_texts(self) -> List[str]:
+        """The names and arguments of the called tools, for measuring them.
+
+        Arguments are JSON, where a letter outside ASCII is often written as an
+        escape of six characters. The model reads the letter.
+        """
+        texts = []
+        for call in self.tool_calls or []:
+            arguments = call.function.arguments
+            if "\\u" in arguments:
+                try:
+                    arguments = json.dumps(json.loads(arguments), ensure_ascii=False)
+                except (ValueError, RecursionError):
+                    pass  # not JSON: measure it as it is
+            texts += [call.function.name, arguments]
+        return texts
 
     def has_images(self) -> bool:
         """Check if message contains images."""

@@ -129,8 +129,8 @@ async def count_tokens(
     """
     Count the input tokens of a Messages request without answering it.
 
-    Exact for models on vLLM, with the chat template, tools and images; an
-    estimate for models on Ollama.
+    A vLLM server counts itself, with the chat template, tools and images. For
+    models on Ollama the number is an estimate.
     """
     user, api_key = auth
     bind_request_context(user_id=user.id)

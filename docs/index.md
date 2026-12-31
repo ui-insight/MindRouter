@@ -289,7 +289,7 @@ Common HTTP status codes:
 | 403 | Insufficient permissions (e.g., non-admin accessing admin endpoint) |
 | 404 | Resource not found |
 | 409 | Conflict (duplicate name, URL, etc.) |
-| 413 | Request body exceeds the reverse proxy's `client_max_body_size` (`50m` in `nginx/nginx.conf`), or an uploaded OCR file exceeds the configured OCR max file size. The `MAX_REQUEST_SIZE` setting exists in `settings.py` but nothing in the application reads it -- the app itself enforces no global body limit. |
+| 413 | Request body exceeds the reverse proxy's `client_max_body_size` (`50m` in `nginx/nginx.conf`), or an uploaded OCR file exceeds the configured OCR max file size, or a request to count tokens has more than `TOKENIZE_MAX_INPUT_CHARS` characters. The `MAX_REQUEST_SIZE` setting exists in `settings.py` but nothing in the application reads it -- the app itself enforces no global body limit. |
 | 415 | `/v1/ocr` and `/v1/ocrmd` only: an Office document (DOCX, PPTX, XLSX, DOC, PPT, XLS) sent to an installation built without LibreOffice (`INSTALL_LIBREOFFICE=false`). Refused before the upload is read or any quota is used; send the document as a PDF instead. See [OCR formats](#ocr-supported-formats). |
 | 422 | Request validation failed (malformed JSON, wrong types, missing required fields). Returned by FastAPI's built-in request validation. |
 | 429 | A requests-per-minute limit or the token budget is reached: `rate_limit` in the body says which one, what it is and when to retry (see [The 429 response](#the-429-response)). Or too many jobs in progress: `detail` says how many. When there is a `Retry-After` header, wait that long |
@@ -808,6 +808,17 @@ message = client.messages.create(
 )
 ```
 
+**Supported features:**
+- System prompts (string or content block array)
+- Multimodal inputs (base64 and URL images)
+- Tool calling -- `tools` with `input_schema`, `tool_choice` (`auto`/`any`/`tool`), `tool_use`/`tool_result` content blocks, streaming tool use with `input_json_delta`. Anthropic `tool_choice` values are mapped: `auto` to `auto`, `any` to `required`, `tool` (with name) to `{"type": "function", "function": {"name": "..."}}`.
+- Thinking/reasoning mode (`thinking.type`: `enabled`, `adaptive`, `disabled`; `budget_tokens` is bucketed into a gateway reasoning level -- under 2,048 is `low`, under 8,192 `medium`, under 32,768 `high`, else `xhigh` -- and `output_config.effort` (`low`/`medium`/`high`/`max`) sets the level directly; see Thinking/Reasoning Mode for the per-family translation)
+- Structured output via `output_config.format` with `type: "json_schema"`
+- Parameters: `max_tokens` (required), `temperature`, `top_p`, `top_k`, `stop_sequences`, `stream`
+- `metadata.user_id` mapping
+
+> **Note:** This is inbound-only -- there are no Anthropic backends. Requests are translated to canonical format and routed to Ollama/vLLM backends like any other request.
+
 #### Counting tokens
 
 `POST /anthropic/v1/messages/count_tokens` takes the same body as a Messages request and returns how many input tokens it has. `max_tokens` can be left out. The model writes no answer.
@@ -827,20 +838,10 @@ In Python, use `client.messages.count_tokens(model=..., messages=...)`.
 
 - **vLLM:** the model server counts, so the number includes the chat template, tools and images. If it cannot be asked, the number is an estimate.
 - **Ollama:** the number is an estimate, and images are not counted.
-- **Limits:** a count is one request for the [requests-per-minute limits](#rate-limiting). It uses nothing of the token budget and is not in the request log. An input of more than `TOKENIZE_MAX_INPUT_CHARS` characters (2,000,000) gets a 413.
+- **Limits:** a count is one request for the [requests-per-minute limits](#rate-limiting). It uses nothing of the token budget and is not in the request log.
+- **Size:** text of more than 2,000,000 characters, including tools and their inputs, gets a 413. `TOKENIZE_MAX_INPUT_CHARS` sets the number.
 
 `/v1/tokenize` gives the same number for an OpenAI-style request, along with the model's context length and whether the number is an estimate.
-
-**Supported features:**
-- System prompts (string or content block array)
-- Multimodal inputs (base64 and URL images)
-- Tool calling -- `tools` with `input_schema`, `tool_choice` (`auto`/`any`/`tool`), `tool_use`/`tool_result` content blocks, streaming tool use with `input_json_delta`. Anthropic `tool_choice` values are mapped: `auto` to `auto`, `any` to `required`, `tool` (with name) to `{"type": "function", "function": {"name": "..."}}`.
-- Thinking/reasoning mode (`thinking.type`: `enabled`, `adaptive`, `disabled`; `budget_tokens` is bucketed into a gateway reasoning level -- under 2,048 is `low`, under 8,192 `medium`, under 32,768 `high`, else `xhigh` -- and `output_config.effort` (`low`/`medium`/`high`/`max`) sets the level directly; see Thinking/Reasoning Mode for the per-family translation)
-- Structured output via `output_config.format` with `type: "json_schema"`
-- Parameters: `max_tokens` (required), `temperature`, `top_p`, `top_k`, `stop_sequences`, `stream`
-- `metadata.user_id` mapping
-
-> **Note:** This is inbound-only -- there are no Anthropic backends. Requests are translated to canonical format and routed to Ollama/vLLM backends like any other request.
 
 ### Voice API Endpoints
 
@@ -1252,7 +1253,7 @@ The admin dashboard has a persistent sidebar with links to all admin pages:
 | Requests | `/admin/requests` | Pending API key, service key, and quota increase requests, approve/deny |
 | Audit Log | `/admin/audit` | Inference request history with filtering and search |
 | Admin Audit | `/admin/admin-audit` | Log of administrative actions -- who changed what, when, and from which IP. A key or password in a recorded value is stored as `[hidden]` |
-| DLP | `/admin/dlp` | Data-loss-prevention scanner configuration and alert review (filter by severity, scanner, text; acknowledge alerts). Three scanners: regex/keyword (always available), GLiNER NER (local model, downloaded on first scan), and an optional LLM contextual scanner that dispatches directly to a backend serving the model you name — no API key, and scans create no request records and consume no quota. Alert rows store **masked** snippets, never the verbatim match; open the linked request for full context. Alerts are governed by the `DLP Alerts (days)` retention setting (default 0 = keep forever). Requires content capture: see `AUDIT_LOG_ENABLED` below. Each severity can also **Block** (`422`) or **Redact** a prompt before it is sent: on all chat, completion and embedding addresses (OpenAI, Anthropic and Ollama style), the web chat, and System One. Not on rerank, score, tokenize, moderation, OCR, images, video, 3D and speech. |
+| DLP | `/admin/dlp` | Data-loss-prevention scanner configuration and alert review (filter by severity, scanner, text; acknowledge alerts). Three scanners: regex/keyword (always available), GLiNER NER (local model, downloaded on first scan), and an optional LLM contextual scanner that dispatches directly to a backend serving the model you name — no API key, and scans create no request records and consume no quota. Alert rows store **masked** snippets, never the verbatim match; open the linked request for full context. Alerts are governed by the `DLP Alerts (days)` retention setting (default 0 = keep forever). Requires content capture: see `AUDIT_LOG_ENABLED` below. Each severity can also **Block** (`422`) or **Redact** a prompt before it is sent: on all chat, completion and embedding addresses (OpenAI, Anthropic and Ollama style), the web chat, and System One. Not on rerank, score, counting tokens, moderation, OCR, images, video, 3D and speech. |
 | Conversations | `/admin/conversations` | Browse and search all user conversations, view messages, export |
 | Chat Config | `/admin/chat-config` | Configure core models, default model, system prompt, max_tokens, temperature, thinking mode, voice TTS/STT settings |
 | Voice Config | `/admin/voice-config` | Configure TTS/STT backend connections, available voices, and API quota token costs |
@@ -2566,6 +2567,7 @@ When configured, users can toggle web search in the chat interface. Search resul
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `DEFAULT_TOKENIZER` | str | `cl100k_base` | Default tokenizer encoding |
+| `TOKENIZE_MAX_INPUT_CHARS` | int | `2000000` | Longest text, in characters, that `/v1/tokenize` and the other addresses that count tokens accept |
 
 ### Runtime AppConfig (Database-Driven)
 

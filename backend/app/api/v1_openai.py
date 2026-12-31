@@ -378,19 +378,11 @@ async def tokenize(
             detail="Invalid JSON body",
         )
 
-    model = body.get("model")
-    if not model:
+    if not isinstance(body, dict) or not body.get("model"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="'model' is required",
         )
-
-    registry = get_registry()
-    model, _ = registry.resolve_alias(model)
-    _availability = await model_availability(registry, model)
-    if _availability != AVAILABLE:
-        _code, _detail, _headers = openai_error(model, _availability)
-        raise HTTPException(status_code=_code, detail=_detail, headers=_headers)
 
     # Translate to canonical format for token counting
     try:
@@ -401,7 +393,13 @@ async def tokenize(
             detail=f"Invalid request format: {str(e)}",
         )
 
-    canonical.model = model
+    registry = get_registry()
+    canonical.model, _ = registry.resolve_alias(canonical.model)
+    _availability = await model_availability(registry, canonical.model)
+    if _availability != AVAILABLE:
+        _code, _detail, _headers = openai_error(canonical.model, _availability)
+        raise HTTPException(status_code=_code, detail=_detail, headers=_headers)
+
     count, max_model_len, is_estimate = await count_request_tokens(canonical, registry, db, user, api_key)
 
     return {

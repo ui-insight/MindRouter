@@ -447,8 +447,8 @@ class Settings(BaseSettings):
 
     # Tokenizer
     default_tokenizer: str = "cl100k_base"
-    # Upper bound on characters accepted by the /v1/tokenize helper — caps the
-    # work a single unauthenticated-cost tokenization request can trigger.
+    # Longest text, in characters, that the addresses that count tokens accept:
+    # it limits the work one such request can cause.
     tokenize_max_input_chars: int = 2000000
 
     @field_validator("cors_origins", mode="before")

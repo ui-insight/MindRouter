@@ -2,12 +2,7 @@
 #
 # mindrouter - LLM Inference Translator and Load Balancer
 #
-# token_count.py: Count the tokens of a request without
-#     answering it
-#
-# Research Computing and Data Services (RCDS)
-# Institute for Interdisciplinary Data Sciences (IIDS)
-# University of Idaho
+# token_count.py: Count the tokens of a request without answering it
 #
 ############################################################
 
@@ -24,6 +19,7 @@ from backend.app.db.models import ApiKey, BackendEngine, User
 from backend.app.services.inference import (
     InferenceService,
     apply_reasoning_history_policy,
+    apply_reasoning_policy,
     count_request_text_chars,
     prefilter_reasoning_history,
 )
@@ -51,7 +47,8 @@ async def count_request_tokens(
     # Reasoning that can't be forwarded to this model doesn't count toward
     # the size gate (it is never sent).
     await prefilter_reasoning_history(canonical)
-    if count_request_text_chars(canonical) > get_settings().tokenize_max_input_chars:
+    settings = get_settings()
+    if count_request_text_chars(canonical) > settings.tokenize_max_input_chars:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail="Input too large to tokenize",
@@ -63,13 +60,18 @@ async def count_request_tokens(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="No healthy backends available for this model",
         )
-    # Only vLLM can count exactly.
+    # Only vLLM can count. For Ollama it is an estimate.
     backend = next((b for b in backends if b.engine == BackendEngine.VLLM), backends[0])
 
     models = await crud.get_models_for_backend(db, backend.id)
     target = next((m for m in models if (m.name or "").casefold() == model.casefold()), None)
 
-    # Count what would be sent: earlier reasoning is kept or dropped per model.
+    # Count what would be sent: earlier reasoning is kept or dropped per model,
+    # and the chat template can depend on whether thinking is on.
     await apply_reasoning_history_policy(canonical, model, target)
+    await apply_reasoning_policy(canonical, model, target, settings)
+
+    # Give the database connection back: the model server can take seconds.
+    await db.commit()
     count, is_estimate = await service._count_input_tokens(canonical, backend)
     return count, target.context_length if target else None, is_estimate

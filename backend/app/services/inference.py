@@ -117,6 +117,17 @@ def _ensure_encoder():
     return _tiktoken_encoder
 
 
+def _encoded_length(encoder, text: str) -> int:
+    """Tokens in a text. By default tiktoken raises an error for a text that
+    contains the name of a special token, such as ``<|endoftext|>``."""
+    return len(encoder.encode(text, disallowed_special=()))
+
+
+def _tools_text(request: "CanonicalChatRequest") -> str:
+    """The tool definitions, with letters as the model reads them."""
+    return json.dumps([t.model_dump() for t in request.tools or []], ensure_ascii=False)
+
+
 def count_request_text_chars(request: "CanonicalChatRequest") -> int:
     """Sum the input text characters in a chat request.
 
@@ -135,8 +146,9 @@ def count_request_text_chars(request: "CanonicalChatRequest") -> int:
                     total += len(text)
         if msg.reasoning:  # an earlier turn's reasoning, when the client sent it back
             total += len(msg.reasoning)
+        total += sum(map(len, msg.tool_call_texts()))
     if request.tools:
-        total += len(json.dumps([t.model_dump() for t in request.tools]))
+        total += len(_tools_text(request))
     return total
 
 
@@ -157,7 +169,7 @@ def _tiktoken_estimate_sync(request: "CanonicalChatRequest", encoder, max_chars:
             return 0
         chunk = text[:budget]
         budget -= len(chunk)
-        return len(encoder.encode(chunk))
+        return _encoded_length(encoder, chunk)
 
     for msg in request.messages or []:
         content = msg.content
@@ -167,13 +179,14 @@ def _tiktoken_estimate_sync(request: "CanonicalChatRequest", encoder, max_chars:
             for block in content:
                 total += _encode_capped(getattr(block, "text", None))
         total += _encode_capped(msg.reasoning)
+        for text in msg.tool_call_texts():
+            total += _encode_capped(text)
         # Per-message overhead (role, separators)
         total += 4
 
     # Tool definitions contribute tokens too
     if request.tools:
-        tool_text = json.dumps([t.model_dump() for t in request.tools])
-        total += _encode_capped(tool_text)
+        total += _encode_capped(_tools_text(request))
 
     return total
 
@@ -863,7 +876,7 @@ class InferenceService:
         reserve = min(request.max_tokens or 1024, 4096)
 
         def _estimator(text: str) -> int:
-            return len(_tiktoken_encoder.encode(text))
+            return _encoded_length(_tiktoken_encoder, text)
 
         async def _estimated_budget() -> int:
             """A message-token budget for the trims, sized from the EXACT
