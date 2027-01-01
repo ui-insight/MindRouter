@@ -597,6 +597,38 @@ def test_answers_are_read_not_executed(host):
     assert not marker.exists()
 
 
+@pytest.mark.parametrize("line, value", [
+    ("X=", ""),
+    ("X=   # blank or missing: generated", ""),
+    ("X=\t# a tab before the comment", ""),
+    ("X=yes    # take over", "yes"),
+    ("X= yes \r", "yes"),
+    ("X=a#b", "a#b"),
+    ("X=\"a #b\"", "a #b"),
+    ("X=' a '", " a "),
+    ("X=two words", "two words"),
+    ('X="/srv/data"   # a comment', "/srv/data"),
+])
+def test_comments_and_spaces_in_the_answers_file(host, line, value):
+    """As in .env. A comment behind a blank password used to become the password."""
+    host.answers.write_text("MR_INSTALL_" + line + "\n")
+    result = _shell(host, f'ANSWERS_FILE="{host.answers}"; printf "[%s]" "$(answer X)"')
+    assert result.stdout == f"[{value}]"
+
+
+def test_the_sample_answers_of_the_guide_generate_a_password(host):
+    guide = (REPO / "docs" / "installer.md").read_text()
+    sample = re.search(r"```bash\n(MR_INSTALL_HOSTNAME=.*?)```", guide, re.S).group(1)
+    own = {"HOSTNAME": HOST, "DATA_DIR": str(host.data)}
+    lines = [f"MR_INSTALL_{k}={v}" for k, v in own.items()]
+    lines += [x for x in sample.splitlines() if not re.match(r"MR_INSTALL_(HOSTNAME|DATA_DIR|TLS_)", x)]
+    host.answers.write_text("\n".join(lines) + "\n")
+    result = host.install()
+    password = host.state["admin_password"]
+    assert re.fullmatch(r"[A-Za-z0-9._-]{16,}", password), "generated, not read from a comment"
+    assert password in result.stdout
+
+
 # --- a fresh install -------------------------------------------------------------------
 
 def test_fresh_install_writes_private_settings_with_new_secrets(host):
@@ -710,6 +742,8 @@ def test_a_key_that_does_not_match_the_certificate_is_refused(host):
     ({"MR_INSTALL_HOSTNAME": "mindrouter.example.edu"}, "not a usable public hostname"),
     ({"MR_INSTALL_DATA_DIR": "relative/dir"}, "absolute path"),
     ({"MR_INSTALL_ADMIN_PASSWORD": "short"}, "at least 12 characters"),
+    # Neither cut off silently nor taken with the comment in it.
+    ({"MR_INSTALL_ADMIN_PASSWORD": "correct horse #1 battery"}, "put the value in quotes"),
 ])
 def test_bad_answers_stop_before_anything_is_written(host, answers, message):
     host.write_answers(**answers)

@@ -122,18 +122,23 @@ For automation, give every answer up front:
 ./install.sh --non-interactive --answers answers.env
 ```
 
-`answers.env` holds `KEY=value` lines. It is read as text and never run, so quoting is optional and `$(...)` is not expanded. The same names work as environment variables, which win over the file.
+`answers.env` holds `KEY=value` lines. It is read as text and never run, so `$(...)` is not expanded. A `#` after a space starts a comment; put a value that contains ` #` in quotes. The same names work as environment variables, which win over the file.
 
 ```bash
 MR_INSTALL_HOSTNAME=mindrouter.your-site.edu
-MR_INSTALL_TLS_CERT=/etc/pki/tls/certs/mindrouter.crt     # blank or missing: self-signed
+# Blank or missing: a self-signed certificate
+MR_INSTALL_TLS_CERT=/etc/pki/tls/certs/mindrouter.crt
 MR_INSTALL_TLS_KEY=/etc/pki/tls/private/mindrouter.key
 MR_INSTALL_DATA_DIR=/srv/mindrouter
-MR_INSTALL_ADMIN_PASSWORD=                                # blank or missing: generated
+# Blank or missing: a password is generated and shown once
+MR_INSTALL_ADMIN_PASSWORD=
 MR_INSTALL_ADMIN_EMAIL=admin@your-site.edu
 MR_INSTALL_LIBREOFFICE=yes
-MR_INSTALL_ADOPT=yes                                      # take over a manual install (same as --yes)
+# Take over a manual install (same as --yes)
+MR_INSTALL_ADOPT=yes
 ```
+
+> **If you installed version 2.9.128 to 2.9.151 with a copy of this sample,** set a new password for `admin`. In those versions the sample had comments behind the values, and the installer took the comment behind the empty password as the password.
 
 Missing answers take their defaults. Without `--non-interactive` the installer needs a terminal to ask on, and stops with status 2 if there is none.
 

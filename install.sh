@@ -195,6 +195,12 @@ unquote() {
   printf '%s' "$v"
 }
 
+trim() {  # text without spaces, tabs and line ends around it
+  local v=$1
+  v=${v#"${v%%[![:space:]]*}"}
+  printf '%s' "${v%"${v##*[![:space:]]}"}"
+}
+
 abspath() {  # path relative to where the installer was started
   case "$1" in ''|/*) printf '%s' "$1" ;; *) printf '%s/%s' "$START_DIR" "$1" ;; esac
 }
@@ -386,14 +392,21 @@ parse_args() {
 
 # Answers come from MR_INSTALL_* variables, then the answers file. The file
 # is read as KEY=value lines, never executed.
-answer() {  # name -> value, status 1 when not given
+answer() {  # name [secret] -> value, status 1 when not given
   local name="MR_INSTALL_$1" line
   if eval "[ -n \"\${$name+x}\" ]"; then eval "printf '%s' \"\${$name}\""; return 0; fi
   [ -n "$ANSWERS_FILE" ] || return 1
   [ -r "$ANSWERS_FILE" ] || die "$EXIT_USAGE" "cannot read the answers file $ANSWERS_FILE"
-  local v
+  local v bare
   v=$(env_get "$ANSWERS_FILE" "$name") || return 1
-  unquote "$v"
+  case "$v" in \"*\"|\'*\') unquote "$v"; return 0 ;; esac
+  # As in .env: a '#' after a space starts a comment, and spaces around the
+  # value do not belong to it.
+  bare=$(trim "${v%%[[:space:]]#*}")
+  if [ "${2:-}" = secret ] && [ -n "$bare" ] && [ "$bare" != "$(trim "$v")" ]; then
+    die "$EXIT_USAGE" "$name in $ANSWERS_FILE contains ' #'. If that belongs to the value, put the value in quotes; if it is a comment, move it to a line of its own."
+  fi
+  unquote "$bare"
 }
 
 interactive() { [ "$NONINTERACTIVE" -eq 0 ]; }
@@ -409,8 +422,10 @@ ask() {  # answer-name prompt default -> value
 }
 
 ask_secret() {  # answer-name prompt -> value (blank allowed)
-  local value
-  if value=$(answer "$1"); then printf '%s' "$value"; return 0; fi
+  local value status=0
+  value=$(answer "$1" secret) || status=$?
+  [ "$status" -lt 2 ] || exit "$status"  # the message is out already
+  if [ "$status" -eq 0 ]; then printf '%s' "$value"; return 0; fi
   interactive || return 0
   [ -t 0 ] || die "$EXIT_USAGE" "no terminal to ask on; use --non-interactive with --answers"
   # read prints the prompt itself, after turning echo off, so keys typed or
