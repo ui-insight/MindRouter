@@ -122,18 +122,23 @@ For automation, give every answer up front:
 ./install.sh --non-interactive --answers answers.env
 ```
 
-`answers.env` holds `KEY=value` lines. It is read as text and never run, so quoting is optional and `$(...)` is not expanded. The same names work as environment variables, which win over the file.
+`answers.env` holds `KEY=value` lines. It is read as text and never run, so `$(...)` is not expanded. A `#` after a space starts a comment; put a value that contains ` #` in quotes. The file must be an ordinary file, not a pipe. The same names work as environment variables, which win over the file.
 
 ```bash
 MR_INSTALL_HOSTNAME=mindrouter.your-site.edu
-MR_INSTALL_TLS_CERT=/etc/pki/tls/certs/mindrouter.crt     # blank or missing: self-signed
+# Blank or missing: a self-signed certificate
+MR_INSTALL_TLS_CERT=/etc/pki/tls/certs/mindrouter.crt
 MR_INSTALL_TLS_KEY=/etc/pki/tls/private/mindrouter.key
 MR_INSTALL_DATA_DIR=/srv/mindrouter
-MR_INSTALL_ADMIN_PASSWORD=                                # blank or missing: generated
+# Blank or missing: a password is generated and shown once
+MR_INSTALL_ADMIN_PASSWORD=
 MR_INSTALL_ADMIN_EMAIL=admin@your-site.edu
 MR_INSTALL_LIBREOFFICE=yes
-MR_INSTALL_ADOPT=yes                                      # take over a manual install (same as --yes)
+# Take over a manual install (same as --yes)
+MR_INSTALL_ADOPT=yes
 ```
+
+> **If you installed version 2.9.128 to 2.9.151 with a copy of this sample,** [set a new password for `admin`](#secrets). In those versions the sample had comments behind the values, and the installer took the comment as part of the value: an empty password became the comment, which everybody can read here, and a password of your own got the comment attached, so it does not log in.
 
 Missing answers take their defaults. Without `--non-interactive` the installer needs a terminal to ask on, and stops with status 2 if there is none.
 
@@ -161,7 +166,14 @@ Missing answers take their defaults. Without `--non-interactive` the installer n
 
 - Passwords and keys never appear on a command line, where other users could see them in the process list: the admin password goes to the bootstrap command on standard input, the database dumps read the root password from the container's environment, and the admin key reaches curl through `--config -`.
 - `.env` and `.admin_api_key` are mode 600. `.install-state` and `.install.log` hold no secrets.
-- The generated admin password is printed, never stored. If it is lost, set a new one through the admin API with the key in `.admin_api_key` (`POST /api/admin/users/<id>/reset-password`), or have another admin reset it from the dashboard.
+- The generated admin password is printed, never stored. If it is lost, have another admin reset it from the dashboard, or set a new one through the admin API with the key in `.admin_api_key`. On the gateway host, in the checkout (the first admin has the ID 1; add `-k` if the certificate is self-signed):
+
+  ```bash
+  read -rsp "New password, at least 12 characters, without \" and \\: " pw; echo
+  curl --config <(printf 'header = "Authorization: Bearer %s"\n' "$(cat .admin_api_key)") \
+    -H "Content-Type: application/json" -d @<(printf '{"new_password": "%s"}' "$pw") \
+    https://mindrouter.your-site.edu/api/admin/users/1/reset-password
+  ```
 
 ## When something fails
 

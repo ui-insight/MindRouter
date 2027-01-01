@@ -195,6 +195,12 @@ unquote() {
   printf '%s' "$v"
 }
 
+trim() {  # text without spaces, tabs and line ends around it
+  local v=$1
+  v=${v#"${v%%[![:space:]]*}"}
+  printf '%s' "${v%"${v##*[![:space:]]}"}"
+}
+
 abspath() {  # path relative to where the installer was started
   case "$1" in ''|/*) printf '%s' "$1" ;; *) printf '%s/%s' "$START_DIR" "$1" ;; esac
 }
@@ -386,14 +392,22 @@ parse_args() {
 
 # Answers come from MR_INSTALL_* variables, then the answers file. The file
 # is read as KEY=value lines, never executed.
-answer() {  # name -> value, status 1 when not given
+answer() {  # name [secret] -> value, status 1 when not given
   local name="MR_INSTALL_$1" line
   if eval "[ -n \"\${$name+x}\" ]"; then eval "printf '%s' \"\${$name}\""; return 0; fi
   [ -n "$ANSWERS_FILE" ] || return 1
-  [ -r "$ANSWERS_FILE" ] || die "$EXIT_USAGE" "cannot read the answers file $ANSWERS_FILE"
-  local v
-  v=$(env_get "$ANSWERS_FILE" "$name") || return 1
-  unquote "$v"
+  local raw v bare
+  local double='^"([^"]*)"([[:space:]]+#.*)?$' single="^'([^']*)'([[:space:]]+#.*)?\$"
+  raw=$(env_get "$ANSWERS_FILE" "$name") || return 1
+  # As in .env: spaces around the value do not belong to it, and a '#' after a
+  # space starts a comment, except between quotes.
+  v=$(trim "$raw")
+  if [[ $v =~ $double ]] || [[ $v =~ $single ]]; then printf '%s' "${BASH_REMATCH[1]}"; return 0; fi
+  bare=$(trim "${raw%%[[:space:]]#*}")
+  if [ "${2:-}" = secret ] && [ -n "$bare" ] && [ "$bare" != "$v" ]; then
+    die "$EXIT_USAGE" "$name in $ANSWERS_FILE contains ' #'. If that belongs to the value, put the value in quotes of the kind it does not contain; if it is a comment, move it to a line of its own."
+  fi
+  unquote "$bare"
 }
 
 interactive() { [ "$NONINTERACTIVE" -eq 0 ]; }
@@ -409,8 +423,10 @@ ask() {  # answer-name prompt default -> value
 }
 
 ask_secret() {  # answer-name prompt -> value (blank allowed)
-  local value
-  if value=$(answer "$1"); then printf '%s' "$value"; return 0; fi
+  local value status=0
+  value=$(answer "$1" secret) || status=$?
+  [ "$status" -lt 2 ] || exit "$status"  # the message is out already
+  if [ "$status" -eq 0 ]; then printf '%s' "$value"; return 0; fi
   interactive || return 0
   [ -t 0 ] || die "$EXIT_USAGE" "no terminal to ask on; use --non-interactive with --answers"
   # read prints the prompt itself, after turning echo off, so keys typed or
@@ -832,7 +848,20 @@ EOF
 
 # --- certificate --------------------------------------------------------------------
 
-install_certificate() {  # cert key (both blank: self-signed)
+# Before anything is written, so that a run with a wrong path leaves nothing
+# behind and can simply be repeated.
+check_certificate() {  # cert key (cert blank: self-signed, nothing to check)
+  [ -n "$1" ] || return 0
+  [ -r "$1" ] || die "$EXIT_USAGE" "cannot read the certificate $1"
+  [ -r "$2" ] || die "$EXIT_USAGE" "cannot read the key ${2:-(none given)}"
+  openssl x509 -in "$1" -noout 2>/dev/null || die "$EXIT_USAGE" "$1 is not a PEM certificate"
+  local a b
+  a=$(openssl x509 -in "$1" -noout -pubkey 2>/dev/null | openssl sha256)
+  b=$(openssl pkey -in "$2" -pubout 2>/dev/null | openssl sha256) || die "$EXIT_USAGE" "$2 is not a private key"
+  [ "$a" = "$b" ] || die "$EXIT_USAGE" "the key $2 does not belong to the certificate $1"
+}
+
+install_certificate() {  # cert key, checked before (both blank: self-signed)
   mkdir -p "$SSL_DIR"
   if [ -z "$1" ]; then
     local san="DNS:$HOST"
@@ -845,13 +874,6 @@ install_certificate() {  # cert key (both blank: self-signed)
     CERT_KIND=self-signed
     return
   fi
-  [ -r "$1" ] || die "$EXIT_USAGE" "cannot read the certificate $1"
-  [ -r "$2" ] || die "$EXIT_USAGE" "cannot read the key ${2:-(none given)}"
-  openssl x509 -in "$1" -noout 2>/dev/null || die "$EXIT_USAGE" "$1 is not a PEM certificate"
-  local a b
-  a=$(openssl x509 -in "$1" -noout -pubkey 2>/dev/null | openssl sha256)
-  b=$(openssl pkey -in "$2" -pubout 2>/dev/null | openssl sha256) || die "$EXIT_USAGE" "$2 is not a private key"
-  [ "$a" = "$b" ] || die "$EXIT_USAGE" "the key $2 does not belong to the certificate $1"
   openssl x509 -in "$1" -noout -checkend 2592000 >/dev/null 2>&1 || warn "the certificate expires within 30 days"
   local check=-checkhost
   is_ip "$HOST" && check=-checkip
@@ -1189,9 +1211,12 @@ do_install() {  # [resume]
     valid_hostname "$HOST" || die "$EXIT_USAGE" "'$HOST' is not a usable public hostname (a full DNS name or an IPv4 address; not localhost or an example.* domain)"
     cert=$(abspath "$(ask TLS_CERT "TLS certificate (full-chain PEM file; blank = self-signed, for testing)" "")")
     [ -z "$cert" ] || key=$(abspath "$(ask TLS_KEY "Its private key" "")")
+    check_certificate "$cert" "$key"
     DATA_DIR=$(ask DATA_DIR "Data directory (databases, files, logs, backups)" "$DEFAULT_DATA_DIR")
     DATA_DIR=${DATA_DIR%/}
     case "$DATA_DIR" in /?*) ;; *) die "$EXIT_USAGE" "the data directory must be an absolute path" ;; esac
+    # It goes into .env, where that would start a comment.
+    case "$DATA_DIR" in *[[:space:]]#*) die "$EXIT_USAGE" "the data directory must not contain ' #'" ;; esac
     case "$DATA_DIR/" in "$REPO_DIR"/*) die "$EXIT_USAGE" "keep the data directory outside the checkout, so git cannot touch it" ;; esac
   fi
   if [ ! -s "$KEY_FILE" ]; then
@@ -1518,6 +1543,7 @@ do_reconfigure() {
   valid_hostname "$new_host" || die "$EXIT_USAGE" "'$new_host' is not a usable public hostname"
   cert=$(abspath "$(ask TLS_CERT "New TLS certificate (blank = keep the current one$([ "$new_host" = "$HOST" ] || [ "$CERT_KIND" != self-signed ] || echo '; a new self-signed one is made for the new name'))" "")")
   [ -z "$cert" ] || key=$(abspath "$(ask TLS_KEY "Its private key" "")")
+  check_certificate "$cert" "$key"
   lo=$(ask LIBREOFFICE "Include LibreOffice? (yes/no)" "$([ "$LIBREOFFICE" = true ] && echo yes || echo no)")
   if is_yes "$lo"; then LIBREOFFICE=true; else LIBREOFFICE=false; fi
   preflight "$DATA_DIR" "$new_host" 0
@@ -1581,6 +1607,11 @@ show_banner() {
 
 main() {
   parse_args "$@"
+  # Checked here because answer() runs in subshells, where stopping ends only
+  # those. Not in the middle of an upgrade, which an older release may have
+  # started with a file that is gone by now.
+  [ -z "$ANSWERS_FILE" ] || [ "$UPGRADE_CONTINUE" -eq 1 ] || { [ -f "$ANSWERS_FILE" ] && [ -r "$ANSWERS_FILE" ]; } \
+    || die "$EXIT_USAGE" "cannot read the answers file $ANSWERS_FILE (it must be an ordinary file)"
   cd "$REPO_DIR"
   [ -f "$EXAMPLE_FILE" ] && [ -f "$REPO_DIR/$COMPOSE_NAME" ] || die "$EXIT_USAGE" "run this from a MindRouter checkout"
   if [ "$NONINTERACTIVE" -eq 0 ] && [ ! -t 0 ] && [ "$MODE" != status ] && [ "$UPGRADE_CONTINUE" -eq 0 ]; then
