@@ -6,15 +6,28 @@ installer_host.py. To keep this fast, tests that change nothing share one host,
 and tests of a running install share one installed host, put back before each.
 """
 
+import os
+import re
 import shutil
+import signal
 
 import pytest
 
-from backend.app.tests.unit.installer_host import HOST, KNOWS_NAMES, OPENSSL, Host, make_cert, mode, openssl
+from backend.app.tests.unit.installer_host import (
+    HOST,
+    KNOWS_NAMES,
+    OPENSSL,
+    Host,
+    make_cert,
+    mode,
+    openssl,
+    shell,
+)
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None or shutil.which("openssl") is None,
                                 reason="needs git and openssl")
 
+needs_user = pytest.mark.skipif(os.getuid() == 0, reason="root needs no sudo")
 needs_names = pytest.mark.skipif(not KNOWS_NAMES, reason="this openssl cannot say which host a certificate names")
 OTHER = "ai.mindrouter-test.edu"
 CTRL_C, CTRL_D = "\x03", "\x04"
@@ -136,6 +149,20 @@ def test_a_number_changes_one_line_of_the_summary(host):
     assert (host.repo / "nginx/ssl/fullchain.crt").read_bytes() == cert.read_bytes()
 
 
+@needs_user
+def test_the_summary_says_that_sudo_may_ask_again(untouched):
+    untouched.state["needs_sudo"] = True
+    untouched.save()
+    dialog = untouched.dialog()
+    _first(dialog, untouched.data)
+    dialog.expect("The installation takes a while. sudo may ask for your password again.")
+    dialog.expect(GO)
+    dialog.type(CTRL_C)
+    assert dialog.end() == 130
+    untouched.state["needs_sudo"] = False
+    untouched.save()
+
+
 def test_answers_given_up_front_are_not_asked(untouched):
     untouched.write_answers(MR_INSTALL_DATA_DIR=None, MR_INSTALL_TLS_CERT="",
                             MR_INSTALL_ADMIN_PASSWORD="correct horse battery")
@@ -181,6 +208,13 @@ def test_the_end_of_input_stops(untouched):
     dialog.type(CTRL_D)
     assert dialog.end() == 130
     assert "Stopped. Nothing was changed, and your answers were not kept." in dialog.out
+
+
+def test_a_closed_terminal_ends_the_questions(untouched):
+    dialog = untouched.dialog()
+    dialog.answer("Public hostname [")
+    dialog.expect("Certificate file")
+    assert dialog.hang_up() == 130
 
 
 @pytest.mark.parametrize("key", [CTRL_C, CTRL_D])
@@ -305,3 +339,244 @@ def test_ctrl_c_during_the_build_says_how_to_carry_on(host):
     dialog.answer("at the end): ")
     assert dialog.end() == 0, dialog.out
     assert "Public hostname" not in dialog.out and "Install now?" not in dialog.out
+
+
+# --- a running install: --reconfigure ------------------------------------------------------
+
+RESTART = ["up -d --no-deps app", "restart nginx"]   # the databases keep running
+SIGN_IN = {"AZURE_AD_CLIENT_ID": "1", "AZURE_AD_TENANT_ID": "2",
+           "GOOGLE_SSO_CLIENT_ID": "3", "GOOGLE_SSO_CLIENT_SECRET": "4",
+           "GOOGLE_SSO_REDIRECT_URI": f"https://{HOST}/login/google/authorized",
+           "OIDC_SSO_REDIRECT_URI": "https://sign-in.other-site.edu/oidc",
+           "SAML_SP_ENTITY_ID": f"https://{HOST}/saml/metadata", "SAML_IDP_METADATA_URL": "https://idp.other-site.edu/m",
+           "CORS_ORIGINS": f'["https://app.other-site.edu","https://{HOST}"]'}
+
+
+@pytest.fixture(scope="module")
+def _installed(tmp_path_factory):
+    host = Host(tmp_path_factory.mktemp("running"))
+    host.install()
+    saved = tmp_path_factory.mktemp("saved") / "copy"
+    shutil.copytree(host.tmp, saved, symlinks=True)
+    return host, saved
+
+
+@pytest.fixture
+def running(_installed):
+    """A host with a running install, shared and put back after each test."""
+    host, saved = _installed
+    host.load()
+    host.log_file.unlink()
+    yield host
+    shutil.rmtree(host.tmp)
+    shutil.copytree(saved, host.tmp, symlinks=True)
+
+
+def _settings(host):
+    """All that a change may touch, and that an undo must bring back."""
+    host.load()
+    files = [(host.repo / name).read_bytes() for name in (".env", ".install-state")]
+    app = host.state["containers"]["app"]
+    return files, _pair(host.repo / "nginx/ssl"), host.state["image_ids"]["mindrouter-app"], app["image_id"], app["env"]
+
+
+def _set_env(host, **values):
+    shell(host, "; ".join(f"env_set \"$ENV_FILE\" {key} '{value}'" for key, value in values.items()))
+
+
+def _reconfigure(host, hostname="", libreoffice=""):
+    dialog = host.dialog("--reconfigure", env={"FAKE_HOST": f"{HOST} {OTHER}", "MR_INSTALL_WAIT_SECONDS": "5"})
+    dialog.answer(f"Public hostname [{HOST}]: ", hostname)
+    dialog.answer("Certificate file")
+    dialog.answer("Include LibreOffice? (yes/no) [no]: ", libreoffice)
+    return dialog
+
+
+@needs_names
+def test_a_new_hostname_moves_every_address_that_had_the_old_one(running):
+    _set_env(running, **SIGN_IN)
+    old = _pair(running.repo / "nginx/ssl")
+    dialog = _reconfigure(running, OTHER)
+    assert dialog.end() == 0, dialog.out
+    env = running.env_values()
+    assert env["APP_BASE_URL"] == f"https://{OTHER}"
+    assert env["AZURE_AD_REDIRECT_URI"] == f"https://{OTHER}/login/azure/authorized"
+    assert env["GOOGLE_SSO_REDIRECT_URI"] == f"https://{OTHER}/login/google/authorized"
+    assert env["OIDC_SSO_REDIRECT_URI"] == "https://sign-in.other-site.edu/oidc"  # never was on the old name
+    assert env["SAML_SP_ENTITY_ID"] == f"https://{HOST}/saml/metadata"  # a name, not an address
+    assert env["CORS_ORIGINS"] == f'["https://app.other-site.edu","https://{OTHER}"]'
+    after = dialog.out.split("until the new address is registered there:")[1]
+    assert re.findall(r"  (.*): (https://\S+)", after) == [
+        ("Microsoft Entra", f"https://{OTHER}/login/azure/authorized"),
+        ("Google Workspace", f"https://{OTHER}/login/google/authorized"), ("SAML 2.0", f"https://{OTHER}/login/saml/acs")]
+    assert f"the entity ID stays https://{HOST}/saml/metadata" in after
+    # The self-signed certificate named the old host; it is kept aside.
+    saved = next((running.repo / ".install-backups").glob("*-reconfigure"))
+    assert _pair(saved) == old and _pair(running.repo / "nginx/ssl") != old
+    assert [c for c in running.compose_calls() if c.startswith(("up", "restart", "build"))] == RESTART
+    state = running.state_values()
+    assert state["HOSTNAME"] == OTHER and state["LAST_RUN"] == "reconfigure" and "UNDO_DIR" not in state
+
+
+def test_a_certificate_from_the_operator_stays_when_the_name_changes(running):
+    pair = _put_pair(running, "theirs", issuer="a-real-authority")
+    shell(running, "state_set CERTIFICATE provided")
+    running.write_answers(MR_INSTALL_HOSTNAME=OTHER)
+    result = running.run("--reconfigure", env={"FAKE_HOST": f"{HOST} {OTHER}"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _pair(running.repo / "nginx/ssl") == pair and running.state_values()["CERTIFICATE"] == "provided"
+    assert not KNOWS_NAMES or f"the certificate does not name {OTHER}" in result.stdout
+
+
+def test_enter_everywhere_keeps_every_setting(running):
+    files, pair, *_ = _settings(running)
+    dialog = _reconfigure(running)
+    assert dialog.end() == 0, dialog.out
+    after = _settings(running)
+    assert after[0][0] == files[0] and after[1] == pair
+    assert "certificate installed" not in dialog.out and "Nobody can sign in" not in dialog.out
+
+
+@pytest.mark.parametrize("trouble,said", [
+    ({"fail": {"build": 1}}, "Building the app image"),
+    ({"fail": {"check": 1}}, "MindRouter cannot run with these settings"),
+    ({"fail": {"up -d --no-deps app": 1}}, "Restarting MindRouter failed"),
+    ({"health": {"app": ["unhealthy"]}}, "app did not become healthy"),
+    ({"fail": {"restart nginx": 1}}, "Restarting nginx failed"),
+    ({}, f"https://{OTHER}/healthz does not answer"),   # the stand-in for curl knows only the old name
+])
+def test_a_change_that_fails_leaves_everything_as_it_was(running, trouble, said):
+    _set_env(running, **SIGN_IN)
+    running.install("--reconfigure")  # so that the app has these settings
+    before = _settings(running)
+    running.state.update(trouble)
+    running.save()
+    running.log_file.unlink()
+    running.write_answers(MR_INSTALL_HOSTNAME=OTHER, MR_INSTALL_LIBREOFFICE="yes")
+    result = running.run("--reconfigure", env={"MR_INSTALL_WAIT_SECONDS": "1"})
+    assert result.returncode == 1 and said in result.stderr, result.stdout + result.stderr
+    assert _settings(running) == before
+    restarts = [c for c in running.compose_calls() if c.startswith(("up", "restart"))]
+    if "Building" in said:
+        assert restarts == [] and "MindRouter runs on as before." in result.stdout  # nothing was written yet
+    else:
+        assert restarts[-2:] == RESTART and "Putting the previous settings back... done" in result.stdout
+    assert "mindrouter-app:undo" not in running.state["images"]
+    assert not (running.repo / ".env.tmp").exists()
+
+
+@needs_user
+def test_a_failed_change_is_undone_through_sudo_as_well(running):
+    before = _settings(running)
+    running.state.update(needs_sudo=True, fail={"restart nginx": 1})
+    running.save()
+    running.write_answers(MR_INSTALL_LIBREOFFICE="yes")
+    result = running.run("--reconfigure")
+    assert result.returncode == 1 and "Putting the previous settings back... done" in result.stdout
+    assert _settings(running) == before
+
+
+def test_ctrl_c_during_the_build_of_a_change_touches_nothing(running):
+    """The image is built before anything else is written."""
+    before = _settings(running)
+    running.state["slow"] = {"build": [20]}
+    running.save()
+    dialog = _reconfigure(running, OTHER, "yes")
+    dialog.expect("Building the app image")
+    running.wait_until_slow("build")
+    dialog.type(CTRL_C)
+    assert dialog.end() == 130
+    assert "Stopped. Nothing was changed." in dialog.out and _settings(running) == before
+    assert not [c for c in running.compose_calls() if c.startswith(("up", "restart"))]
+    assert "mindrouter-app:undo" not in running.state["images"]
+
+
+def test_ctrl_c_during_the_restart_puts_everything_back(running):
+    """A second Ctrl-C does not reach the docker that is putting it back."""
+    (running.repo / ".env.backup").write_text("the operator's own copy")
+    before = _settings(running)
+    running.state["slow"] = {"up -d --no-deps app": [20], "restart nginx": [1]}
+    running.save()
+    dialog = _reconfigure(running, OTHER)
+    dialog.expect("Restarting MindRouter... ")
+    running.wait_until_slow("up -d --no-deps app")
+    assert running.env_values()["APP_BASE_URL"] == f"https://{OTHER}"
+    dialog.type(CTRL_C)
+    dialog.expect("Putting the previous settings back... ")
+    running.wait_until_slow("restart nginx")
+    dialog.type(CTRL_C)
+    assert dialog.end() == 130, dialog.out
+    assert re.search(r"Stopped\.\r\nPutting the previous settings back\.\.\. (\^C)?done", dialog.out), dialog.out
+    assert _settings(running) == before
+    assert [" ".join(c["argv"][5:]) for c in running.calls() if c.get("interrupted")] == ["up -d --no-deps app"]
+    assert (running.repo / ".env.backup").read_text() == "the operator's own copy"
+
+
+def test_a_closed_terminal_puts_everything_back(running):
+    before = _settings(running)
+    running.state["slow"] = {"up -d --no-deps app": [20]}
+    running.save()
+    dialog = _reconfigure(running, OTHER)
+    dialog.expect("Restarting MindRouter... ")
+    running.wait_until_slow("up -d --no-deps app")
+    dialog.hang_up()
+    assert _settings(running) == before
+    assert running.compose_calls()[-2:] == RESTART
+
+
+def test_a_killed_change_is_undone_by_the_next_run(running):
+    before = _settings(running)
+    running.state["slow"] = {"up -d --no-deps app": [20]}
+    running.save()
+    dialog = _reconfigure(running, OTHER, "yes")
+    running.wait_until_slow("up -d --no-deps app")
+    # Another run does not disturb this one while it works.
+    running.write_answers()
+    result = running.run()
+    assert result.returncode == 4 and "another ./install.sh is changing the settings" in result.stderr
+    os.killpg(dialog.process.pid, signal.SIGKILL)
+    dialog.end()
+    assert running.env_values()["APP_BASE_URL"] == f"https://{OTHER}" and "UNDO_DIR" in running.state_values()
+    assert "a change of settings did not finish" in running.run("--status").stdout
+    result = running.install()
+    assert "The last change of settings stopped before it finished.\nPutting the previous settings back... done" in result.stdout
+    assert "No release newer than" in result.stdout  # and then it goes on
+    assert _settings(running) == before
+
+
+def test_an_undo_that_cannot_finish_is_tried_again(running):
+    before = _settings(running)
+    running.state["fail"] = {"up -d --no-deps app": 2}
+    running.save()
+    running.write_answers(MR_INSTALL_HOSTNAME=OTHER)
+    result = running.run("--reconfigure")
+    assert result.returncode == 1 and "The next ./install.sh tries it again." in result.stdout
+    assert running.env_values()["APP_BASE_URL"] == f"https://{HOST}"  # the files are back all the same
+    running.write_answers()
+    assert "Putting the previous settings back... done" in running.install().stdout
+    assert _settings(running) == before
+
+
+def test_a_key_that_only_root_can_read_is_kept_and_put_back(running):
+    key = running.repo / "nginx/ssl/server.key"
+    content = key.read_bytes()
+    key.chmod(0)
+    assert running.run("--reconfigure").returncode == 0
+    cert, new_key = make_cert(running, "new")
+    running.write_answers(MR_INSTALL_TLS_CERT=str(cert), MR_INSTALL_TLS_KEY=str(new_key))
+    running.state["fail"] = {"restart nginx": 1}
+    running.save()
+    result = running.run("--reconfigure")
+    assert result.returncode == 1 and "previous settings back... done" in result.stdout
+    assert mode(key) == 0
+    key.chmod(0o600)
+    assert key.read_bytes() == content
+
+
+def test_a_stopped_stack_is_started_before_it_is_changed(running):
+    """Only the app restarts for a change, and it needs its databases."""
+    running.state["containers"]["mariadb"]["health"] = "exited"
+    running.save()
+    assert running.run("--reconfigure").returncode == 0
+    calls = [c for c in running.compose_calls() if c.startswith(("up", "restart"))]
+    assert calls == ["up -d --no-recreate", *RESTART]

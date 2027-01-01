@@ -184,12 +184,13 @@ run_step() {  # description command...
 ADMIN_UNSHOWN=0                    # 1: a generated password waits for the JSON summary
 STOP_TEXT="Nothing was changed."   # what a stop means at this moment
 CARRY_ON="Start ./install.sh again: it carries on from here. Details: $LOG_FILE_PATH"
+UNDO_DIR=                          # the files to put back when a change fails or stops
 TTY_SAVED=                         # the terminal's settings while its echo is off
 
 stopped() {  # Ctrl-C, the end of input, a closed terminal
   set +e
   trap '' INT TERM HUP
-  printf '\n\nStopped. %s\n' "$STOP_TEXT" >&4
+  printf '\n\nStopped.%s\n' "${STOP_TEXT:+ $STOP_TEXT}" >&4
   exit 130
 }
 
@@ -199,6 +200,7 @@ at_exit() {  # however the run ends
   trap '' INT TERM HUP PIPE
   [ -z "$TTY_SAVED" ] || stty "$TTY_SAVED" 2>/dev/null
   rm -f "$ENV_FILE.tmp" "$SSL_DIR/fullchain.crt.tmp" "$SSL_DIR/server.key.tmp"
+  [ -z "$UNDO_DIR" ] || undo_change
   if [ "$ADMIN_UNSHOWN" -eq 1 ]; then
     printf 'The password made for admin was not shown. Set a new one: docs/installer.md, "Secrets".\n' >&4
   fi
@@ -243,25 +245,38 @@ env_get() {  # file key
   printf '%s' "$value"
 }
 
-# Sets KEY in an env file in place: replaces the last line that sets it, or
-# uncomments a "#KEY=" line, or appends. Keeps the file's mode.
-# shellcheck disable=SC2094  # reads $file, writes a temporary file
-env_set() {  # file key value
-  local file=$1 key=$2 value=$3 tmp line n=0 last=0 lastc=0
-  while IFS= read -r line || [ -n "$line" ]; do
-    n=$((n + 1))
-    case "$line" in "$key="*) last=$n ;; "#$key="*) lastc=$n ;; esac
-  done <"$file"
-  [ "$last" -gt 0 ] || last=$lastc
-  tmp=$(mktemp "$file.XXXXXX")
-  n=0
-  while IFS= read -r line || [ -n "$line" ]; do
-    n=$((n + 1))
-    if [ "$n" -eq "$last" ]; then printf '%s=%s\n' "$key" "$value"; else printf '%s\n' "$line"; fi
-  done <"$file" >"$tmp"
-  [ "$last" -gt 0 ] || printf '%s=%s\n' "$key" "$value" >>"$tmp"
-  chmod 600 "$tmp"
-  mv "$tmp" "$file"
+env_value() { unquote "$(env_get "$ENV_FILE" "$1" || true)"; }  # key -> its value in .env, blank when not set
+
+# A value as .env needs it: in single quotes when Compose would change it
+# otherwise. Status 1 for what .env cannot hold.
+env_quote() {
+  case "$1" in
+    *\'*|*\\*|*[[:cntrl:]]*) return 1 ;;
+    *[!A-Za-z0-9._~:/@+=,-]*) printf "'%s'" "$1" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# Sets keys in an env file, all in one move: replaces the last line that sets
+# a key, or uncomments a "#KEY=" line, or appends. The values are written as
+# they are; env_quote comes first where one may be unusual.
+env_set() {  # file key value [key value...]
+  local file=$1 key i line last commented lines
+  shift
+  lines=()
+  while IFS= read -r line || [ -n "$line" ]; do lines+=("$line"); done <"$file"
+  while [ $# -ge 2 ]; do
+    key=$1 last='' commented=''
+    for ((i = 0; i < ${#lines[@]}; i++)); do
+      case "${lines[$i]}" in "$key="*) last=$i ;; "#$key="*) commented=$i ;; esac
+    done
+    last=${last:-${commented:-${#lines[@]}}}
+    lines[last]="$key=$2"
+    shift 2
+  done
+  if ! (umask 077 && rm -f "$file.tmp" && printf '%s\n' "${lines[@]}" >"$file.tmp") || ! mv "$file.tmp" "$file"; then
+    die "$EXIT_FAILED" "could not write $file"
+  fi
 }
 
 gen_secret() {  # 256 bits as 64 hex characters (safe inside URLs)
@@ -376,7 +391,8 @@ Options:
 
 Answers (--answers file or environment):
   MR_INSTALL_HOSTNAME        public hostname, e.g. mindrouter.your-site.edu
-  MR_INSTALL_TLS_CERT        full-chain certificate (blank: self-signed)
+  MR_INSTALL_TLS_CERT        full-chain certificate (blank: the one that is in
+                             nginx/ssl already, else self-signed)
   MR_INSTALL_TLS_KEY         its private key
   MR_INSTALL_DATA_DIR        data directory (default $DEFAULT_DATA_DIR)
   MR_INSTALL_ADMIN_PASSWORD  first admin's password (blank: generated)
@@ -516,14 +532,15 @@ chk_hostname() {
 chk_certificate() {
   ANSWER=$(abspath "$ANSWER")
   [ -n "$ANSWER" ] || return 0
-  if [ ! -f "$ANSWER" ] || [ ! -r "$ANSWER" ]; then WHY="cannot read the certificate $ANSWER"
+  if [ ! -f "$ANSWER" ] || [ ! -r "$ANSWER" ]; then WHY="cannot read the certificate $ANSWER as $(id -un)"
   elif ! openssl x509 -inform PEM -in "$ANSWER" -noout 2>/dev/null; then WHY="$ANSWER is not a PEM certificate"; fi
   [ -z "$WHY" ]
 }
 
 chk_key() {  # of the certificate $CERT
   ANSWER=$(abspath "$ANSWER")
-  if [ ! -f "$ANSWER" ] || [ ! -r "$ANSWER" ]; then WHY="cannot read the key ${ANSWER:-(none given)}"
+  if [ -z "$ANSWER" ]; then WHY="the certificate needs its private key"
+  elif [ ! -f "$ANSWER" ] || [ ! -r "$ANSWER" ]; then WHY="cannot read the key $ANSWER as $(id -un)"
   elif grep -q ENCRYPTED "$ANSWER"; then
     WHY="$ANSWER has a passphrase, and nobody is there to type it when nginx starts."$'\n'"Make a copy without one and enter that: openssl pkey -in $ANSWER -out NEW-FILE"
   elif ! openssl pkey -inform PEM -passin pass: -in "$ANSWER" -noout </dev/null 2>/dev/null; then WHY="$ANSWER is not a private key"
@@ -601,6 +618,12 @@ write_state() {  # last-run version
   chmod 644 "$STATE_FILE.tmp"
   mv "$STATE_FILE.tmp" "$STATE_FILE"
   if [ -n "$RESUME" ]; then STOP_TEXT=$CARRY_ON; else STOP_TEXT="MindRouter is installed; only the last checks are missing."; fi
+}
+
+state_set() {  # key value: changes one line of the state; blank: takes it out
+  { grep -v "^$1=" "$STATE_FILE" || true; [ -z "$2" ] || echo "$1=$2"; } >"$STATE_FILE.tmp"
+  chmod 644 "$STATE_FILE.tmp"
+  mv "$STATE_FILE.tmp" "$STATE_FILE"
 }
 
 # --- preflight ------------------------------------------------------------------
@@ -1009,10 +1032,12 @@ cert_faults() {  # file -> what browsers will not like about it, a line each
 # Can the pair in nginx/ssl stay? One that the installer made only while it
 # names the host and is valid. (A key only root can read is not compared.)
 cert_can_stay() {
-  [ -s "$CERT_FILE" ] && [ -s "$CERT_KEY" ] || return 1
-  [ ! -r "$CERT_KEY" ] || same_key "$CERT_FILE" "$CERT_KEY" || return 1
-  CERT_KIND=${CERT_KIND:-$(cert_kind "$CERT_FILE")}
-  [ "$CERT_KIND" != self-signed ] || [ -z "$(cert_faults "$CERT_FILE")" ]
+  if [ -z "$CERT_KIND" ]; then   # a first install, and nothing known yet
+    [ -s "$CERT_FILE" ] && [ -s "$CERT_KEY" ] || return 1
+    [ ! -r "$CERT_KEY" ] || same_key "$CERT_FILE" "$CERT_KEY" || return 1
+    CERT_KIND=$(cert_kind "$CERT_FILE")
+  fi
+  [ "$CERT_KIND" = provided ] || [ -z "$(cert_faults "$CERT_FILE")" ]
 }
 
 review_certificate() {  # the chosen certificate against HOST, which may be new
@@ -1122,7 +1147,7 @@ compose_noise() {
   grep -vE '^[[:space:]]*(Network|Volume|Container) [^[:space:]]+ +(Creating|Created|Starting|Started|Recreate|Recreated|Running|Waiting|Healthy)[[:space:]]*$' || true
 }
 
-check_config() {
+check_config() {  # [what to say when it fails]
   printf 'Checking the configuration... ' >&3
   local out
   # The check names settings but never prints their values.
@@ -1134,11 +1159,17 @@ check_config() {
   fi
   say "problems found"
   printf '%s\n' "$out" | sed 's/^/    /' >&2
-  die "$EXIT_FAILED" "fix the settings above in .env, then run the installer again"
+  die "$EXIT_FAILED" "${1:-fix the settings above in .env, then run the installer again}"
 }
 
-build_app() {
-  run_step "Building the app image (LibreOffice: $LIBREOFFICE; the first build takes a while; progress in .install.log)" compose build app
+build_app() {  # [options for compose build]
+  run_step "Building the app image (LibreOffice: $LIBREOFFICE; the first build takes a while; progress in .install.log)" compose build "$@" app
+}
+
+keep_image() {  # tag: a second name for the present image, to go back to
+  $DOCKER image inspect "$PROJECT-app" >/dev/null 2>&1 || return 0
+  # shellcheck disable=SC2086  # $DOCKER may be "sudo docker"
+  run_step "Keeping the current image as $PROJECT-app:$1" $DOCKER image tag "$PROJECT-app" "$PROJECT-app:$1"
 }
 
 pull_images() {
@@ -1201,6 +1232,8 @@ https_get() {  # path
   fi
   curl "${args[@]}" --config - "https://$HOST$1" || true
 }
+
+https_answers() { [ "$(https_get /healthz </dev/null)" = 200 ]; }
 
 verify() {
   local code version expected
@@ -1365,6 +1398,7 @@ new_backup_dir() {  # label -> path
 SAVED=
 new_config_backup() {  # label -> SAVED, a private folder for the files this run replaces
   SAVED="$CONFIG_BACKUPS/$(date '+%Y%m%d-%H%M%S')-$1"
+  [ ! -e "$SAVED" ] || SAVED="$SAVED-$$"   # two runs in one second
   mkdir -p "$CONFIG_BACKUPS"
   chmod 700 "$CONFIG_BACKUPS"
   mkdir -m 700 "$SAVED"
@@ -1744,10 +1778,7 @@ do_upgrade() {
   [ ! -f "$LEGACY_ENV_FILE" ] || cp -p "$LEGACY_ENV_FILE" "$BACKUP_DIR/env.prod"
   cp -p "$STATE_FILE" "$BACKUP_DIR/install-state"
   printf '%s\n' "$old_commit" >"$BACKUP_DIR/commit"
-  if $DOCKER image inspect "$PROJECT-app" >/dev/null 2>&1; then
-    # shellcheck disable=SC2086  # $DOCKER may be "sudo docker"
-    run_step "Keeping the current image as $PROJECT-app:$current-rollback" $DOCKER image tag "$PROJECT-app" "$PROJECT-app:$current-rollback"
-  fi
+  keep_image "$current-rollback"
   RESUME=upgrade FROM_VERSION=$current RESUME_COMMIT=$new_commit
   write_state upgrade "$current"
   run_step "Checking out $ref" git -C "$REPO_DIR" checkout --quiet "$new_commit"
@@ -1819,39 +1850,210 @@ apply_upgrade() {  # mode
   fi
 }
 
+# --- changing a running install -----------------------------------------------------------
+
+CHANGES=()       # what goes into .env: key, value, key, value...
+REBUILD=0        # 1: LibreOffice comes into the image, or leaves it
+MUST_ANSWER=1    # 0: https did not answer before the change either
+
+will_set() {  # key value: for the next change_settings, unless .env has it already
+  local quoted
+  [ "$(env_value "$1")" != "$2" ] || return 0
+  quoted=$(env_quote "$2") || die "$EXIT_USAGE" "$1 must not contain a single quote, a backslash or a line end"
+  CHANGES+=("$1" "$quoted")
+}
+
+# Changes .env (CHANGES), the certificate (unless KEEP_CERT) and the image
+# (REBUILD) of a running install, and restarts only the app and nginx. Whatever
+# fails or is stopped on the way, all of it is put back: see undo_change.
+change_settings() {  # label
+  local svc down=0
+  for svc in mariadb mariadb-archive redis; do [ "$(health "$svc")" = healthy ] || down=1; done
+  [ "$down" -eq 0 ] || run_step "Starting MindRouter as it is, since it does not run" compose up -d --no-recreate
+  new_config_backup "$1"
+  cp -p "$ENV_FILE" "$SAVED/env"
+  echo $$ >"$SAVED/pid"
+  UNDO_DIR=$SAVED
+  # First the image, which can take long: until the state has UNDO_DIR,
+  # nothing else was touched.
+  if [ "$REBUILD" -eq 1 ]; then
+    keep_image undo
+    : >"$SAVED/image"
+    build_app --build-arg "INSTALL_LIBREOFFICE=$LIBREOFFICE"
+  fi
+  STOP_TEXT=
+  state_set UNDO_DIR "$UNDO_DIR"
+  [ "$KEEP_CERT" -eq 1 ] || install_certificate
+  [ ${#CHANGES[@]} -eq 0 ] || env_set "$ENV_FILE" "${CHANGES[@]}"
+  check_config "MindRouter cannot run with these settings"
+  run_step "Restarting MindRouter" compose up -d --no-deps app
+  wait_healthy app
+  run_step "Restarting nginx" compose restart nginx
+  wait_https
+  trap '' INT TERM HUP
+  RESUME=
+  write_state "$1" "$(repo_version)"
+  UNDO_DIR=
+  trap stopped INT TERM HUP
+  [ "$REBUILD" -eq 0 ] || $DOCKER image rm "$PROJECT-app:undo" >>"$LOG_FILE_PATH" 2>&1 || true
+}
+
+wait_https() {
+  local start
+  start=$(date +%s)
+  printf 'Waiting for https://%s... ' "$HOST" >&3
+  until https_answers; do
+    if [ $(($(date +%s) - start)) -ge $((WAIT_SECONDS < 15 ? WAIT_SECONDS : 15)) ]; then
+      say "no answer"
+      [ "$MUST_ANSWER" -eq 0 ] || die "$EXIT_FAILED" "https://$HOST/healthz does not answer"
+      return 0
+    fi
+    sleep 1
+  done
+  say "answers"
+}
+
+# Runs a command in a process group of its own, where Ctrl-C does not reach it.
+apart() { ( set -m; "$@" & wait $! ) </dev/null >>"$LOG_FILE_PATH" 2>&1; }
+
+# Puts back what change_settings saved in UNDO_DIR, and restarts the app and
+# nginx with it. Runs at the end of a run that failed or was stopped, or at the
+# start of the next one, when this one was killed.
+undo_change() {
+  trap '' INT TERM HUP
+  local file good=1 DOCKER=${DOCKER/#sudo /sudo -n }   # no question now
+  # shellcheck disable=SC2086  # $DOCKER may be "sudo docker"
+  if [ -e "$UNDO_DIR/image" ] && apart $DOCKER image inspect "$PROJECT-app:undo"; then
+    if apart $DOCKER image tag "$PROJECT-app:undo" "$PROJECT-app"; then apart $DOCKER image rm "$PROJECT-app:undo"; else good=0; fi
+  fi
+  [ -n "$(state_get UNDO_DIR)" ] || { say "MindRouter runs on as before."; return 0; }
+  printf 'Putting the previous settings back... ' >&3
+  for file in fullchain.crt server.key; do
+    [ ! -e "$UNDO_DIR/$file" ] || mv "$UNDO_DIR/$file" "$SSL_DIR/$file" || good=0
+  done
+  { cp -p "$UNDO_DIR/env" "$ENV_FILE.tmp" && mv "$ENV_FILE.tmp" "$ENV_FILE"; } || good=0
+  { apart compose up -d --no-deps app && apart compose restart nginx; } || good=0
+  if [ "$good" -eq 1 ]; then
+    state_set UNDO_DIR ""
+    say "done"
+  else
+    say "not complete; details in $LOG_FILE_PATH. The next ./install.sh tries it again."
+  fi
+}
+
+undo_unfinished() {  # at the start of a run
+  local dir pid
+  dir=$(state_get UNDO_DIR)
+  [ -n "$dir" ] || return 0
+  pid=$(cat "$dir/pid" 2>/dev/null || true)
+  if [ -n "$pid" ] && ps -p "$pid" -o args= 2>/dev/null | has_line install.sh; then
+    die "$EXIT_REFUSED" "another ./install.sh is changing the settings at this moment (process $pid)"
+  fi
+  if [ ! -f "$dir/env" ]; then
+    warn "the last change of settings stopped halfway, and the previous ones are no longer in $dir: check .env"
+    state_set UNDO_DIR ""
+    return 0
+  fi
+  say "The last change of settings stopped before it finished."
+  load_state_answers
+  UNDO_DIR=$dir
+  undo_change || true
+  UNDO_DIR=
+  trap stopped INT TERM HUP
+}
+
+# --- sign-in providers ---------------------------------------------------------------------
+
+all_set() {  # key...: does .env have a value for each?
+  local key
+  for key in "$@"; do [ -n "$(env_value "$key")" ] || return 1; done
+}
+
+providers_on() {  # as backend/app/settings.py decides it
+  ! all_set AZURE_AD_CLIENT_ID AZURE_AD_TENANT_ID || echo entra
+  ! all_set GOOGLE_SSO_CLIENT_ID GOOGLE_SSO_CLIENT_SECRET || echo google
+  ! all_set OIDC_SSO_ISSUER OIDC_SSO_CLIENT_ID OIDC_SSO_CLIENT_SECRET || echo oidc
+  if all_set SAML_SP_ENTITY_ID SAML_IDP_METADATA_URL \
+    || all_set SAML_SP_ENTITY_ID SAML_IDP_ENTITY_ID SAML_IDP_SSO_URL SAML_IDP_X509_CERT; then echo saml; fi
+}
+
+provider_name() {
+  case "$1" in
+    entra) echo "Microsoft Entra" ;;
+    google) echo "Google Workspace" ;;
+    oidc) echo "OpenID Connect" ;;
+    saml) echo "SAML 2.0" ;;
+  esac
+}
+
+redirect_address() {  # provider -> the address that must be registered there
+  local key path value
+  case "$1" in
+    entra) key=AZURE_AD_REDIRECT_URI path=/login/azure/authorized ;;
+    google) key=GOOGLE_SSO_REDIRECT_URI path=/login/google/authorized ;;
+    oidc) key=OIDC_SSO_REDIRECT_URI path=/login/oidc/authorized ;;
+    saml) key=SAML_SP_ACS_URL path=/login/saml/acs ;;
+  esac
+  value=$(env_value "$key")
+  value=${value:-$path}
+  case "$value" in /*) printf 'https://%s%s' "$HOST" "$value" ;; *) printf '%s' "$value" ;; esac
+}
+
 # --- reconfigure and status -------------------------------------------------------------
+
+# A new hostname: every address in .env that starts with the old one moves.
+# SAML_SP_ENTITY_ID stays: it is the name the identity provider knows.
+move_addresses() {  # old-hostname
+  local old new="https://$HOST" key value list from to
+  old=$(env_value APP_BASE_URL)
+  old=${old:-https://$1}
+  old=${old%/}
+  will_set APP_BASE_URL "$new"
+  for key in AZURE_AD_REDIRECT_URI GOOGLE_SSO_REDIRECT_URI OIDC_SSO_REDIRECT_URI SAML_SP_ACS_URL; do
+    value=$(env_value "$key")
+    case "$(lower "$value")/" in "$(lower "$old")"/*) will_set "$key" "$new${value:${#old}}" ;; esac
+  done
+  list=$(env_get "$ENV_FILE" CORS_ORIGINS || true)   # a list in JSON, which stays without quotes around it
+  from="\"$old\"" to="\"$new\""
+  [ "${list//$from/}" = "$list" ] || CHANGES+=(CORS_ORIGINS "${list//$from/$to}")
+}
 
 do_reconfigure() {
   load_state_answers
-  local old_host=$HOST old_lo=$LIBREOFFICE
+  local old_host=$HOST old_lo=$LIBREOFFICE provider note
   say "This changes the hostname, the certificate or LibreOffice."
   preflight "$DATA_DIR" "" 0
-  ! interactive || { say ""; say "Enter keeps what is in [brackets]. Ctrl+C stops."; drop_typed_ahead; }
+  https_answers || MUST_ANSWER=0
+  if interactive; then
+    say ""
+    say "Enter keeps what is in [brackets]. Ctrl+C stops."
+    drop_typed_ahead
+  fi
   q_hostname
   q_certificate
   q_libreoffice
   say ""
-  if [ "$HOST" != "$old_host" ]; then
-    env_set "$ENV_FILE" APP_BASE_URL "$(derive url)"
-    env_set "$ENV_FILE" CORS_ORIGINS "$(derive cors)"
-    env_set "$ENV_FILE" AZURE_AD_REDIRECT_URI "$(derive azure_redirect)"
-    ok "hostname set to $HOST (update single sign-on redirect URIs at your identity provider, if you use it)"
-  fi
-  [ "$KEEP_CERT" -eq 1 ] || install_certificate
-  env_set "$ENV_FILE" INSTALL_LIBREOFFICE "$LIBREOFFICE"
-  [ "$LIBREOFFICE" = "$old_lo" ] || build_app
-  check_config
-  start_all
-  run_step "Restarting nginx" compose restart nginx
-  RESUME=
-  write_state reconfigure "$(repo_version)"
+  [ "$HOST" = "$old_host" ] || move_addresses "$old_host"
+  [ "$LIBREOFFICE" = "$old_lo" ] || REBUILD=1
+  will_set INSTALL_LIBREOFFICE "$LIBREOFFICE"
+  change_settings reconfigure
   verify
   summary reconfigure
+  if [ "$HOST" != "$old_host" ] && [ -n "$(providers_on)" ]; then
+    say ""
+    say "Nobody can sign in through these until the new address is registered there:"
+    for provider in $(providers_on); do
+      note=
+      [ "$provider" != saml ] || note="  (the entity ID stays $(env_value SAML_SP_ENTITY_ID))"
+      say "  $(provider_name "$provider"): $(redirect_address "$provider")$note"
+    done
+  fi
 }
 
 do_status() {
   [ -f "$STATE_FILE" ] || die "$EXIT_USAGE" "MindRouter was not installed with this installer here (no .install-state)"
   load_state_answers
+  [ -z "$(state_get UNDO_DIR)" ] || warn "a change of settings did not finish; the next ./install.sh puts the previous ones back"
   local svc states='' version
   for svc in nginx app mariadb mariadb-archive redis; do states="$states $svc=$(health "$svc")"; done
   version=$(compose exec -T app python -c 'from backend.app.settings import get_settings; print(get_settings().app_version)' 2>/dev/null | tr -d '\r' | tail -n 1 || true)
@@ -1911,6 +2113,7 @@ main() {
   if [ "$UPGRADE_CONTINUE" -eq 1 ]; then
     continue_upgrade
   else
+    [ "$MODE" = status ] || undo_unfinished
     case "$MODE" in
       status) do_status ;;
       reconfigure)

@@ -160,6 +160,28 @@ def test_env_set_replaces_uncomments_or_appends(host):
     assert _mode(f) == 0o600
 
 
+def test_env_set_writes_several_keys_in_one_move(host):
+    f = host.tmp / "e.env"
+    f.write_text("A=1\n#B=example\n")
+    result = _shell(host, f'mv() {{ echo moved; command mv "$@"; }}; env_set "{f}" B "x y" A 2 C "[\\"z\\"]" A 3')
+    assert result.stdout == "moved\n" and f.read_text() == 'A=3\nB=x y\nC=["z"]\n'
+    assert not (host.tmp / "e.env.tmp").exists()
+
+
+@pytest.mark.parametrize("value,written", [
+    ("plain-1.2~_x:/@+=,", "plain-1.2~_x:/@+=,"), ("", ""),
+    ("q~8Q$HOME #no-comment", "'q~8Q$HOME #no-comment'"), ('say "hi"', "'say \"hi\"'"), ("50%*", "'50%*'"),
+    ("it's", None), ("back\\slash", None), ("two\nlines", None),
+])
+def test_unusual_values_are_quoted_for_env(host, value, written):
+    """Compose replaces $NAME and cuts at ' #' in a value without quotes."""
+    result = _shell(host, 'env_quote "$VALUE" || echo refused', env={"VALUE": value})
+    assert result.stdout == ("refused\n" if written is None else written)
+    if written:
+        (host.repo / ".env").write_text(f"KEY={written}\n")
+        assert _shell(host, "env_value KEY").stdout == value
+
+
 def test_version_comparison(host):
     script = "; ".join(f"ver_ge {a} {b} && echo y || echo n" for a, b in
                        [("2.9.128", "2.9.128"), ("2.9.129", "2.9.128"), ("2.10.0", "2.9.200"),

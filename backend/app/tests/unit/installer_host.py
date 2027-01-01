@@ -53,6 +53,7 @@ def next_version(version, step=1):
 # The state (Host.state) tells docker how to behave:
 #   fail  {"up -d --no-deps app": 1}         this call fails once (-1: always)
 #   slow  {"up -d --no-deps app": [20, 0]}   takes 20 seconds, the next time none
+#   health  {"app": ["unhealthy"]}           what comes of the next start (then: healthy)
 # A key is the start of a Compose call, or one of the names used below.
 FAKE_DOCKER = r'''
 import json, os, re, signal, sys, time
@@ -185,6 +186,10 @@ if any(re.match("MR_INSTALL_.*(PASSWORD|SECRET)$", name) for name in os.environ)
     print("a secret answer was handed on to docker", file=sys.stderr)
     finish(95)
 
+if st.get("needs_sudo") and not os.environ.get("VIA_SUDO"):
+    print("permission denied while trying to connect to the docker API", file=sys.stderr)
+    finish(1)
+
 if argv[:1] == ["info"]:
     if st.get("daemon_down"):
         finish(1)
@@ -275,7 +280,8 @@ if argv[:1] == ["compose"]:
             old = st["containers"].get(svc)
             if old and old["image"] != image and svc.startswith("mariadb"):
                 st.setdefault("db_upgraded", []).append(svc)
-            st["containers"][svc] = {"id": "cid-" + svc, "image": image, "health": "healthy",
+            coming = st.get("health", {}).get(svc) or ["healthy"]
+            st["containers"][svc] = {"id": "cid-" + svc, "image": image, "health": coming.pop(0),
                                      "mounts": mounts_for(svc, env, project),
                                      "image_id": image_ids.get(image), "env": env if svc == "app" else {},
                                      "config_files": os.path.join(directory, "docker-compose.prod.yml")}
@@ -393,6 +399,7 @@ if "-w" in args:
 
 FAKE_SUDO = """#!/bin/bash
 [ "$1" = "-n" ] && shift
+export VIA_SUDO=1
 case "$1" in chown) echo "$*" >>"$FAKE_SUDO_LOG"; exit 0 ;; esac
 exec "$@"
 """
@@ -611,7 +618,9 @@ class Dialog:
         return bool(termios.tcgetattr(self.slave)[3] & termios.ECHO)
 
     def hang_up(self):
-        """Closes the terminal, as when a connection breaks."""
+        """Closes the terminal, as when a connection breaks: the login shell
+        passes the signal on to all that runs in it."""
+        os.killpg(self.process.pid, signal.SIGHUP)
         os.close(self.slave)
         os.close(self.master)
         return self.process.wait(timeout=30)
