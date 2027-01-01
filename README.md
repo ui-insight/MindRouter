@@ -47,7 +47,7 @@ Interactive API docs are also available at `/docs` (Swagger UI) and `/redoc` (Re
 - **Thinking/Reasoning Mode**: Control reasoning depth on supported models (qwen3.5, qwen3, gpt-oss)
 - **Web Search**: Standalone search API (`/v1/search`) with pluggable providers (Brave Search, SearXNG)
 - **Agentic AI Integrations**: MCP servers and agent skills for Claude Code, ForgeCode, OpenCode, Codex, Cursor, and others (`agentic_ai/`)
-- **Single Sign-On**: Optional SSO via Azure AD / Entra ID, Google, any OIDC provider (Okta, Keycloak, Auth0, or CILogon for InCommon federation), and SAML 2.0 (Shibboleth, ADFS) — enable any subset from environment variables, with JIT user provisioning; local accounts keep working alongside it ([guide](docs/sso-configuration.md))
+- **Single Sign-On**: Optional SSO via Azure AD / Entra ID, Google, any OIDC provider (Okta, Keycloak, Auth0, or CILogon for InCommon federation), and SAML 2.0 (Shibboleth, ADFS). The installer sets it up with you, or you set environment variables; any subset can be on, with JIT user provisioning, and local accounts keep working alongside it ([guide](docs/sso-configuration.md))
 - **Voice API**: Public TTS and STT endpoints (`/v1/audio/speech`, `/v1/audio/transcriptions`) with API key auth and quota tracking
 - **Full Audit Logging**: All prompts, responses, and artifacts stored for review
 - **Dual Dashboards**: Public status + authenticated user/admin interfaces with dark mode
@@ -64,7 +64,7 @@ Interactive API docs are also available at `/docs` (Swagger UI) and `/redoc` (Re
 
 There are two ways to install the production stack (`docker-compose.prod.yml`: nginx with TLS, the app, MariaDB, an archive MariaDB and Redis). Both produce the same stack.
 
-**With the installer (recommended).** It asks five questions (the hostname, a certificate or a self-signed one, the data directory, the admin password, and whether to include LibreOffice), then writes `.env` with new secrets, builds, migrates, creates the first admin and checks the result:
+**With the installer (recommended).** It asks for everything it needs (the hostname, a certificate or a self-signed one, the data directory, the admin password, whether to include LibreOffice, and sign-in with your organization's accounts), shows a summary, and after your yes writes `.env` with new secrets, builds, migrates, creates the first admin and checks the result:
 
 ```bash
 git clone https://github.com/ui-insight/MindRouter.git
@@ -72,11 +72,11 @@ cd MindRouter
 ./install.sh
 ```
 
-Run it again later to upgrade to a newer release; `./install.sh --status` shows what is installed and running, and `./install.sh --reconfigure` changes the hostname, certificate or LibreOffice. [docs/installer.md](docs/installer.md) covers what it does, unattended installs (`--non-interactive`), and taking over an install made by hand.
+Run it again later: a menu offers to upgrade to a newer release, to set up sign-in and groups, to change the hostname, certificate or LibreOffice, and to show what is installed. [docs/installer.md](docs/installer.md) covers the questions, unattended installs (`--non-interactive`), and taking over an install made by hand.
 
 **By hand.** [deploy/DEPLOYMENT.md](deploy/DEPLOYMENT.md) walks through the same steps one command at a time: configure `.env`, install the certificate, build, migrate, create the first admin with `python -m backend.app.bootstrap admin`, and verify. Choose it to see or change each step, to lay out data and secrets your own way, or to use a host Apache instead of the stack's nginx (the guide's last section). Running `./install.sh` later on a host installed by hand with the stack's own nginx offers to take the install over, keeping its passwords, settings and directories, and upgrades it from then on. The Apache variant edits `docker-compose.prod.yml`, so it stays a manual install.
 
-Either way, two steps remain yours: installing Docker (DEPLOYMENT.md, Step 1) and, afterwards, registering your GPU nodes and inference backends (Step 9). The installer prints both reminders.
+Either way, two steps remain yours: installing Docker (DEPLOYMENT.md, Step 1) and, afterwards, registering your GPU nodes and inference backends (Step 9). The installer ends with a list of what is left to do.
 
 ### Running with Docker Compose (development)
 
@@ -322,7 +322,7 @@ Key settings:
 
 ### Single Sign-On (optional)
 
-MindRouter supports **Azure AD / Entra ID**, **Google**, **generic OIDC** (Okta, Keycloak, Auth0, or CILogon for InCommon), and **SAML 2.0** (Shibboleth, ADFS). Each provider is enabled purely by environment variables — any subset can run at once, and the login page renders one button per enabled provider. Local username/password login is always available. The Docker image ships with SAML support included; bare-metal installs need `pip install -e ".[saml]"`. Set `APP_BASE_URL` to your public HTTPS origin, since redirect URIs and SAML validation derive from it.
+MindRouter supports **Azure AD / Entra ID**, **Google**, **generic OIDC** (Okta, Keycloak, Auth0, or CILogon for InCommon), and **SAML 2.0** (Shibboleth, ADFS). On an install made with the installer, `./install.sh` and then 2 sets one up. Each provider is enabled purely by environment variables — any subset can run at once, and the login page renders one button per enabled provider. Local username/password login is always available. The Docker image ships with SAML support included; bare-metal installs need `pip install -e ".[saml]"`. Set `APP_BASE_URL` to your public HTTPS origin, since redirect URIs and SAML validation derive from it.
 
 See [docs/sso-configuration.md](docs/sso-configuration.md) for per-provider setup, JIT provisioning, and security notes.
 

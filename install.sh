@@ -427,7 +427,7 @@ what is not given stays as it is:
 
 Exit status: 0 done; 1 a step failed (run again to carry on); 2 a bad option
 or answer; 3 this host is not ready; 4 refused, to avoid losing data or work;
-5 installed but the checks afterwards failed.
+5 installed but the checks afterwards failed; 130 stopped with Ctrl-C.
 EOF
 }
 

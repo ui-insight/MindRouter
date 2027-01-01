@@ -489,12 +489,20 @@ def test_help_names_every_answer():
     assert "--sso " in shown
 
 
-# FOR THE DOCUMENTATION COMMIT: when docs/installer.md has the table of all names, this test
-# passes, and "strict" then asks to take the xfail line away.
-@pytest.mark.xfail(strict=True, reason="docs/installer.md gets the new names with the documentation")
 def test_the_guide_names_every_answer():
+    """Written out, so that a search finds them, and none that does not exist."""
     guide = (REPO / "docs/installer.md").read_text()
-    assert not [name for name in _names_in_the_code() - NOT_ANSWERS if name not in guide]
+    assert set(re.findall(r"MR_INSTALL_[A-Z_]+", guide)) == _names_in_the_code() - NOT_ANSWERS
+
+
+def test_the_sign_in_sample_of_the_guide_works(host):
+    guide = (REPO / "docs/installer.md").read_text()
+    sample = re.search(r"```bash\n(MR_INSTALL_SSO=.*?)```", guide, re.S).group(1)
+    with host.answers.open("a") as answers:
+        answers.write(sample)
+    summary = json.loads(host.install("--json").stdout)
+    assert summary["sso"] == ["entra"] and summary["groups"] == "both"
+    assert [rule.split("=")[1] for rule in host.state["groups"]["rules"]] == ["faculty", "staff"]
 
 
 def test_the_groups_offered_on_a_first_install_are_those_of_a_new_database(host):

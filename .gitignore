@@ -165,7 +165,9 @@ MindRouter-DLP-Fleet-Throughput.pdf
 # nginx/ssl/server.key)
 nginx/ssl/
 # Written by install.sh: its state, the first admin's API key (mode 600), the
-# settings it replaced when taking over an install, and its log
+# settings and certificates it replaced, its log, and its next .env while it
+# writes that
+/.env.tmp
 /.install-state
 /.install-state.tmp
 /.admin_api_key
