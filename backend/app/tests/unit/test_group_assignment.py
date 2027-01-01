@@ -733,3 +733,5 @@ async def test_the_preview_does_not_guess_an_unsettled_account(db, entra_ready):
     user.group_classified = False
     a = await switch(db, "mindrouter")
     assert service.preview_counts((await service.preview(db, a))["mindrouter"]) == {"stay": 0, "move": 0, "unknown": 1}
+    await sign_in(db, title=None)  # in person, and no job title decided
+    assert service.preview_counts((await service.preview(db, a))["mindrouter"]) == {"stay": 1, "move": 0, "unknown": 0}

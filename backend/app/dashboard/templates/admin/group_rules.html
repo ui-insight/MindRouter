@@ -40,7 +40,7 @@
             {% if entra_problem %}
             <div class="alert {{ 'alert-danger' if assignment.mode != 'mindrouter' else 'alert-info' }}">
                 {% if assignment.mode != 'mindrouter' %}<strong>Entra rules are switched on, but Entra is not asked, so nobody is moved.</strong>{% endif %}
-                {{ entra_problem }}{% if assignment.mode == 'mindrouter' %} You can prepare rules now.{% endif %}
+                {{ entra_problem }}{% if assignment.mode == 'mindrouter' %} You can prepare rules now, but not try them.{% endif %}
             </div>
             {% endif %}
             {% if not default_group %}
@@ -83,7 +83,7 @@
                             </div>
                             {% if mode == 'mindrouter' and assignment.rules and assignment.decided_by == 'mindrouter' %}
                             <div class="form-check mb-3 ms-4">
-                                <input class="form-check-input" type="checkbox" id="trial" name="trial" aria-describedby="trial_help" {% if assignment.trial %}checked{% endif %}>
+                                <input class="form-check-input" type="checkbox" id="trial" name="trial" aria-describedby="trial_help" {% if assignment.trial %}checked{% elif entra_problem %}disabled{% endif %}>
                                 <label class="form-check-label" for="trial">Try the rules</label>
                                 <div class="form-text mt-0" id="trial_help">Ask Entra at each sign-in and note the answer. Nobody is moved. The table below then shows what a switch would do.</div>
                             </div>
@@ -129,8 +129,8 @@
                                     <td>{{ rule.label or '-' }}</td>
                                     <td>{{ 'Group' if rule.kind == 'group' else 'App role' }} <code>{{ rule.value }}</code></td>
                                     <td>
-                                        {% if rule.group not in groups %}<span class="text-danger">{{ rule.group }} (does not exist, so this rule does nothing)</span>
-                                        {% elif groups[rule.group].has_admin_read %}<span class="text-danger">{{ groups[rule.group].display_name }} (has administrator or auditor rights, so this rule does nothing)</span>
+                                        {% if rule.group not in groups %}<span class="text-danger">{{ rule.group }} (does not exist, so people who fit this rule are not moved, not even by a rule below; correct or delete it)</span>
+                                        {% elif groups[rule.group].has_admin_read %}<span class="text-danger">{{ groups[rule.group].display_name }} (has administrator or auditor rights, so people who fit this rule are not moved, not even by a rule below; correct or delete it)</span>
                                         {% else %}{{ groups[rule.group].display_name }}{% endif %}
                                     </td>
                                     <td>
@@ -179,7 +179,7 @@
                                     <td></td>
                                     <td colspan="{{ 2 if is_read_only else 3 }}">
                                         {% if assignment.decided_by == 'entra' %}{{ default_label }} (default group)
-                                        {% else %}MindRouter decides: people keep their group; a new person gets one from the job title, or {{ default_label }}{% endif %}
+                                        {% else %}MindRouter decides: new people, and people a rule had placed, get a group from the job title, or {{ default_label }}; everybody else keeps theirs{% endif %}
                                     </td>
                                 </tr>
                             </tbody>
@@ -255,7 +255,7 @@
                         </table>
                     </div>
                     <p class="form-text mb-0">
-                        Not known yet: these people have not signed in to this website since the newest rule was added{% if not assignment.asks_entra %}, or Entra is not being asked. Switch on &ldquo;Try the rules&rdquo; above to find out without moving anybody{% endif %}.
+                        Not known yet: these people have not signed in to this website since the newest rule was added{% if entra_problem %}, or Entra cannot be asked at present{% elif not assignment.asks_entra %}, or Entra is not being asked. Switch on &ldquo;Try the rules&rdquo; above to find out without moving anybody{% endif %}.
                     </p>
 
                     {% if show %}

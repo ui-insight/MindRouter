@@ -337,6 +337,36 @@ async def test_the_page_says_what_is_wrong(world, monkeypatch):
     assert "did not fully answer at the last 3 sign-ins" in page and "Entra said no." in page
     assert "Entra is not asked, so nobody is moved. Entra sign-in is not set up." in page
     assert "You can prepare rules now" not in page
+    await switch(w.db, "mindrouter")
+    page = (await w.client.get(PAGE)).text
+    assert "You can prepare rules now, but not try them" in page
+    assert re.search(r'<input[^>]*id="trial"[^>]*disabled', page)
+
+
+async def test_the_page_says_what_an_unusable_rule_does(world):
+    w = world
+    await switch(w.db, "both")
+    (await crud.get_group_by_name(w.db, "vip")).is_auditor = True
+    await w.db.commit()
+    assert "not moved, not even by a rule below" in text_of((await w.client.get(PAGE)).text)
+    assert (await sign_in(w.db, {VIP_KEY, FACULTY_KEY}, title=None)).group.name == "other"
+    await sign_in(w.db, {FACULTY_KEY})
+    assert (await sign_in(w.db, {VIP_KEY, FACULTY_KEY})).group.name == "faculty"
+
+
+async def test_the_groups_page_says_how_a_group_is_emptied(world):
+    w = world
+    await switch(w.db, "entra")
+    user = await sign_in(w.db, set())
+    assert user.group.name == "other"
+    service.mark(user, await group_id(w, "staff"), "rule")
+    await sign_in(w.db, set(), id="aaaaaaaa-0000-0000-0000-000000000002", mail="q@example.edu")
+    service.mark(user, await group_id(w, "staff"), "rule")
+    await w.db.commit()
+    page = (await w.client.get("/admin/groups")).text
+    assert page.count("everybody who fits no Entra rule is put into it") == 1
+    assert page.count("leave it at their next sign-in") == 1, "staff"
+    assert page.count("reassign each member to another group first") == 2, "administrators and auditors"
 
 
 async def test_every_field_and_button_of_the_page_has_a_name(world):
@@ -464,6 +494,23 @@ async def test_when_an_earlier_choice_is_about_to_come_back(world, monkeypatch, 
     await w.db.refresh(user, ["group_id", "group"])
     assert user.group.name == at_once
     assert (await sign_in(w.db, {FACULTY_KEY})).group.name == later
+
+
+@pytest.mark.parametrize("mode", ["both", "entra"])
+async def test_no_promise_while_entra_cannot_be_asked(world, monkeypatch, mode):
+    """A sign-in moves nobody then, so an earlier choice does not come back."""
+    w = world
+    user = await sign_in(w.db)
+    service.choose(user, await group_id(w, "vip"))
+    await w.db.commit()
+    await switch(w.db, "entra", rules=[FACULTY_RULE])
+    await sign_in(w.db, {FACULTY_KEY})
+    await switch(w.db, mode, rules=[FACULTY_RULE])
+    monkeypatch.setattr(service, "current_entra_problem", lambda: "Not your own tenant.")
+    page, options, form = await user_page(w, monkeypatch, user)
+    assert options[form["group_id"]] == "Faculty (chosen earlier: Vip)"
+    assert "Nobody is moved while Entra cannot be asked" in page and "next sign-in" not in page
+    assert (await sign_in(w.db)).group.name == "faculty"
 
 
 async def test_an_earlier_choice_can_be_dropped_while_only_entra_decides(world, monkeypatch):

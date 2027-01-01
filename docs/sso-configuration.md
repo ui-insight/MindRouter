@@ -103,7 +103,7 @@ the `.env` file changes it.
 | Who decides | What happens |
 |---|---|
 | **MindRouter** (the default) | Entra groups are not used, and Entra is not asked about them. A new person gets a group from the job title, or the default group. After that only an administrator changes it. |
-| **Entra rules, with exceptions** | People who fit a rule get its group each time they sign in. A group chosen by an administrator stays. If no rule fits, MindRouter decides as above. |
+| **Entra rules, with exceptions** | People who fit a rule get its group each time they sign in. A group chosen by an administrator stays. If no rule fits, MindRouter decides as above; someone a rule had placed then gets a group from the job title again, or the default group. |
 | **Entra rules only** | Everyone who signs in with Entra gets the group of the first fitting rule, or the default group. Administrators cannot make exceptions, except for administrators and auditors. |
 
 You can switch back at any time. A group an administrator chose for a person is
@@ -160,7 +160,8 @@ then shows how many sign-ins were affected and why. If Entra refuses the ID in
 one rule, because it was mistyped or the group was deleted, the other rules go on
 working and that rule counts for each person as it did the last time. So nobody
 loses a group over it, and nobody new gets one, until you correct or delete the
-rule.
+rule. If Entra refuses the IDs of all rules for groups, its answer counts as
+missing, and nobody is moved by a rule for an app role either.
 
 Each move is in the admin audit log (`user.group_at_sign_in`) with the rule that
 decided it, and each change of the setting too (`group_assignment.update`).

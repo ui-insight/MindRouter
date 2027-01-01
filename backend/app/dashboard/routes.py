@@ -3998,6 +3998,8 @@ async def admin_groups(
             "groups": groups_with_counts,
             "assignment": assignment,
             "rule_counts": {g.name: len(assignment.rules_for(g.name)) for g, _ in groups_with_counts},
+            "default_group_name": getattr(
+                group_assignment.default_group({g.name: g for g, _ in groups_with_counts}), "name", None),
             "default_rpm": (await load_rpm_settings(db)).default,
             "success": success,
             "error": error,
@@ -4430,6 +4432,8 @@ def _group_field(person, groups, assignment) -> dict:
     chosen = next((g for g in groups if g.id == person.pinned_group_id and not g.has_admin_read), None)
     returns = bool(person.group) and choice_returns(person.group, chosen, person.group_set_by)
     now = person.group.display_name if person.group else "none"
+    # Entra should be asked and cannot be: then a sign-in moves nobody.
+    waits = assignment.mode != "mindrouter" and group_assignment.current_entra_problem() is not None
     extra = []
     if mode == "entra":
         extra.append(("rules", f"Entra decides (now: {now})"))
@@ -4437,11 +4441,12 @@ def _group_field(person, groups, assignment) -> dict:
             extra.append(("forget", f"Entra decides; forget the earlier choice of {chosen.display_name}"))
     else:
         if returns:
-            extra.append(("waiting", f"{now} now, {chosen.display_name} from the next sign-in"))
+            extra.append(("waiting", f"{now} (chosen earlier: {chosen.display_name})" if waits
+                          else f"{now} now, {chosen.display_name} from the next sign-in"))
         if mode == "both":
             extra.append(("rules", f"Let the rules decide (now: {now})"))
         elif assignment.rules and person.azure_oid and chosen and not privileged:
-            extra.append(("rules", "No fixed choice: the Entra rules may decide once they are switched on"))
+            extra.append(("rules", "No fixed choice: the Entra rules may decide once they are in use"))
     if privileged or mode == "mindrouter":
         shown = "waiting" if returns else str(person.group_id)
     elif mode == "entra":
@@ -4450,7 +4455,7 @@ def _group_field(person, groups, assignment) -> dict:
         shown = "waiting" if returns else str(person.group_id) if chosen else "rules"
     return {
         "group_mode": mode, "group_extra": extra, "group_shown": shown,
-        "group_choice": chosen, "group_choice_returns": returns,
+        "group_choice": chosen, "group_choice_returns": returns, "group_waits": waits,
         # Do the rules decide about this person at the next sign-in?
         "rules_count": not privileged and (mode == "entra" or (mode == "both" and chosen is None)),
     }

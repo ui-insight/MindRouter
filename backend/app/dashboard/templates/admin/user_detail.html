@@ -83,7 +83,7 @@
                                     {% if group_choice_returns %}
                                     <small class="text-muted d-block">
                                         An administrator chose {{ group_choice.display_name }} earlier.
-                                        {% if group_mode == 'entra' %}That does not count while only Entra rules decide.{% else %}It comes back at the next sign-in.{% endif %}
+                                        {% if group_mode == 'entra' %}That does not count while only Entra rules decide.{% elif group_waits %}Nobody is moved while Entra cannot be asked.{% else %}It comes back at the next sign-in.{% endif %}
                                     </small>
                                     {% endif %}
                                 </dd>

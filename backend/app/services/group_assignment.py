@@ -364,7 +364,7 @@ async def preview(db: AsyncSession, assignment: Assignment) -> dict[str, list[Pr
             answer = _answer_of(assignment, user)
             decision = await decide_for(db, assignment, user, answer, groups=groups, mode=mode)
             reason = decision.reason
-            if reason == "keep" and not user.group_classified:
+            if reason == "keep" and not user.group_classified and user.last_direct_login_at is None:
                 # An app created the account. The job title decides at the
                 # first sign-in here, and it is not stored.
                 reason = "unknown"

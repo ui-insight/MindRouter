@@ -3859,7 +3859,7 @@ Hello from MindRouter!</code></pre>
                 <p>MindRouter's own groups always hold the limits and rights. Who decides which person is in which of them is set under <strong>Admin &rarr; Groups &rarr; Change</strong>, or with the admin API, and takes effect without a restart:</p>
                 <ul>
                     <li><strong>MindRouter</strong> (the default) &mdash; Entra groups are not used, and Entra is not asked about them. A new person gets a group from the job title, or the default group; after that only an administrator changes it.</li>
-                    <li><strong>Entra rules, with exceptions</strong> &mdash; people who fit a rule get its group each time they sign in. A group chosen by an administrator stays. If no rule fits, MindRouter decides as above.</li>
+                    <li><strong>Entra rules, with exceptions</strong> &mdash; people who fit a rule get its group each time they sign in. A group chosen by an administrator stays. If no rule fits, MindRouter decides as above; someone a rule had placed then gets a group from the job title again, or the default group.</li>
                     <li><strong>Entra rules only</strong> &mdash; everyone who signs in with Entra gets the group of the first fitting rule, or the default group. Administrators cannot make exceptions, except for administrators and auditors.</li>
                 </ul>
                 <p>A rule says: people in this Entra group (by its object ID; members of nested groups count), or with this app role of MindRouter's app registration, get that MindRouter group. The first rule in the list that fits decides. No Microsoft permission beyond <code>User.Read</code> is needed. Administrator and auditor rights are never given or taken away by a rule.</p>
