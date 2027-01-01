@@ -39,8 +39,8 @@
 
             {% if entra_problem %}
             <div class="alert {{ 'alert-danger' if assignment.mode != 'mindrouter' else 'alert-info' }}">
-                {% if assignment.mode != 'mindrouter' %}<strong>Entra rules are switched on, but nobody can be asked about.</strong>{% endif %}
-                {{ entra_problem }} You can prepare rules now.
+                {% if assignment.mode != 'mindrouter' %}<strong>Entra rules are switched on, but Entra is not asked, so nobody is moved.</strong>{% endif %}
+                {{ entra_problem }}{% if assignment.mode == 'mindrouter' %} You can prepare rules now.{% endif %}
             </div>
             {% endif %}
             {% if not default_group %}
@@ -53,7 +53,7 @@
             <div class="alert alert-warning">
                 <strong>Entra did not fully answer at the last {{ lookup_failure.count }} sign-in{{ 's' if lookup_failure.count != 1 }}.</strong>
                 {{ lookup_failure.reason }}
-                Nobody is moved without a full answer. First time: {{ lookup_failure.since[:16]|replace('T', ' ') }} UTC.
+                First time: {{ lookup_failure.since[:16]|replace('T', ' ') }} UTC.
             </div>
             {% endif %}
 
@@ -129,7 +129,9 @@
                                     <td>{{ rule.label or '-' }}</td>
                                     <td>{{ 'Group' if rule.kind == 'group' else 'App role' }} <code>{{ rule.value }}</code></td>
                                     <td>
-                                        {% if rule.group in groups %}{{ groups[rule.group].display_name }}{% else %}<span class="text-danger">{{ rule.group }} (does not exist)</span>{% endif %}
+                                        {% if rule.group not in groups %}<span class="text-danger">{{ rule.group }} (does not exist, so this rule does nothing)</span>
+                                        {% elif groups[rule.group].has_admin_read %}<span class="text-danger">{{ groups[rule.group].display_name }} (has administrator or auditor rights, so this rule does nothing)</span>
+                                        {% else %}{{ groups[rule.group].display_name }}{% endif %}
                                     </td>
                                     <td>
                                         {% if fitted[rule.key] %}{{ fitted[rule.key] }}{% else %}<span class="text-muted">Nobody yet{% if people.checked %} &ndash; check the {{ 'ID' if rule.kind == 'group' else 'value' }}{% endif %}</span>{% endif %}
@@ -143,7 +145,7 @@
                                             <button type="submit" name="action" value="down" class="btn btn-sm btn-outline-secondary" aria-label="Move {{ name }} down" {% if loop.last %}disabled{% endif %}><i class="bi bi-arrow-down"></i></button>
                                             <button type="button" class="btn btn-sm btn-outline-primary" aria-label="Edit {{ name }}" data-bs-toggle="collapse" data-bs-target="#editRule{{ n }}" aria-expanded="false" aria-controls="editRule{{ n }}"><i class="bi bi-pencil"></i></button>
                                             <button type="submit" name="action" value="delete" class="btn btn-sm btn-outline-danger" aria-label="Delete {{ name }}" data-name="{{ name }}"
-                                                    onclick="return confirm('Delete the rule ' + this.dataset.name + '? The people it placed are decided again at their next sign-in.')"><i class="bi bi-trash"></i></button>
+                                                    onclick="return confirm('Delete the rule ' + this.dataset.name + '?{% if assignment.mode != 'mindrouter' %} The people it placed are decided again at their next sign-in.{% endif %}')"><i class="bi bi-trash"></i></button>
                                         </form>
                                     </td>
                                     {% endif %}
@@ -161,6 +163,7 @@
                                             <div class="col-md-4">
                                                 <label class="form-label small" for="edit_group_{{ n }}">MindRouter group</label>
                                                 <select class="form-select form-select-sm" id="edit_group_{{ n }}" name="group">
+                                                    {% if rule.group not in ordinary_groups|map(attribute='name') %}<option value="{{ rule.group }}" selected>{{ rule.group }} (not usable)</option>{% endif %}
                                                     {% for g in ordinary_groups %}<option value="{{ g.name }}" {% if g.name == rule.group %}selected{% endif %}>{{ g.display_name }}</option>{% endfor %}
                                                 </select>
                                             </div>
@@ -176,7 +179,7 @@
                                     <td></td>
                                     <td colspan="{{ 2 if is_read_only else 3 }}">
                                         {% if assignment.decided_by == 'entra' %}{{ default_label }} (default group)
-                                        {% else %}MindRouter decides: the job title for new people, otherwise {{ default_label }}{% endif %}
+                                        {% else %}MindRouter decides: people keep their group; a new person gets one from the job title, or {{ default_label }}{% endif %}
                                     </td>
                                 </tr>
                             </tbody>
@@ -269,8 +272,8 @@
                                 <tr>
                                     <td><a href="/admin/users/{{ r.user.id }}">{{ r.user.username }}</a></td>
                                     <td>{{ r.now.display_name if r.now else '-' }}{% if r.user.pinned_group_id == r.user.group_id %} <span class="text-muted small">(chosen by an administrator)</span>{% endif %}</td>
-                                    <td>{{ r.then.display_name }}</td>
-                                    <td>{{ {"rule": "A rule fits", "no_rule_fits": "No rule fits: default group", "own_rule": "No rule fits any more: job title or default group", "chosen_by_admin": "An administrator chose it earlier"}.get(r.reason, r.reason) }}</td>
+                                    <td>{% if r.reason == 'own_rule' %}By the job title, or {{ r.then.display_name }}{% else %}{{ r.then.display_name }}{% endif %}</td>
+                                    <td>{{ {"rule": "A rule fits", "no_rule_fits": "No rule fits: default group", "own_rule": "No rule fits any more", "chosen_by_admin": "An administrator chose it earlier"}.get(r.reason, r.reason) }}</td>
                                 </tr>
                                 {% endfor %}
                             </tbody>

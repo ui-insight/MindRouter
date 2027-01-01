@@ -2049,9 +2049,18 @@ async def update_user(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No fields to update",
         )
+    await group_assignment.lock(db, user)
+
+    # Somebody who reads a person, changes a name and sends everything back
+    # chooses nothing. group_id alone is a choice, also of the present group.
+    sent_back = False
+    if updates.get("group_id") is not None and "pinned_group_id" in updates:
+        if updates["pinned_group_id"] == user.pinned_group_id:
+            del updates["pinned_group_id"]
+            sent_back = updates["group_id"] == user.group_id
 
     # Validate group if changing
-    if "group_id" in updates and updates["group_id"] is not None:
+    if "group_id" in updates and updates["group_id"] is not None and not sent_back:
         group = await crud.get_group_by_id(db, updates["group_id"])
         if not group:
             raise HTTPException(
@@ -2080,8 +2089,9 @@ async def update_user(
             await group_assignment.release(db, user)
         except AssignmentError as e:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
-    # Sending group_id is a choice, also when it is the group they are in.
-    await crud.update_user(db, user_id, pin_group=True, **{k: v for k, v in updates.items() if k != "pinned_group_id"})
+    await crud.update_user(
+        db, user_id, pin_group=not sent_back, **{k: v for k, v in updates.items() if k != "pinned_group_id"}
+    )
 
     await crud.log_admin_action(
         db,
@@ -2189,7 +2199,7 @@ async def _group_assignment_answer(db: AsyncSession, assignment) -> dict:
         "rules": [{**r.as_dict(), "people": people.get(r.key, 0)} for r in assignment.rules],
         "entra_available": group_assignment.current_entra_problem() is None,
         "entra_problem": group_assignment.current_entra_problem(),
-        "last_lookup_failure": await group_assignment.lookup_status(db),
+        "last_lookup_failure": await group_assignment.lookup_status(db) if assignment.asks_entra else None,
     }
 
 
@@ -2242,7 +2252,8 @@ async def preview_group_assignment(
             "decided_by": decided_by, "total": len(moving), "skip": skip, "limit": limit,
             "users": [
                 {"id": r.user.id, "username": r.user.username, "group_now": r.now.name if r.now else None,
-                 "group_then": r.then.name, "reason": r.reason}
+                 # By the job title, which MindRouter does not store.
+                 "group_then": None if r.reason == "own_rule" else r.then.name, "reason": r.reason}
                 for r in moving[skip:skip + limit]
             ],
         }

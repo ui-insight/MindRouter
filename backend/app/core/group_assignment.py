@@ -146,6 +146,16 @@ def _parse_time(value: Any) -> Optional[datetime]:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
+def named(groups: Mapping[str, Any], name: Optional[str]) -> Any:
+    """The group with this slug, found as MariaDB finds it: without regard to
+    upper and lower case or spaces at the end. Settings such as
+    AZURE_AD_DEFAULT_GROUP are written by hand."""
+    if not name:
+        return None
+    wanted = name.rstrip().casefold()
+    return groups.get(name) or next((g for n, g in groups.items() if n.rstrip().casefold() == wanted), None)
+
+
 # --- reading and checking the setting ------------------------------------------------
 
 
@@ -171,7 +181,7 @@ def parse_stored(raw: Any) -> Assignment:
         return Assignment()
 
 
-def _clean_rule(raw: Mapping[str, Any], number: int, groups: Mapping[str, Any]) -> Rule:
+def _clean_rule(raw: Mapping[str, Any], number: int, groups: Mapping[str, Any], trusted: Collection[tuple]) -> Rule:
     def text(name: str) -> str:
         value = raw.get(name)
         if value is not None and not isinstance(value, str):
@@ -195,7 +205,9 @@ def _clean_rule(raw: Mapping[str, Any], number: int, groups: Mapping[str, Any]) 
         )
     if len(label) > 100:
         raise AssignmentError(f"Rule {number}: the name can have up to 100 characters.")
-    target = groups.get(group)
+    if (kind, value, group) in trusted:
+        return Rule(kind=kind, value=value, group=group, label=label)
+    target = named(groups, group)
     if target is None:
         raise AssignmentError(f"Rule {number}: there is no MindRouter group '{group[:50]}'.")
     if target.has_admin_read:
@@ -234,12 +246,18 @@ def build(
     if len(raw_rules) > MAX_RULES:
         raise AssignmentError(f"There can be at most {MAX_RULES} rules.")
 
+    switching = decided_by != previous.decided_by and decided_by != MINDROUTER
+    # A rule that stays as it is needs no check of its group. The group may
+    # have gone or got rights by other ways (an older version, a restore);
+    # decide() then refuses it, and the administrator must still be able to
+    # delete the rule, correct another one, or switch back.
+    unchanged = set() if switching else {(r.kind, r.value, r.group) for r in previous.rules}
     added = {r.key: r.added_at for r in previous.rules}
     stamp = (now or datetime.now(timezone.utc)).isoformat()
     rules: list[Rule] = []
     seen: set[str] = set()
     for number, raw in enumerate(raw_rules, start=1):
-        rule = _clean_rule(raw, number, groups)
+        rule = _clean_rule(raw, number, groups, unchanged)
         if rule.key in seen:
             raise AssignmentError(f"Rule {number}: there is already a rule for this.")
         seen.add(rule.key)
@@ -255,10 +273,10 @@ def build(
             )
         # Only a switch needs a working sign-in. Somebody whose Entra settings
         # were removed later must still be able to correct a rule.
-        if entra_problem and decided_by != previous.decided_by:
+        if entra_problem and switching:
             raise AssignmentError(entra_problem)
-    if decided_by == ENTRA:
-        default = groups.get(default_group)
+    if decided_by == ENTRA and switching:
+        default = named(groups, default_group)
         if default is None:
             raise AssignmentError(f"The default group '{default_group}' does not exist. Create it first.")
         if default.has_admin_read:
@@ -338,6 +356,11 @@ def decide(
     if not new and current.has_admin_read:
         return Decision(reason="privileged")
 
+    if pinned is not None and pinned.has_admin_read:
+        # Chosen when the group had no such rights, or before the person was
+        # taken out of it. Signing in never makes anyone an administrator.
+        pinned = None
+
     own = Decision(fallback, fallback_by, "own_rule")
     if mode == MINDROUTER:
         return own if new else _without_entra(current, pinned, set_by, unsettled, own)
@@ -364,15 +387,25 @@ def decide(
         return nowhere_else
     # both, and nothing fits: MindRouter's own rule, as for anyone. Someone a
     # rule had placed has lost that group and starts again like a new person.
+    if set_by == SET_BY_RULE and not new and own.group is not None and own.group.has_admin_read:
+        logger.error("group_own_rule_refused", reason="administrator or auditor group")
+        return Decision(reason="bad_target")
     if new or set_by == SET_BY_RULE:
         return own
     return _without_entra(current, pinned, set_by, unsettled, own)
 
 
+def choice_returns(current: Any, pinned: Any, set_by: Optional[str]) -> bool:
+    """Does an administrator's earlier choice move this person back? Only if
+    Entra had moved them away from it; a group changed by other means is left
+    alone."""
+    return (pinned is not None and not pinned.has_admin_read and not current.has_admin_read
+            and current.id != pinned.id and set_by in (SET_BY_RULE, SET_BY_DEFAULT))
+
+
 def _pin(current: Any, pinned: Any, set_by: Optional[str]) -> Decision:
-    """An administrator's choice counts. It only *moves* someone whom Entra had
-    moved away from it, so a group changed by other means is left alone."""
-    if current is None or (current.id != pinned.id and set_by in (SET_BY_RULE, SET_BY_DEFAULT)):
+    """An administrator's choice counts."""
+    if current is None or choice_returns(current, pinned, set_by):
         return Decision(pinned, SET_BY_ADMIN, "chosen_by_admin")
     return Decision(reason="chosen_by_admin")
 

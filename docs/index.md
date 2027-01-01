@@ -1157,7 +1157,7 @@ These endpoints are mounted under `/api/admin/`. Authorization is not uniform:
 | GET | `/api/admin/groups` | List all groups with user counts. A group whose `rpm_limit` is null uses the response's top-level `default_rpm_limit` |
 | POST | `/api/admin/groups` | Create a new group. `rpm_limit` is the aggregate RPM limit and may be left out or null: the group then uses the MindRouter-wide default |
 | PATCH | `/api/admin/groups/{id}` | Update group defaults (token budget, aggregate RPM limit, etc.). Changes apply to current members at once. `"rpm_limit": null` puts the group back on the MindRouter-wide default; `0` means no limit |
-| DELETE | `/api/admin/groups/{id}` | Delete a group. Returns 409 `Cannot delete group with active users. Reassign users first.` while any user is still assigned — reassign every member to another group (Admin → Users, filter by the group, edit each user), then delete. Also 409 while Entra rules point to the group |
+| DELETE | `/api/admin/groups/{id}` | Delete a group. Returns 409 `Cannot delete group with active users. Reassign users first.` while any user is still assigned — reassign every member to another group (Admin → Users, filter by the group, edit each user), then delete. Under *Entra rules only*, members leave at their next sign-in; to move them by hand, switch to *Entra rules, with exceptions* for that time. Also 409 while Entra rules point to the group |
 | GET | `/api/admin/group-assignment` | Who decides a person's group (`decided_by`: `mindrouter`, `both` or `entra`), the trial switch, the rules in order with how many people fitted each, and whether Entra can be asked. See [Entra groups](sso-configuration.md#entra-groups-and-mindrouter-groups) |
 | PUT | `/api/admin/group-assignment` | Change it. What is left out stays; `rules` replaces the whole list. 400 says what is wrong; 409 when `revision` is not the current one |
 | GET | `/api/admin/group-assignment/preview` | How many people would stay or move under each choice; with `?decided_by=both` or `entra` also who |
@@ -2246,7 +2246,7 @@ Enabled when `AZURE_AD_CLIENT_ID` **and** `AZURE_AD_TENANT_ID` are set. Routes: 
 | `AZURE_AD_CLIENT_SECRET` | str | `None` | Azure AD client secret |
 | `AZURE_AD_TENANT_ID` | str | `None` | Azure AD tenant ID |
 | `AZURE_AD_REDIRECT_URI` | str | `https://your-domain.example.com/login/azure/authorized` | OAuth2 redirect URI -- an absolute URL that must match the app registration exactly (**not** derived from `APP_BASE_URL`) |
-| `AZURE_AD_DEFAULT_GROUP` | str | `other` | Default group for new Azure AD users |
+| `AZURE_AD_DEFAULT_GROUP` | str | `other` | Default group for new Azure AD users. Under *Entra rules only* also the group of everybody who fits no rule, at each sign-in |
 
 Azure AD keeps its own legacy identity column (`users.azure_oid`) and its own driver; the other three providers share `users.sso_provider` / `users.sso_subject`. The driver is separate, but its **account-linking behavior is not** -- it applies the same unclaimed-account-only email guard as the shared SSO path (see [JIT Provisioning and Account Linking](#jit-provisioning-and-account-linking)). Genuinely unclaimed accounts (no `azure_oid`, no `sso_provider` -- a local password account, for instance) still link exactly as before; the one operator-visible change is that an Azure login whose email matches an account carrying a *different* `azure_oid` now fails instead of silently rebinding. Entra object IDs are stable, so this is rare.
 

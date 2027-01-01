@@ -94,6 +94,14 @@ STAYS = (None, None)
     ("mindrouter", dict(current="other", matches=None, pinned="vip", set_by="default"), ("vip", "admin")),
     # ...but a group changed by other means is not undone.
     ("mindrouter", dict(current="staff", matches=None, pinned="vip", set_by="admin"), STAYS),
+    # Signing in never gives rights: not by an old choice, whose group got
+    # them later, and not by a job-title or default group that has them.
+    *[(m, dict(current="faculty", matches=x, pinned=g, set_by="rule"), want)
+      for g in ("admin", "auditors")
+      for m, x, want in [("mindrouter", None, STAYS), ("both", {FACULTY_KEY}, ("faculty", "rule")),
+                         ("entra", {FACULTY_KEY}, ("faculty", "rule"))]],
+    ("both", dict(current="faculty", matches=set(), set_by="rule", fallback="admin"), STAYS),
+    ("both", dict(current="faculty", matches=set(), set_by="rule", fallback="auditors"), STAYS),
     # Out of the Entra group: start again like a new person.
     ("both", dict(current="faculty", matches=set(), set_by="rule"), ("students", "job_title")),
     ("mindrouter", dict(current="faculty", matches=None, set_by="rule"), STAYS),
@@ -208,6 +216,35 @@ def test_rules_can_be_prepared_and_corrected_without_entra_but_not_switched_on()
     assert len(build({"rules": [FACULTY_RULE, STAFF_ROLE]}, running, problem="not set up").rules) == 2
 
 
+@pytest.mark.parametrize("broken", ["gone", "privileged"])
+def test_rules_whose_group_broke_can_still_be_tidied_up(broken):
+    """An older version or a restore can take the group away or give it rights."""
+    running = build({"decided_by": "both", "rules": [VIP_RULE, FACULTY_RULE, STAFF_ROLE]})
+    now = dict(GROUPS)
+    for name in ("vip", "faculty"):
+        del now[name]
+        if broken == "privileged":
+            now[name] = NS(id=9, name=name, has_admin_read=True)
+    kept = [r.as_dict() for r in running.rules]
+    assert len(build({"rules": kept[1:]}, running, now).rules) == 2
+    assert build({"rules": [dict(kept[0], group="staff"), *kept[1:]]}, running, now).rules[0].group == "staff"
+    back = build({"decided_by": "mindrouter"}, running, now)
+    assert back.decided_by == "mindrouter"
+    # But nothing new may point there, and a switch checks every rule.
+    with pytest.raises(ga.AssignmentError):
+        build({"rules": [*kept, dict(STAFF_ROLE, value="x", group="vip")]}, running, now)
+    with pytest.raises(ga.AssignmentError):
+        build({"decided_by": "entra"}, back, now)
+
+
+def test_groups_are_found_as_the_database_finds_them():
+    for name in ("other", "Other", "OTHER  "):
+        assert ga.named(GROUPS, name) is GROUPS["other"]
+    assert ga.named(GROUPS, "others") is ga.named(GROUPS, None) is ga.named(GROUPS, "") is None
+    assert build({"rules": [dict(VIP_RULE, group="VIP")]}).rules[0].group == "vip"
+    assert build({"decided_by": "entra", "rules": [VIP_RULE]}, default="Other").mode == "entra"
+
+
 def test_only_a_new_rule_gets_a_new_date():
     first = build({"rules": [FACULTY_RULE]})
     second = build({"rules": [STAFF_ROLE, dict(FACULTY_RULE, group="staff", label="renamed")]}, first)
@@ -251,7 +288,7 @@ async def test_entra_is_asked_once_and_only_about_groups_with_a_rule():
         return httpx.Response(200, json={"value": [FACULTY_ID.upper(), "1a2b3c4d-0000-0000-0000-00000000ffff"]})
 
     assert await ask([FACULTY_RULE, VIP_RULE, STAFF_ROLE], handler, token(roles=["ai.staff", "x"])) == (
-        {FACULTY_KEY, STAFF_KEY}, None)
+        {FACULTY_KEY, STAFF_KEY}, [], None)
     assert seen == [("https://graph.microsoft.com/v1.0/me/checkMemberGroups",
                      {"groupIds": [FACULTY_ID, VIP_ID]}, "Bearer at")]
 
@@ -260,7 +297,7 @@ async def test_role_rules_alone_need_no_question():
     def handler(request):
         raise AssertionError("asked")
 
-    assert await ask([STAFF_ROLE], handler, token(sub="x")) == (set(), None)
+    assert await ask([STAFF_ROLE], handler, token(sub="x")) == (set(), [], None)
 
 
 @pytest.mark.parametrize("status", [400, 404])
@@ -269,8 +306,9 @@ async def test_one_id_entra_refuses_does_not_stop_the_other_rules(status):
         ids = json.loads(request.content)["groupIds"]
         return httpx.Response(status) if VIP_ID in ids else httpx.Response(200, json={"value": ids})
 
-    fitting, problem = await ask([VIP_RULE, FACULTY_RULE], handler)
-    assert fitting == {FACULTY_KEY} and "VIP" in problem
+    fitting, refused, problem = await ask([VIP_RULE, FACULTY_RULE], handler)
+    assert fitting == {FACULTY_KEY} and refused == [VIP_KEY]
+    assert "VIP" in problem and "Nobody is moved" not in problem
 
 
 def _raise(exc):
@@ -290,16 +328,17 @@ def _raise(exc):
     (_raise(httpx.ConnectError("secret host")), "ConnectError"), (_raise(httpx.ReadTimeout("x")), "within 5 seconds"),
 ])
 async def test_trouble_means_unknown_and_never_an_error(handler, said):
-    fitting, problem = await ask([FACULTY_RULE], handler)
+    fitting, _, problem = await ask([FACULTY_RULE], handler)
     assert fitting is None and said in problem and "secret host" not in problem
+    assert problem.endswith("Nobody is moved without an answer.")
 
 
 async def test_half_an_answer_is_unknown():
     """The role fits, but the group rule above it could not be checked."""
-    fitting, _ = await ask([FACULTY_RULE, STAFF_ROLE], lambda r: httpx.Response(500), token(roles=["ai.staff"]))
+    fitting, _, _ = await ask([FACULTY_RULE, STAFF_ROLE], lambda r: httpx.Response(500), token(roles=["ai.staff"]))
     assert fitting is None
-    fitting, problem = await ask([FACULTY_RULE, STAFF_ROLE],
-                                 lambda r: httpx.Response(200, json={"value": [FACULTY_ID]}), "broken")
+    fitting, _, problem = await ask([FACULTY_RULE, STAFF_ROLE],
+                                    lambda r: httpx.Response(200, json={"value": [FACULTY_ID]}), "broken")
     assert fitting is None and "token" in problem
 
 
@@ -350,8 +389,8 @@ async def switch(db, decided_by, rules=(VIP_RULE, FACULTY_RULE), **more):
 OID = "aaaaaaaa-0000-0000-0000-000000000001"
 
 
-async def sign_in(db, matches="not asked", direct=True, title="Professor of Law"):
-    profile = {"id": OID, "mail": "p@example.edu", "displayName": "P", "jobTitle": title}
+async def sign_in(db, matches="not asked", direct=True, title="Professor of Law", **more):
+    profile = {"id": OID, "mail": "p@example.edu", "displayName": "P", "jobTitle": title, **more}
     if matches != "not asked":
         profile["directoryMatches"] = matches
     user = await azure_auth.find_or_create_azure_user(db, profile, direct=direct)
@@ -452,10 +491,6 @@ async def test_an_account_an_app_created_is_settled_at_the_first_sign_in(db, ent
     user = await sign_in(db, title="Staff scientist")
     assert (user.group.name, user.group_set_by, user.group_classified) == ("staff", "job_title", True)
 
-    user.group_classified = False
-    await db.commit()
-    await switch(db, "both")
-    assert (await sign_in(db, set(), title=None)).group_classified is True, "Entra has answered"
 
 
 async def test_an_administrators_choice_settles_an_account_an_app_created(db):
@@ -475,6 +510,76 @@ async def test_an_administrator_stays_one(db, entra_ready):
         assert (await sign_in(db, matches)).group.name == "admin"
 
 
+async def test_a_refused_id_counts_as_it_did_the_last_time(db, entra_ready):
+    """A mistyped id or a deleted Entra group must not take a group away."""
+    await switch(db, "entra")
+    assert (await sign_in(db, {VIP_KEY, FACULTY_KEY})).group.name == "vip"
+    user = await sign_in(db, {FACULTY_KEY}, directoryRefused=[VIP_KEY])
+    assert user.group.name == "vip" and user.directory_matches == [FACULTY_KEY, VIP_KEY]
+    assert (await sign_in(db, {FACULTY_KEY})).group.name == "faculty"
+    assert (await sign_in(db, {FACULTY_KEY}, directoryRefused=[VIP_KEY])).group.name == "faculty", "nobody new gets it"
+
+
+async def test_an_answer_to_older_rules_is_no_answer(db, entra_ready):
+    """An administrator adds a rule while Entra is being asked."""
+    await switch(db, "entra", rules=[FACULTY_RULE])
+    await sign_in(db, {FACULTY_KEY}, directoryAsked=[FACULTY_KEY])
+    await switch(db, "entra", rules=[VIP_RULE])
+    user = await sign_in(db, {FACULTY_KEY}, directoryAsked=[FACULTY_KEY])
+    assert user.group.name == "faculty" and user.directory_matches == [FACULTY_KEY]
+    assert (await sign_in(db, set(), directoryAsked=[FACULTY_KEY, VIP_KEY])).group.name == "other"
+
+
+async def test_the_default_group_is_found_in_any_letter_case(db, monkeypatch):
+    settings = NS(azure_ad_default_group="Other")
+    for module in (azure_auth, service):
+        monkeypatch.setattr(module, "get_settings", lambda: settings)
+    assert (await sign_in(db, title=None)).group.name == "other"
+
+
+async def test_the_role_follows_the_job_title_even_without_its_group(db, entra_ready):
+    await crud.delete_group(db, (await crud.get_group_by_name(db, "faculty")).id)
+    user = await sign_in(db)
+    assert (user.group.name, user.role.value) == ("other", "faculty")
+
+
+async def test_with_exceptions_a_job_title_may_arrive_later(db, entra_ready):
+    await switch(db, "both")
+    await sign_in(db, direct=False, title=None)
+    user = (await db.execute(select(User))).scalar_one()
+    user.group_classified = False  # as apps_api.py marks it
+    await db.commit()
+    assert (await sign_in(db, set(), title=None)).group.name == "other"
+    user = await sign_in(db, set())
+    assert (user.group.name, user.group_classified) == ("faculty", True)
+
+
+@pytest.mark.parametrize("tenant, asked", [("1a2b3c4d-0000-0000-0000-0000000000aa", True), ("organizations", False)])
+async def test_entra_is_not_asked_when_other_organisations_may_sign_in(db, entra_ready, monkeypatch, tenant, asked):
+    """The whole callback. Somebody else's administrator could hand out our role."""
+    await switch(db, "both", rules=[dict(STAFF_ROLE, group="vip")])
+    monkeypatch.setattr(service, "current_entra_problem", lambda: ga.entra_problem(True, tenant))
+    noted = AsyncMock()
+    monkeypatch.setattr(service, "note_lookup", noted)
+
+    def microsoft(request):
+        if request.url.path.endswith("/token"):
+            return httpx.Response(200, json={"access_token": "at", "id_token": token(roles=["ai.staff"])})
+        return httpx.Response(200, json={"id": OID, "mail": "p@example.edu", "displayName": "P", "jobTitle": None})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(azure_auth.httpx, "AsyncClient",
+                        lambda **kw: client(transport=httpx.MockTransport(microsoft), **kw))
+    state = azure_auth._get_serializer().dumps("x")
+    answer = await azure_auth.azure_callback(
+        NS(cookies={"azure_oauth_state": state}), code="c", state=state, error=None, error_description=None, db=db)
+    assert answer.status_code == 302 and "error" not in answer.headers["location"]
+    user = (await db.execute(select(User))).scalar_one()
+    group = await crud.get_group_by_id(db, user.group_id)
+    assert (group.name, user.directory_checked_at is not None) == (("vip", True) if asked else ("other", False))
+    assert noted.await_count == asked
+
+
 # --- groups with rules -----------------------------------------------------------------------
 
 
@@ -491,6 +596,57 @@ async def test_a_group_with_rules_cannot_be_deleted_or_get_rights(db, entra_read
     await switch(db, "mindrouter", rules=[FACULTY_RULE])
     assert (await crud.update_group(db, other.id, is_auditor=True)).is_auditor is True
     assert await crud.delete_group(db, vip.id) is True
+
+
+async def test_people_a_rule_placed_do_not_get_rights_after_it_is_gone(db, entra_ready):
+    await switch(db, "both")
+    user = await sign_in(db, {VIP_KEY})
+    vip = user.group
+    await switch(db, "mindrouter", rules=[])
+    with pytest.raises(ga.AssignmentError, match="put 1 person into this group"):
+        await crud.update_group(db, vip.id, is_admin=True)
+    await choose(db, user, "staff")
+    assert (await crud.update_group(db, vip.id, is_admin=True)).is_admin is True
+
+
+async def test_an_old_choice_gives_no_rights(db, entra_ready):
+    """Chosen for vip, moved by Entra, and only then vip becomes an
+    administrator group: signing in must not make this person one."""
+    user = await sign_in(db)
+    await choose(db, user, "vip")
+    await switch(db, "entra", rules=[FACULTY_RULE])
+    assert (await sign_in(db, {FACULTY_KEY})).group.name == "faculty"
+    vip = await crud.get_group_by_name(db, "vip")
+    await crud.update_group(db, vip.id, is_admin=True)
+    await db.refresh(user)
+    assert user.pinned_group_id is None
+    user.pinned_group_id = vip.id  # as after a restore, say
+    await db.commit()
+    for mode in ("mindrouter", "both", "entra"):
+        await switch(db, mode, rules=[FACULTY_RULE])
+        assert (await sign_in(db, {FACULTY_KEY})).group.name == "faculty"
+
+
+async def test_the_default_group_stays_while_only_entra_decides(db, entra_ready):
+    other = await crud.get_group_by_name(db, "other")
+    await switch(db, "entra")
+    with pytest.raises(ga.AssignmentError, match="fits no Entra rule"):
+        await crud.delete_group(db, other.id)
+    await switch(db, "both")
+    assert await crud.delete_group(db, other.id) is True
+
+
+async def test_rules_too_long_to_store_are_refused(db, entra_ready):
+    many = [dict(STAFF_ROLE, value=f"r{i}", label="я" * 100) for i in range(100)]
+    with pytest.raises(ga.AssignmentError, match="too long"):
+        await switch(db, "mindrouter", rules=many)
+
+
+async def test_saving_forgets_an_old_failure(db, entra_ready):
+    await switch(db, "both")
+    await crud.set_config(db, service.STATUS_KEY, {"reason": "x", "count": 1})
+    await switch(db, "both", rules=[FACULTY_RULE])
+    assert await service.lookup_status(db) is None
 
 
 async def test_deleting_a_group_forgets_it_as_a_choice(db, entra_ready):
@@ -569,3 +725,11 @@ async def test_the_preview_shows_each_choice(db, entra_ready):
     user.directory_checked_at = datetime.now(timezone.utc) - timedelta(days=1)
     await db.commit()
     assert service.preview_counts((await service.preview(db, a))["both"])["unknown"] == 1
+
+
+async def test_the_preview_does_not_guess_an_unsettled_account(db, entra_ready):
+    """The job title decides at the first own sign-in, and is not stored."""
+    user = await sign_in(db, direct=False)
+    user.group_classified = False
+    a = await switch(db, "mindrouter")
+    assert service.preview_counts((await service.preview(db, a))["mindrouter"]) == {"stay": 0, "move": 0, "unknown": 1}

@@ -184,6 +184,20 @@ async def test_choosing_and_releasing_a_group_through_the_api(world):
     listed = (await w.client.get("/api/admin/users?search=p@example.edu")).json()["users"][0]
     assert (listed["group_set_by"], listed["pinned_group_id"]) == ("admin", user.group_id)
 
+    # Read, one field changed, and everything sent back: no choice was made.
+    for pinned in (user.group_id, None):
+        user.pinned_group_id = pinned
+        await w.db.commit()
+        read = (await w.client.get("/api/admin/users?search=p@example.edu")).json()["users"][0]
+        assert (await w.client.patch(url, json={**read, "full_name": "Changed"})).status_code == 200
+        await w.db.refresh(user)
+        assert (user.pinned_group_id, user.full_name) == (pinned, "Changed")
+    # The same with another group: that is one.
+    staff = await group_id(w, "staff")
+    assert (await w.client.patch(url, json={**read, "group_id": staff})).status_code == 200
+    await w.db.refresh(user)
+    assert user.pinned_group_id == user.group_id == staff
+
     assert (await w.client.patch(url, json={"pinned_group_id": 3})).status_code == 400
     assert (await w.client.patch(url, json={"pinned_group_id": None, "group_id": 3})).status_code == 400
     assert (await w.client.patch(url, json={"pinned_group_id": None})).status_code == 200
@@ -321,7 +335,8 @@ async def test_the_page_says_what_is_wrong(world, monkeypatch):
     page = text_of((await w.client.get(PAGE)).text)
     assert "The default group other does not exist" in page
     assert "did not fully answer at the last 3 sign-ins" in page and "Entra said no." in page
-    assert "switched on, but nobody can be asked about. Entra sign-in is not set up." in page
+    assert "Entra is not asked, so nobody is moved. Entra sign-in is not set up." in page
+    assert "You can prepare rules now" not in page
 
 
 async def test_every_field_and_button_of_the_page_has_a_name(world):
@@ -422,10 +437,81 @@ async def test_the_choices_on_the_user_page(world, monkeypatch):
 
     # And it comes back.
     await switch(w.db, "both")
-    page, _, form = await user_page(w, monkeypatch, user)
-    assert form["group_id"] == vip and "comes back at the next sign-in" in page
+    page, options, form = await user_page(w, monkeypatch, user)
+    assert options[form["group_id"]] == "Faculty now, Vip from the next sign-in"
+    assert "comes back at the next sign-in" in page and "The first one counts" not in page
     await w.client.post(url, data={**form, "group_id": "rules"})
+    page, _, _ = await user_page(w, monkeypatch, user)
+    assert "The first one counts" in page
     assert (await sign_in(w.db, {FACULTY_KEY})).group.name == "faculty"
+
+
+@pytest.mark.parametrize("mode", ["mindrouter", "both"])
+@pytest.mark.parametrize("pick, at_once, later", [("faculty", "faculty", "faculty"), ("vip", "vip", "vip"), (None, "faculty", "vip")])
+async def test_when_an_earlier_choice_is_about_to_come_back(world, monkeypatch, mode, pick, at_once, later):
+    """Keep the present group, go back at once, or leave it to the next sign-in."""
+    w = world
+    user = await sign_in(w.db)
+    service.choose(user, await group_id(w, "vip"))
+    await w.db.commit()
+    await switch(w.db, "entra", rules=[FACULTY_RULE])
+    await sign_in(w.db, {FACULTY_KEY})
+    await switch(w.db, mode, rules=[FACULTY_RULE])
+    _, _, form = await user_page(w, monkeypatch, user)
+    if pick:
+        form["group_id"] = str(await group_id(w, pick))
+    await w.client.post(f"/admin/users/{user.id}/edit", data=form)
+    await w.db.refresh(user, ["group_id", "group"])
+    assert user.group.name == at_once
+    assert (await sign_in(w.db, {FACULTY_KEY})).group.name == later
+
+
+async def test_an_earlier_choice_can_be_dropped_while_only_entra_decides(world, monkeypatch):
+    w = world
+    user = await sign_in(w.db)
+    service.choose(user, await group_id(w, "vip"))
+    await w.db.commit()
+    await switch(w.db, "entra", rules=[FACULTY_RULE])
+    await sign_in(w.db, {FACULTY_KEY})
+    _, options, form = await user_page(w, monkeypatch, user)
+    assert options["forget"] == "Entra decides; forget the earlier choice of Vip"
+    await w.client.post(f"/admin/users/{user.id}/edit", data={**form, "group_id": "forget"})
+    await w.db.refresh(user)
+    assert user.pinned_group_id is None and user.group_id == await group_id(w, "faculty")
+
+
+async def test_people_can_be_moved_by_hand_while_entra_cannot_be_asked(world, monkeypatch):
+    w = world
+    await switch(w.db, "entra")
+    user = await sign_in(w.db, {FACULTY_KEY})
+    monkeypatch.setattr(service, "current_entra_problem", lambda: "Entra sign-in is not set up.")
+    _, options, form = await user_page(w, monkeypatch, user)
+    staff = str(await group_id(w, "staff"))
+    assert form["group_id"] == str(user.group_id) and options[staff] == "Staff"
+    assert said(await w.client.post(f"/admin/users/{user.id}/edit", data={**form, "group_id": staff})) == ("success", "updated")
+    assert (await w.client.patch(f"/api/admin/users/{user.id}", json={"group_id": await group_id(w, "vip")})).status_code == 200
+
+
+async def test_saving_the_page_settles_an_account_an_app_created(world, monkeypatch):
+    """As before this setting existed: the group shown is then kept."""
+    w = world
+    user = await sign_in(w.db, direct=False, title=None)
+    user.group_classified = False
+    await w.db.commit()
+    _, _, form = await user_page(w, monkeypatch, user)
+    await w.client.post(f"/admin/users/{user.id}/edit", data=form)
+    user = await sign_in(w.db)
+    assert user.group.name == "other" and user.pinned_group_id is None
+
+
+async def test_a_wrong_number_changes_nothing(world, monkeypatch):
+    w = world
+    user = await sign_in(w.db)
+    _, _, form = await user_page(w, monkeypatch, user)
+    form.update(group_id=str(await group_id(w, "admin")), weight_override="x")
+    assert said(await w.client.post(f"/admin/users/{user.id}/edit", data=form))[0] == "error"
+    await w.db.refresh(user)
+    assert user.group_id == await group_id(w, "faculty")
 
 
 async def test_an_administrator_is_made_and_unmade_on_the_user_page(world, monkeypatch):
@@ -476,3 +562,16 @@ async def test_an_account_made_on_the_page_keeps_its_group(world):
     assert made.status_code == 302 and "error" not in made.headers["location"]
     user = (await w.db.execute(select(User).where(User.username == "new"))).scalar_one()
     assert user.pinned_group_id == user.group_id and user.group_set_at.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc)
+
+
+# --- the audit page --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("action, actor", [
+    ("user.group_at_sign_in", "sign-in"), ("apps.session", "application"), ("group_assignment.update", "not recorded")])
+async def test_the_audit_page_says_who_did_it(world, action, actor):
+    w = world
+    await crud.log_admin_action(w.db, user_id=None, action=action, entity_type="user", entity_id="1")
+    await w.db.commit()
+    page = text_of((await w.client.get("/admin/admin-audit")).text)
+    assert f"{actor} {action}" in page

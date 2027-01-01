@@ -40,7 +40,7 @@ from backend.app.core.telemetry.registry import get_registry
 from backend.app.dashboard import guide
 from backend.app.dashboard.azure_auth import azure_router
 from backend.app.dashboard.sso import enabled_providers, sso_router
-from backend.app.core.group_assignment import AssignmentError
+from backend.app.core.group_assignment import AssignmentError, choice_returns
 from backend.app.core.quota_budget import (
     budget_source,
     effective_token_budget,
@@ -4386,14 +4386,6 @@ async def admin_user_detail(
     inherited_rpm, _ = aggregate_rpm(stats["user"], None, rpm_settings)
     person = stats["user"]
     assignment = await group_assignment.load(db)
-    # The choices the rules leave; people who do not sign in with Entra are
-    # not under them.
-    group_mode = assignment.mode if person.azure_oid else "mindrouter"
-    chosen = next((g for g in groups if g.id == person.pinned_group_id), None)
-    if group_mode == "mindrouter" or (person.group and person.group.has_admin_read):
-        group_shown = str(person.group_id)
-    else:
-        group_shown = str(chosen.id) if chosen and group_mode == "both" else "rules"
 
     masq = await _admin_masquerade_context(request, admin_user, db)
     return templates.TemplateResponse(
@@ -4403,11 +4395,8 @@ async def admin_user_detail(
             "user": admin_user,
             **masq,
             "detail_user": stats["user"],
-            "group_mode": group_mode,
-            "group_shown": group_shown,
+            **_group_field(person, groups, assignment),
             "group_names": {g.name: g.display_name for g in groups},
-            # Chosen by an administrator, then set aside by "Entra rules only".
-            "earlier_choice": chosen if chosen and chosen.id != person.group_id else None,
             "group_rules_exist": bool(assignment.rules),
             "fitting_rules": [r for r in assignment.rules if r.key in (person.directory_matches or ())],
             "stats": stats,
@@ -4429,27 +4418,70 @@ async def admin_user_detail(
     )
 
 
-async def _apply_group_choice(db: AsyncSession, target, sent: str, shown: Optional[str]) -> Optional[int]:
-    """What the group field of the user page means: a group's id, or "rules".
+def _group_field(person, groups, assignment) -> dict:
+    """What the group field of the user page offers and shows.
 
-    Returns the id of a group the administrator chose, or None when nothing
-    was chosen. The form always sends the field, so only a difference from
-    what the page showed is a choice; saving a name is none. Checks before it
-    changes anything, since a redirect after an error still commits what was
-    changed.
+    Besides the groups there can be "rules" (the rules decide), "forget" (the
+    same, and an earlier choice is dropped) and "waiting" (an earlier choice
+    comes back at the next sign-in).
     """
+    mode = group_assignment.mode_for(assignment, person)
+    privileged = bool(person.group and person.group.has_admin_read)
+    chosen = next((g for g in groups if g.id == person.pinned_group_id and not g.has_admin_read), None)
+    returns = bool(person.group) and choice_returns(person.group, chosen, person.group_set_by)
+    now = person.group.display_name if person.group else "none"
+    extra = []
+    if mode == "entra":
+        extra.append(("rules", f"Entra decides (now: {now})"))
+        if chosen and not privileged:
+            extra.append(("forget", f"Entra decides; forget the earlier choice of {chosen.display_name}"))
+    else:
+        if returns:
+            extra.append(("waiting", f"{now} now, {chosen.display_name} from the next sign-in"))
+        if mode == "both":
+            extra.append(("rules", f"Let the rules decide (now: {now})"))
+        elif assignment.rules and person.azure_oid and chosen and not privileged:
+            extra.append(("rules", "No fixed choice: the Entra rules may decide once they are switched on"))
+    if privileged or mode == "mindrouter":
+        shown = "waiting" if returns else str(person.group_id)
+    elif mode == "entra":
+        shown = "rules"
+    else:
+        shown = "waiting" if returns else str(person.group_id) if chosen else "rules"
+    return {
+        "group_mode": mode, "group_extra": extra, "group_shown": shown,
+        "group_choice": chosen, "group_choice_returns": returns,
+        # Do the rules decide about this person at the next sign-in?
+        "rules_count": not privileged and (mode == "entra" or (mode == "both" and chosen is None)),
+    }
+
+
+async def _apply_group_choice(db: AsyncSession, target, sent: str, shown: Optional[str]) -> tuple[Optional[int], bool]:
+    """What the group field of the user page means: a group's id, or a word
+    from :func:`_group_field`.
+
+    Returns the group id to save (None = leave the group alone) and whether it
+    is an administrator's choice. The form always sends the field, so only a
+    difference from what the page showed is a choice; saving a name is none.
+    Checks before it changes anything, since a redirect after an error still
+    commits what was changed.
+    """
+    assignment = await group_assignment.load(db)
     if sent == (shown or str(target.group_id)):
-        return None
-    if sent == "rules":
+        # While MindRouter decides, saving the page settles an account an app
+        # created: the job title no longer changes the group.
+        settles = group_assignment.mode_for(assignment, target) == "mindrouter"
+        return (target.group_id if settles else None), False
+    if sent in ("rules", "forget"):
         await group_assignment.release(db, target)
-        return None
+        return None, False
     group = await crud.get_group_by_id(db, int(sent)) if sent.isdigit() else None
     if group is None:
         raise ValueError("Selected group not found")
-    problem = group_assignment.manual_choice_problem(await group_assignment.load(db), target, group)
+    problem = group_assignment.manual_choice_problem(assignment, target, group)
     if problem:
         raise AssignmentError(problem)
-    return group.id
+    return group.id, True
 
 
 @dashboard_router.post("/admin/users/{user_id}/edit")
@@ -4485,17 +4517,19 @@ async def edit_user(
         # before anything is changed: a redirect still commits what was.
         rpm_override = parse_rpm_field(rpm_limit_override)
         token_override = parse_budget_override(token_budget_override)
+        weight = int(weight_override) if weight_override and weight_override.strip() else None
         target = await crud.get_user_by_id(db, user_id)
         if not target:
             return RedirectResponse(url="/admin/users?error=User+not+found", status_code=302)
+        await group_assignment.lock(db, target)
         previous_group_id = target.group_id
-        chosen_group_id = await _apply_group_choice(db, target, str(group_id), group_was)
+        new_group_id, chosen = await _apply_group_choice(db, target, str(group_id), group_was)
 
         # Update user fields
         await crud.update_user(
             db, user_id,
-            group_id=chosen_group_id,
-            pin_group=True,
+            group_id=new_group_id,
+            pin_group=chosen,
             full_name=full_name if full_name else None,
             college=college if college else None,
             department=department if department else None,
@@ -4508,7 +4542,7 @@ async def edit_user(
         previous_rpm = quota.rpm_limit_override if quota else None
         if quota:
             quota.rpm_limit_override = rpm_override
-            quota.weight_override = int(weight_override) if weight_override and weight_override.strip() else None
+            quota.weight_override = weight
             # Blank inherits the group budget (NULL), 0 is unlimited, else the
             # budget in tokens. Validated loudly: a bad value redirects with
             # the message rather than saving something else.

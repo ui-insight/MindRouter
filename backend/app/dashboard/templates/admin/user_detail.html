@@ -75,14 +75,14 @@
                                         {% if detail_user.directory_checked_at %}
                                         Entra was last asked on {{ detail_user.directory_checked_at|localtime }};
                                         {% if fitting_rules %}fitting rules, in order:
-                                        {% for r in fitting_rules %}{{ r.label or r.value }} &rarr; {{ group_names.get(r.group, r.group) }}{% if not loop.last %}, {% endif %}{% endfor %}. The first one counts.
+                                        {% for r in fitting_rules %}{{ r.label or r.value }} &rarr; {{ group_names.get(r.group, r.group) }}{% if not loop.last %}, {% endif %}{% endfor %}.{% if rules_count %} The first one counts.{% endif %}
                                         {% else %}no rule fits.{% endif %}
                                         {% else %}Entra has not been asked about this person yet.{% endif %}
                                     </small>
                                     {% endif %}
-                                    {% if earlier_choice %}
+                                    {% if group_choice_returns %}
                                     <small class="text-muted d-block">
-                                        An administrator chose {{ earlier_choice.display_name }} earlier.
+                                        An administrator chose {{ group_choice.display_name }} earlier.
                                         {% if group_mode == 'entra' %}That does not count while only Entra rules decide.{% else %}It comes back at the next sign-in.{% endif %}
                                     </small>
                                     {% endif %}
@@ -124,9 +124,9 @@
                                         <label for="group_id" class="form-label">Group</label>
                                         <input type="hidden" name="group_was" value="{{ group_shown }}">
                                         <select class="form-select" id="group_id" name="group_id" {% if group_mode != 'mindrouter' %}aria-describedby="group_id_help"{% endif %}>
-                                            {% if group_mode != 'mindrouter' %}
-                                            <option value="rules" {% if group_shown == 'rules' %}selected{% endif %}>{{ 'Entra decides' if group_mode == 'entra' else 'Let the rules decide' }} (now: {{ detail_user.group.display_name if detail_user.group else 'none' }})</option>
-                                            {% endif %}
+                                            {% for value, text in group_extra %}
+                                            <option value="{{ value }}" {% if group_shown == value %}selected{% endif %}>{{ text }}</option>
+                                            {% endfor %}
                                             {% for g in groups %}
                                             {% if group_mode != 'entra' or g.has_admin_read %}
                                             <option value="{{ g.id }}" {% if group_shown == g.id|string %}selected{% endif %}>{{ 'Always: ' if group_mode == 'both' }}{{ g.display_name }}</option>

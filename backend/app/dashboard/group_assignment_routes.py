@@ -67,10 +67,10 @@ async def group_rules_page(
     rows = await group_assignment.preview(db, assignment) if assignment.rules else {}
     show = show if show in rows else None
     moving = [r for r in rows[show] if r.moves] if show else []
-    people = [r.user for r in rows.get("mindrouter", [])]
+    people = rows.get("entra", [])
     groups = await group_assignment.groups_by_name(db)
-    default_name = get_settings().azure_ad_default_group
-    unknown = sum(r.then is None for r in rows.get("entra", []))
+    default_group = group_assignment.default_group(groups)
+    ordinary = {g.id for g in groups.values() if not g.has_admin_read}
     return templates.TemplateResponse(
         request, "admin/group_rules.html",
         {
@@ -79,18 +79,19 @@ async def group_rules_page(
             **await _admin_masquerade_context(request, user, db),
             "assignment": assignment,
             "groups": groups,
-            "ordinary_groups": [g for g in groups.values() if not g.has_admin_read],
-            "default_name": default_name,
-            "default_group": groups.get(default_name),
+            "ordinary_groups": [g for g in groups.values() if g.id in ordinary],
+            "default_name": get_settings().azure_ad_default_group,
+            "default_group": default_group,
             "entra_problem": group_assignment.current_entra_problem(),
-            "lookup_failure": await group_assignment.lookup_status(db),
+            "lookup_failure": await group_assignment.lookup_status(db) if assignment.asks_entra else None,
             "fitted": await group_assignment.people_per_rule(db),
             "counts": {mode: group_assignment.preview_counts(r) for mode, r in rows.items()},
             "people": {
                 "all": len(people),
-                "checked": len(people) - unknown,
-                "app_only": sum(p.last_direct_login_at is None for p in people),
-                "chosen": sum(p.pinned_group_id is not None for p in people),
+                "checked": sum(r.answered for r in people),
+                "app_only": sum(r.user.last_direct_login_at is None for r in people),
+                # Whose choice would be set aside: not administrators and auditors.
+                "chosen": sum(r.user.pinned_group_id in ordinary and not (r.now and r.now.has_admin_read) for r in people),
             },
             "show": show,
             "moving": moving[:MAX_LISTED],
@@ -163,14 +164,18 @@ async def change_rule(
     admin, bounce = await _require_dashboard_admin(request, db)
     if bounce:
         return bounce
-    current = (await group_assignment.load(db)).rules
+    assignment = await group_assignment.load(db)
+    current = assignment.rules
     at = next((i for i, r in enumerate(current) if r.key == key), None)
     if at is None:
         return _back("error", "This rule does not exist any more.")
     rules = [r.as_dict() for r in current]
     if action == "delete":
         del rules[at]
-        done = "Rule deleted. The people it placed are decided again at their next sign-in."
+        done = "Rule deleted. " + (
+            "The people it placed keep their group." if assignment.mode == "mindrouter"
+            else "The people it placed are decided again at their next sign-in."
+        )
     elif action in ("up", "down"):
         to = at + (1 if action == "down" else -1)
         if not 0 <= to < len(rules):

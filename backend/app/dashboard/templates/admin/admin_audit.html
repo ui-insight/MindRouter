@@ -81,9 +81,14 @@
                                 {% elif entry.user_id %}
                                 {# Actor deleted; the row is retained by policy. #}
                                 <span class="text-muted">ID {{ entry.user_id }}</span>
-                                {% else %}
+                                {% elif entry.action == 'user.group_at_sign_in' %}
+                                {# No person acted: the sign-in decided, see core/group_assignment.py. #}
+                                <span class="text-muted"><i class="bi bi-diagram-3"></i> sign-in</span>
+                                {% elif entry.action.startswith('apps.') %}
                                 {# No person acted: a registered app did. #}
                                 <span class="text-muted"><i class="bi bi-app-indicator"></i> application</span>
+                                {% else %}
+                                <span class="text-muted">not recorded</span>
                                 {% endif %}
                             </td>
                             <td><span class="badge bg-primary">{{ entry.action }}</span></td>

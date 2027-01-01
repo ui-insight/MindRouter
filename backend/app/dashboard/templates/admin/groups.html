@@ -123,7 +123,7 @@
                             {# Browsers suppress hover events on disabled controls, so the
                                explanation must live on an enabled wrapper, not the button. #}
                             <span class="d-inline-block" tabindex="0"
-                                  title="{% if user_count %}Cannot delete a group that still has members — reassign each member to another group first, then delete. Click the member count above to list them.{% else %}Cannot delete a group that Entra rules point to — delete those rules first.{% endif %}">
+                                  title="{% if user_count %}Cannot delete a group that still has members — {% if assignment.mode == 'entra' %}those who sign in with Entra leave it at their next sign-in, if no rule gives it to them. To move them now, let “Entra rules, with exceptions” decide for that time.{% else %}reassign each member to another group first, then delete.{% endif %} Click the member count above to list them.{% else %}Cannot delete a group that Entra rules point to — delete those rules first.{% endif %}">
                                 <button class="btn btn-sm btn-outline-danger" disabled style="pointer-events: none;">
                                     <i class="bi bi-trash"></i> Delete
                                 </button>

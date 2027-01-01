@@ -172,6 +172,11 @@ async def update_group(db: AsyncSession, group_id: int, **kwargs) -> Optional[Gr
         from backend.app.services.group_assignment import check_group_may_get_rights
 
         await check_group_may_get_rights(db, group)
+        # Chosen for people when it was an ordinary group, and they are not in
+        # it now: such a choice must not come back as one of these rights.
+        await db.execute(
+            update(User).where(User.pinned_group_id == group_id, User.group_id != group_id).values(pinned_group_id=None)
+        )
     for key, value in kwargs.items():
         if hasattr(group, key):
             setattr(group, key, value)
@@ -3850,7 +3855,8 @@ async def update_user(db: AsyncSession, user_id: int, pin_group: bool = False, *
     remembered as one, and neither the directory's jobTitle nor an Entra rule
     overrides it at the next sign-in (core/group_assignment.py). The group the
     person is in already is no such choice, because a form sends it along
-    whatever else was edited, unless ``pin_group`` says that it is meant.
+    whatever else was edited, unless ``pin_group`` says that it is meant. It
+    only settles an account an app created, as it always did.
     """
     from backend.app.services.group_assignment import choose
 
@@ -3866,6 +3872,8 @@ async def update_user(db: AsyncSession, user_id: int, pin_group: bool = False, *
             setattr(user, key, value)
     if group_id is not None and (pin_group or group_id != user.group_id):
         choose(user, group_id)
+    elif group_id is not None:
+        user.group_classified = True
     await db.flush()
     return user
 

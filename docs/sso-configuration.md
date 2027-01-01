@@ -126,7 +126,9 @@ with the highest limits at the top.
 
 Administrator and auditor rights are never given or taken away by a rule. A rule
 cannot point to such a group, a group with rules cannot get these rights, and
-nobody is moved out of one.
+nobody is moved out of one. A group into which a rule has put people cannot get
+them either, also after the rule is deleted. Use separate groups for
+administrators and auditors.
 
 > **Use only Entra groups whose members are controlled by administrators.**
 > Whoever can join the group, or owns it, can give out the limits of the
@@ -147,13 +149,18 @@ nobody is moved out of one.
 **When does a change in Entra arrive?** At the person's next sign-in to the
 MindRouter website; a session lasts up to 7 days. Until then the person keeps the
 present group, and API keys keep working with its limits. Someone who only uses
-API keys or a [registered application](registered-apps.md) is not asked about. To
-take access away at once, deactivate the account under **Admin → Users**.
+API keys, a [registered application](registered-apps.md) or a local MindRouter
+password is not asked about. To take access away at once, deactivate the account
+under **Admin → Users**.
 
 **When Entra does not answer** within 5 seconds, or only in part, the person is
 signed in as usual and keeps the present group; a new person gets the group
 MindRouter would give, or the default group under *Entra rules only*. The page
-then shows how many sign-ins were affected and why.
+then shows how many sign-ins were affected and why. If Entra refuses the ID in
+one rule, because it was mistyped or the group was deleted, the other rules go on
+working and that rule counts for each person as it did the last time. So nobody
+loses a group over it, and nobody new gets one, until you correct or delete the
+rule.
 
 Each move is in the admin audit log (`user.group_at_sign_in`) with the rule that
 decided it, and each change of the setting too (`group_assignment.update`).
@@ -161,7 +168,8 @@ MindRouter stores only which of its rules fit a person. It does not read or stor
 a person's other Entra groups.
 
 The rules need a registration for one organization: `AZURE_AD_TENANT_ID` must be
-your tenant, not `common`, `organizations` or `consumers`. They apply only to
+your tenant, not `common`, `organizations` or `consumers`. With one of those,
+Entra is not asked and nobody is moved. The rules apply only to
 people who sign in with Entra, not to local accounts or other providers.
 
 **Admin API:**
@@ -177,7 +185,7 @@ curl -X PUT https://<your-mindrouter-host>/api/admin/group-assignment \
         {"kind": "group", "value": "1a2b3c4d-0000-0000-0000-000000000000", "group": "faculty", "label": "AI Faculty"},
         {"kind": "role", "value": "ai.staff", "group": "staff"}]}'
 
-# What would each choice do, and who would move?
+# What would each choice do, and who would move? ("group_then": null = by the job title, which is not stored)
 curl "https://<your-mindrouter-host>/api/admin/group-assignment/preview?decided_by=both" -H "Authorization: Bearer $ADMIN_KEY"
 
 # Switch: "mindrouter", "both" or "entra"
@@ -188,7 +196,10 @@ curl -X PUT https://<your-mindrouter-host>/api/admin/group-assignment \
 Send the `revision` you read along with a change, and it is refused with 409 if
 somebody else changed the setting since. For one person, `PATCH
 /api/admin/users/{id}` with `group_id` chooses a group, and with
-`"pinned_group_id": null` gives the decision back to the rules.
+`"pinned_group_id": null` gives the decision back to the rules. Under *Entra rules
+only* such a choice is refused with 409, except for administrator and auditor
+groups and while Entra cannot be asked. To empty a group by hand, switch to *Entra
+rules, with exceptions* for that time.
 
 ---
 

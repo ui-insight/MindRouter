@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Collection, Mapping, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -39,6 +39,7 @@ logger = get_logger(__name__)
 
 # What became of the last questions to Entra; absent while all is well.
 STATUS_KEY = "groups.entra_lookup"
+MAX_STORED = 60_000  # app_config.value is a TEXT column of 65,535 bytes
 
 
 def _now() -> datetime:
@@ -58,6 +59,11 @@ def _parsed(value: Optional[str]) -> Any:
 
 async def groups_by_name(db: AsyncSession) -> dict[str, Group]:
     return {g.name: g for g in await crud.get_all_groups(db)}
+
+
+def default_group(groups: Mapping[str, Group]) -> Optional[Group]:
+    """The group of Entra accounts for which nothing else decides."""
+    return rules.named(groups, get_settings().azure_ad_default_group)
 
 
 def current_entra_problem() -> Optional[str]:
@@ -117,7 +123,13 @@ async def _save(db: AsyncSession, new: Mapping[str, Any], actor_id: Optional[int
     updated = rules.build(
         new, previous, await groups_by_name(db), get_settings().azure_ad_default_group, current_entra_problem()
     )
+    if len(json.dumps(updated.as_dict())) > MAX_STORED:
+        raise rules.AssignmentError("The rules are too long to be stored. Use shorter names.")
     await crud.set_config(db, rules.CONFIG_KEY, updated.as_dict(), description=rules.CONFIG_DESCRIPTION)
+    if await lookup_status(db) is not None:
+        # It may be about a rule that is gone, or Entra is not asked any more.
+        # If the trouble is still there, the next sign-in notes it again.
+        await crud.set_config(db, STATUS_KEY, None)
     await crud.log_admin_action(
         db, user_id=actor_id, action="group_assignment.update", entity_type="config", entity_id=rules.CONFIG_KEY,
         before_value=previous.as_dict(), after_value=updated.as_dict(), ip_address=ip_address,
@@ -129,8 +141,13 @@ async def _save(db: AsyncSession, new: Mapping[str, Any], actor_id: Optional[int
 
 
 async def check_group_may_go(db: AsyncSession, group: Group) -> None:
-    """Refuse to delete a group that rules point to."""
-    count = len((await load(db)).rules_for(group.name))
+    """Refuse to delete a group that rules, or everybody without a fitting
+    rule, would be put into."""
+    assignment = await load(db)
+    default = default_group(await groups_by_name(db)) if assignment.mode == rules.ENTRA else None
+    if default is not None and default.id == group.id:
+        raise rules.AssignmentError("Cannot delete this group: everybody who fits no Entra rule is put into it.")
+    count = len(assignment.rules_for(group.name))
     if count:
         raise rules.AssignmentError(
             f"Cannot delete this group: {count} Entra rule{'s point' if count != 1 else ' points'} to it. "
@@ -144,15 +161,35 @@ async def check_group_may_get_rights(db: AsyncSession, group: Group) -> None:
     assignment = await load(db)
     if assignment.rules_for(group.name):
         raise rules.AssignmentError(
-            "Entra rules fill this group. Remove the rules before you give it administrator or auditor rights."
+            "Entra rules fill this group, so it cannot get administrator or auditor rights. Use another group for that."
         )
-    if assignment.mode == rules.ENTRA and group.name == get_settings().azure_ad_default_group:
+    placed = (await db.execute(
+        select(func.count(User.id)).where(
+            User.group_id == group.id, User.group_set_by == rules.SET_BY_RULE, User.deleted_at.is_(None))
+    )).scalar_one()
+    if placed:
+        raise rules.AssignmentError(
+            f"An Entra rule put {placed} {'person' if placed == 1 else 'people'} into this group, who would all get "
+            "these rights and keep them. Use another group for administrators and auditors."
+        )
+    default = default_group(await groups_by_name(db)) if assignment.mode == rules.ENTRA else None
+    if default is not None and default.id == group.id:
         raise rules.AssignmentError(
             "Everybody who fits no Entra rule is put into this group, so it cannot get administrator or auditor rights."
         )
 
 
 # --- one person ----------------------------------------------------------------------
+
+
+async def lock(db: AsyncSession, user: User) -> None:
+    """Lock the person's row and read it again, before the group is decided or
+    chosen. Otherwise a sign-in and an administrator at the same moment could
+    each write half of it. Call it before anything is changed: the commit ends
+    the transaction that looked the person up, since newer MariaDB refuses to
+    lock a row that changed after the transaction began (error 1020)."""
+    await db.commit()
+    await db.refresh(user, with_for_update=True)
 
 
 def mark(user: User, group_id: int, set_by: str) -> None:
@@ -175,7 +212,7 @@ async def release(db: AsyncSession, user: User) -> None:
     no rule would ever take them away."""
     current = await crud.get_group_by_id(db, user.group_id)
     if current is not None and current.has_admin_read:
-        default = await crud.get_group_by_name(db, get_settings().azure_ad_default_group)
+        default = default_group(await groups_by_name(db))
         if default is None or default.has_admin_read:
             raise rules.AssignmentError("There is no ordinary default group to move this person to. Choose a group instead.")
         mark(user, default.id, rules.SET_BY_DEFAULT)
@@ -185,9 +222,18 @@ async def release(db: AsyncSession, user: User) -> None:
     user.pinned_group_id = None
 
 
+def mode_for(assignment: Assignment, user: User) -> str:
+    """Who decides about this person at present. People who do not sign in
+    with Entra are not under the rules. And while Entra cannot be asked (its
+    settings were removed, say), somebody must still be able to move people."""
+    if not user.azure_oid or (assignment.mode == rules.ENTRA and current_entra_problem()):
+        return rules.MINDROUTER
+    return assignment.mode
+
+
 def manual_choice_problem(assignment: Assignment, user: User, group: Group) -> Optional[str]:
     """Why an administrator cannot put this person into this group, or None."""
-    if assignment.mode == rules.ENTRA and user.azure_oid and not group.has_admin_read:
+    if mode_for(assignment, user) == rules.ENTRA and not group.has_admin_read:
         return (
             "Entra decides this person's group. Here you can only make someone an administrator or auditor. "
             "For another group, change the person's groups in Entra, or the rules."
@@ -213,8 +259,8 @@ async def decide_for(
     rule gives this person; without that group, the default group is used.
     """
     groups = groups if groups is not None else await groups_by_name(db)
-    default = groups.get(get_settings().azure_ad_default_group)
-    fallback = groups.get(own_group) if own_group else None
+    default = default_group(groups)
+    fallback = rules.named(groups, own_group)
     if fallback is None:
         # An existing person is not moved for want of the right group.
         fallback = default if user is None or not may_settle else None
@@ -259,6 +305,16 @@ async def apply(db: AsyncSession, user: User, decision: Decision) -> bool:
     return moved
 
 
+def with_refused(user: User, matches: Optional[Collection[str]], refused: Collection[str]) -> Optional[set[str]]:
+    """The rules that fit, when Entra refused the group id of some of them.
+
+    Such a rule (a typing mistake, a deleted group) counts for this person as
+    it did the last time. So nobody loses a group because of it, nobody new
+    gets one, and the other rules go on working.
+    """
+    return None if matches is None else {*matches, *(set(refused) & set(user.directory_matches or ()))}
+
+
 def remember_answer(user: User, matches: Optional[Collection[str]]) -> None:
     """Keep which rules fitted, for the preview. An unknown answer keeps the last one."""
     if matches is not None:
@@ -274,7 +330,8 @@ class PreviewRow:
     user: User
     now: Optional[Group]
     then: Optional[Group]   # None = not known yet
-    reason: str
+    reason: str             # "own_rule": by the job title, which is not stored; `then` is the default group
+    answered: bool = False  # Entra was asked about this person and every rule there is now
 
     @property
     def moves(self) -> bool:
@@ -304,9 +361,15 @@ async def preview(db: AsyncSession, assignment: Assignment) -> dict[str, list[Pr
         rows = []
         for user in people:
             now = by_id.get(user.group_id)
-            decision = await decide_for(db, assignment, user, _answer_of(assignment, user), groups=groups, mode=mode)
-            then = None if decision.reason == "unknown" else decision.group or now
-            rows.append(PreviewRow(user, now, then, decision.reason))
+            answer = _answer_of(assignment, user)
+            decision = await decide_for(db, assignment, user, answer, groups=groups, mode=mode)
+            reason = decision.reason
+            if reason == "keep" and not user.group_classified:
+                # An app created the account. The job title decides at the
+                # first sign-in here, and it is not stored.
+                reason = "unknown"
+            then = None if reason == "unknown" else decision.group or now
+            rows.append(PreviewRow(user, now, then, reason, answer is not None))
         result[mode] = rows
     return result
 
