@@ -415,9 +415,9 @@ Build and deploy the sidecar directly from GitHub on each GPU server. Build the 
 ```bash
 # Build a release tag directly from GitHub (no clone needed). The context is
 # <repository>#<tag or branch>:<directory>.
-docker build -t mindrouter-sidecar:v2.9.124 \
+docker build -t mindrouter-sidecar:v2.10.0 \
   -f Dockerfile.sidecar \
-  https://github.com/ui-insight/MindRouter.git#v2.9.124:sidecar
+  https://github.com/ui-insight/MindRouter.git#v2.10.0:sidecar
 
 # Run bound to localhost only (nginx will proxy external traffic)
 docker run -d --name gpu-sidecar \
@@ -425,7 +425,7 @@ docker run -d --name gpu-sidecar \
   -p 127.0.0.1:18007:8007 \
   --env-file /etc/mindrouter/sidecar.env \
   --restart unless-stopped \
-  mindrouter-sidecar:v2.9.124
+  mindrouter-sidecar:v2.10.0
 ```
 
 To upgrade an existing sidecar, build the new tag the same way, then replace the container:
@@ -684,7 +684,7 @@ git rev-parse HEAD > ../mindrouter-rollback-commit
 
 # 2. Get the new code (a release tag, or the main branch)
 git fetch origin
-git checkout v2.9.124          # or: git checkout main && git pull --ff-only
+git checkout v2.10.0          # or: git checkout main && git pull --ff-only
 
 # 3. Build the new image (the running app is not touched), and check the
 #    configuration against it: a new release may check more

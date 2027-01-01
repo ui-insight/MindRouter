@@ -97,10 +97,10 @@ A rule needs the *Object ID* of an Entra group. If a person fits several rules, 
 ## The menu of a running install
 
 ```
-MindRouter 2.9.154 is installed here: https://mindrouter.your-site.edu
-Looking for a newer release... 2.9.160
+MindRouter 2.10.0 is installed here: https://mindrouter.your-site.edu
+Looking for a newer release... 2.10.1
 
-  1  Upgrade to 2.9.160 (both databases are backed up first; MindRouter is away
+  1  Upgrade to 2.10.1 (both databases are backed up first; MindRouter is away
      for a few minutes)
   2  Sign-in and groups (now: local accounts only)
   3  Hostname, certificate or LibreOffice
@@ -147,7 +147,7 @@ Choose 1 in the menu, or:
 
 ```bash
 ./install.sh --non-interactive   # to the newest release tag (vX.Y.Z) newer than this one
-./install.sh --ref v2.9.130      # to a chosen release, branch or commit
+./install.sh --ref v2.10.0       # to a chosen release, branch or commit
 ```
 
 An upgrade:
@@ -251,7 +251,7 @@ The file is read as text and never run, so `$(...)` is not expanded. A `#` after
 `--json` prints one JSON object on standard output when it finishes (progress goes to standard error):
 
 ```json
-{"status": "ok", "mode": "install", "version": "2.9.154", "url": "https://mindrouter.your-site.edu",
+{"status": "ok", "mode": "install", "version": "2.10.0", "url": "https://mindrouter.your-site.edu",
  "certificate": "provided", "libreoffice": true, "data_dir": "/srv/mindrouter",
  "sso": ["entra"], "groups": "both",
  "admin_api_key_file": "/opt/MindRouter/.admin_api_key", "admin_username": "admin",
