@@ -17,9 +17,11 @@ from backend.app.tests.unit.installer_host import (
     HOST,
     KNOWS_NAMES,
     OPENSSL,
+    VERSION,
     Host,
     make_cert,
     mode,
+    next_version,
     openssl,
     shell,
 )
@@ -46,13 +48,20 @@ def _untouched(tmp_path_factory):
 @pytest.fixture
 def untouched(_untouched):
     """A shared host for tests that end before anything is installed."""
+    _untouched.load()
+    _untouched.state["microsoft"] = ["ok"]
+    _untouched.save()
     yield _untouched
     assert not (_untouched.repo / ".env").exists() and not (_untouched.repo / ".install-state").exists()
     assert not (_untouched.repo / ".env.tmp").exists() and not (_untouched.repo / "nginx/ssl").exists()
 
 
-def _first(dialog, data, *, hostname="", certificate="", password="", libreoffice=""):
-    """The questions of a first install; Enter where nothing is given."""
+PROVIDER = "Which one? (1-4, Enter = none for now): "
+
+
+def _first(dialog, data, *, hostname="", certificate="", password="", libreoffice="", provider="", then=()):
+    """The questions of a first install; Enter where nothing is given. What follows
+    the choice of a provider comes in "then": questions and answers."""
     dialog.answer(f"Public hostname [{HOST}]: ", hostname)
     dialog.answer("Certificate file (Enter = make one for testing): ", certificate)
     dialog.answer("Data directory [/srv/mindrouter]: ", str(data))
@@ -60,6 +69,9 @@ def _first(dialog, data, *, hostname="", certificate="", password="", libreoffic
     if password:
         dialog.answer("The same password again: ", password)
     dialog.answer("Include LibreOffice? (yes/no) [yes]: ", libreoffice)
+    dialog.answer(PROVIDER, provider)
+    for question, text in then:
+        dialog.answer(question, text)
     dialog.expect("Please check. Nothing has been changed yet.")
 
 
@@ -74,7 +86,7 @@ def test_enter_everywhere_installs(host):
     _first(dialog, host.data)
     for line in (f"1  Address         https://{HOST}", "2  Certificate     made by the installer, for testing",
                  f"3  Data            {host.data}", "4  Administrator   admin; the password is made now and shown at the end",
-                 "5  LibreOffice     yes"):
+                 "5  LibreOffice     yes", '6  Sign-in         "admin" with the password'):
         dialog.expect(line)
     dialog.answer(GO)
     assert dialog.end() == 0, dialog.out
@@ -82,6 +94,10 @@ def test_enter_everywhere_installs(host):
     assert host.state["admin_password"] in dialog.out and len(host.state["admin_password"]) == 20
     assert host.env_values()["INSTALL_LIBREOFFICE"] == "true"
     assert host.state_values()["CERTIFICATE"] == "self-signed"
+    assert dialog.out.count("\r\nWhat you do next:\r\n") == 1
+    for step in (f"1  Sign in as admin: https://{HOST}/login", f"Add your first model server: https://{HOST}/admin/backends",
+                 "For sign-in with your organization's accounts, start ./install.sh again and choose 2"):
+        dialog.expect(step)
 
 
 def test_the_host_is_checked_before_anything_is_asked(untouched):
@@ -112,6 +128,9 @@ def test_a_wrong_entry_is_explained_and_asked_again(untouched):
     dialog.answer("LibreOffice? (yes/no) [yes]: ", "maybe")
     dialog.expect("Please type yes or no.")
     dialog.answer("LibreOffice? (yes/no) [yes]: ", "n")
+    dialog.answer(PROVIDER, "5")
+    dialog.expect("Please type a number from 1 to 4.")
+    dialog.answer(PROVIDER)
     dialog.expect(f"1  Address         https://{HOST}\r\n")
     dialog.expect("admin, with your password")
     dialog.expect("5  LibreOffice     no")
@@ -125,8 +144,8 @@ def test_a_number_changes_one_line_of_the_summary(host):
     cert, key = make_cert(host, "other", cn=OTHER)
     dialog = host.dialog()
     _first(dialog, host.data)
-    dialog.answer(GO, "6")
-    dialog.expect("yes, no or a number from 1 to 5")
+    dialog.answer(GO, "7")
+    dialog.expect("yes, no or a number from 1 to 6")
     dialog.answer(GO, "3")
     dialog.answer(f"Data directory [{host.data}]: ", str(host.tmp / "elsewhere"))
     dialog.expect(f"3  Data            {host.tmp}/elsewhere")
@@ -164,7 +183,7 @@ def test_the_summary_says_that_sudo_may_ask_again(untouched):
 
 
 def test_answers_given_up_front_are_not_asked(untouched):
-    untouched.write_answers(MR_INSTALL_DATA_DIR=None, MR_INSTALL_TLS_CERT="",
+    untouched.write_answers(MR_INSTALL_DATA_DIR=None, MR_INSTALL_TLS_CERT="", MR_INSTALL_SSO="none",
                             MR_INSTALL_ADMIN_PASSWORD="correct horse battery")
     dialog = untouched.dialog("--answers", str(untouched.answers))
     dialog.answer("Data directory [/srv/mindrouter]: ", str(untouched.data))
@@ -173,14 +192,14 @@ def test_answers_given_up_front_are_not_asked(untouched):
     dialog.expect(f"https://{OTHER}")
     dialog.answer(GO, "no")
     assert dialog.end() == 4
-    for question in ("Certificate file", "Password (", "LibreOffice?"):
+    for question in ("Certificate file", "Password (", "LibreOffice?", "Which one?"):
         assert question not in dialog.out
 
 
 def test_nothing_is_asked_when_every_answer_was_given(host):
     host.state["fail"] = {"build": 1}
     host.save()
-    host.write_answers(MR_INSTALL_TLS_CERT="", MR_INSTALL_ADMIN_PASSWORD="correct horse battery")
+    host.write_answers(MR_INSTALL_TLS_CERT="", MR_INSTALL_ADMIN_PASSWORD="correct horse battery", MR_INSTALL_SSO="none")
     dialog = host.dialog("--answers", str(host.answers))
     assert dialog.end() == 1 and "Building the app image" in dialog.out
     assert "Install now?" not in dialog.out
@@ -242,6 +261,7 @@ def test_keys_pressed_too_early_answer_nothing(untouched):
     dialog.answer("at the end): ", "correct horse battery\nno\nno")  # pasted with more behind it
     dialog.answer("The same password again: ", "correct horse battery")
     dialog.answer("LibreOffice? (yes/no) [yes]: ")
+    dialog.answer(PROVIDER)
     dialog.expect(f"https://{HOST}")
     dialog.expect("admin, with your password")
     dialog.expect(GO)
@@ -256,7 +276,7 @@ def test_a_key_with_a_passphrase_is_refused_with_the_way_out(untouched):
     cert, key = make_cert(untouched, "locked")
     locked = untouched.tmp / "locked-with-passphrase.key"
     openssl("pkey", "-in", key, "-aes256", "-passout", "pass:secret", "-out", locked)
-    untouched.write_answers()
+    untouched.write_answers(MR_INSTALL_SSO="none")
     dialog = untouched.dialog("--answers", str(untouched.answers))
     dialog.answer("Certificate file", "~/locked.crt")  # HOME is the folder of the test
     dialog.answer("Private key that belongs to it: ", str(locked))
@@ -287,7 +307,7 @@ def _pair(folder):
 
 def test_a_certificate_that_is_there_already_is_offered(host):
     pair = _put_pair(host, "theirs", issuer="a-real-authority")
-    host.write_answers(MR_INSTALL_ADMIN_PASSWORD="correct horse battery")
+    host.write_answers(MR_INSTALL_ADMIN_PASSWORD="correct horse battery", MR_INSTALL_SSO="none")
     dialog = host.dialog("--answers", str(host.answers))
     dialog.answer("Certificate file [nginx/ssl/fullchain.crt, already here]: ")
     dialog.expect("2  Certificate     nginx/ssl/fullchain.crt, already here")
@@ -307,6 +327,263 @@ def test_a_certificate_that_gets_replaced_is_kept_aside(host):
     assert _pair(saved) == old and f"is now in {saved}" in result.stdout
     assert _pair(host.repo / "nginx/ssl") != old
     assert mode(host.repo / "nginx/ssl/server.key") == 0o600 and mode(saved) == 0o700
+
+
+# --- sign-in and groups ------------------------------------------------------------------
+
+TENANT, CLIENT = "11111111-2222-3333-4444-555555555555", "aaaaaaaa-2222-3333-4444-555555555555"
+FACULTY, STAFF = "9f1c2d3e-0000-1111-2222-333344445555", "9f1c2d3e-0000-1111-2222-333344446666"
+SECRET = "q~8Q$HOME #not-a-comment_x"   # all that .env could get wrong
+LATER = " (Enter = I do not have it yet): "
+HIDDEN = " (hidden; Enter = I do not have it yet): "
+KEEP = " (hidden; Enter = keep the present one): "
+ASK_TENANT, ASK_CLIENT, ASK_SECRET = "Directory (tenant) ID", "Application (client) ID", 'Client secret, the "Value"'
+ENTRA = ((ASK_TENANT + LATER, TENANT), (ASK_CLIENT + LATER, CLIENT), (ASK_SECRET + HIDDEN, SECRET))
+EMAIL = "Your email address (Enter = nobody for now): "
+NOBODY = "Your own email address at your organization."
+WHO = "Who decides? (1-3) [1]: "
+ISSUER = "https://sign-in.other-site.edu"
+METADATA = "https://idp.other-site.edu/metadata"
+
+
+def _rule(number):
+    return f"Rule {number}: Object ID of the Entra group (Enter = no {'rules yet' if number == 1 else 'more rules'}): "
+
+
+RULES = ((WHO, "2"), (_rule(1), FACULTY), ("Which MindRouter group? (1-6): ", "3"),
+         (_rule(2), STAFF), ("Which MindRouter group? (1-6): ", "staff"), (_rule(3), ""))
+
+
+def test_entra_with_rules_from_the_first_question_to_the_end(host):
+    dialog = host.dialog()
+    _first(dialog, host.data, provider="1", then=(*ENTRA, (EMAIL, "Me@Our-Site.edu"), *RULES))
+    for line in ('6  Sign-in         Microsoft Entra, and "admin" with the password',
+                 '7  Your email      me@our-site.edu gets the account "admin"',
+                 "8  Groups          Entra rules, with exceptions",
+                 f"     rule 1        Entra group {FACULTY}: Faculty", f"     rule 2        Entra group {STAFF}: Staff"):
+        dialog.expect(line)
+    dialog.answer(GO)
+    assert dialog.end() == 0, dialog.out
+    host.load()
+    env = host.env_values()
+    assert (env["AZURE_AD_TENANT_ID"], env["AZURE_AD_CLIENT_ID"]) == (TENANT, CLIENT)
+    assert env["AZURE_AD_CLIENT_SECRET"] == f"'{SECRET}'"
+    assert host.state["groups"]["rules"] == [f"{FACULTY}=faculty", f"{STAFF}=staff"]
+    assert any("--email me@our-site.edu" in c for c in host.compose_calls())
+    dialog.expect("is running at")
+    for line in ("Groups:         Entra rules, with exceptions (2 rules)", "1  Make sure that this address is registered at Microsoft Entra",
+                 f"2  Try the sign-in, in a private window: https://{HOST}/login", "3  After some sign-ins, see whether the rules fit"):
+        dialog.expect(line)
+    assert "To be administrator yourself" not in dialog.out
+    everywhere = dialog.out + host.log_file.read_text() + host.state_file.read_text().replace(SECRET, "")
+    everywhere += "".join((host.repo / name).read_text() for name in (".install.log", ".install-state"))
+    assert "not-a-comment" not in everywhere
+
+
+def test_only_the_value_that_microsoft_refuses_is_asked_again(untouched):
+    untouched.state["microsoft"] = ["90002", "700016", "7000215", "7000222", "ok"]
+    untouched.save()
+    dialog = untouched.dialog()
+    for question, text in (("Public hostname [", ""), ("Certificate file", ""), ("Data directory", str(untouched.data)),
+                           ("at the end): ", ""), ("LibreOffice?", ""), (PROVIDER, "1")):
+        dialog.answer(question, text)
+    dialog.expect(f"       https://{HOST}/login/azure/authorized\r\n")
+    for text, said in (("common", "people from everywhere"), ("our-site.edu", "That is not an ID")):
+        dialog.answer(ASK_TENANT + LATER, text)
+        dialog.expect(said)
+    dialog.answer(ASK_TENANT + LATER, TENANT)
+    dialog.answer(ASK_CLIENT + LATER, TENANT)
+    dialog.expect("That is the directory (tenant) ID.")
+    dialog.answer(ASK_CLIENT + LATER, CLIENT)
+    dialog.expect(ASK_SECRET + HIDDEN)
+    assert not dialog.echo()  # off already when the prompt appears
+    dialog.type(CLIENT + "\n")
+    dialog.expect('That is the "Secret ID". Copy the column "Value" next to it.')
+    dialog.answer(ASK_SECRET + HIDDEN, f"  {SECRET} \r")
+    dialog.expect(f"ok  {len(SECRET)} characters")
+    start = len(dialog.out)
+    dialog.expect("(AADSTS90002)")
+    dialog.answer(ASK_TENANT + LATER, TENANT.upper())
+    dialog.expect("(AADSTS700016)")
+    dialog.answer(ASK_CLIENT + LATER, CLIENT)
+    dialog.expect('Copy the column "Value", not "Secret ID". (AADSTS7000215)')
+    dialog.answer(ASK_SECRET + HIDDEN, "another-one")
+    dialog.expect("(AADSTS7000222)")
+    dialog.answer(ASK_SECRET + HIDDEN, "the-right-one")
+    dialog.expect("Asking Microsoft... ok: the tenant, the app and the secret are right")
+    asked = re.findall(r"(Directory|Application|Client secret).*?: ", dialog.out[start:])
+    assert asked == ["Directory", "Application", "Client secret", "Client secret"]
+    dialog.answer(EMAIL)
+    dialog.answer(WHO, "2")
+    for text, said in ((CLIENT, "the application (client) ID"), ("Faculty", "That is not an ID")):
+        dialog.answer(_rule(1), text)
+        dialog.expect(said)
+    dialog.answer(_rule(1), FACULTY)
+    dialog.expect("These people get:  1 Students  2 Staff  3 Faculty  4 Researchers  5 Nerds  6 Other\r\n")
+    for text in ("", "7"):
+        dialog.answer("Which MindRouter group? (1-6): ", text)
+        dialog.expect("Please type a number from 1 to 6.")
+    dialog.answer("Which MindRouter group? (1-6): ", "1")
+    dialog.answer(_rule(2), FACULTY)
+    dialog.expect("There is a rule for this Entra group already.")
+    dialog.answer(_rule(2))
+    dialog.expect('7  Your email      not given: nobody gets the account "admin" by signing in')
+    dialog.expect(f"rule 1        Entra group {FACULTY}: Students")
+    # Enter at the first rule: a choice without a rule cannot be saved.
+    dialog.answer(GO, "8")
+    dialog.answer("Who decides? (1-3) [2]: ")
+    dialog.answer(_rule(1))
+    dialog.expect("no rules yet, so MindRouter decides for now. Add rules and switch over here:")
+    dialog.expect(f"https://{HOST}/admin/group-rules")
+    dialog.expect("8  Groups          MindRouter decides\r\n")
+    dialog.expect(GO)
+    dialog.type(CTRL_C)
+    assert dialog.end() == 130
+    for secret in ("not-a-comment", "another-one", "the-right-one"):
+        assert secret not in dialog.out
+
+
+def test_a_provider_can_be_changed_or_dropped_in_the_summary(untouched):
+    untouched.state["microsoft"] = ["silent"]
+    untouched.save()
+    dialog = untouched.dialog()
+    _first(dialog, untouched.data, provider="1", then=(*ENTRA, (EMAIL, "me@our-site.edu"), *RULES))
+    assert "cannot reach login.microsoftonline.com" in dialog.out   # a warning; the values are kept
+    # The same provider again: what was entered stands in brackets.
+    dialog.answer(GO, "6")
+    dialog.answer("Which one? (1-4, or the word none) [entra]: ")
+    dialog.answer(f"{ASK_TENANT} [{TENANT}]: ")
+    dialog.answer(f"{ASK_CLIENT} [{CLIENT}]: ", TENANT[:-1] + "6")
+    dialog.answer(ASK_SECRET + KEEP)
+    dialog.expect("7  Your email      me@our-site.edu")
+    dialog.expect("rule 2")
+    dialog.answer(GO, "7")
+    dialog.answer("Your email address (or the word none) [me@our-site.edu]: ", "none")
+    dialog.expect("7  Your email      not given")
+    # A new name for the host is a new address to register.
+    dialog.answer(GO, "1")
+    dialog.answer(f"Public hostname [{HOST}]: ", OTHER)
+    dialog.expect(f"must be registered at Microsoft Entra: https://{OTHER}/login/azure/authorized")
+    dialog.answer(GO, "6")
+    dialog.answer("Which one? (1-4, or the word none) [entra]: ", "none")
+    dialog.expect('6  Sign-in         "admin" with the password\r\n')
+    dialog.answer(GO, "7")
+    dialog.expect("a number from 1 to 6")  # no email and no groups without a provider
+    dialog.expect(GO)
+    dialog.type(CTRL_C)
+    assert dialog.end() == 130
+
+
+def test_what_is_not_at_hand_is_left_for_later(untouched):
+    """Enter at any value of any provider: nothing of it is kept."""
+    untouched.state["pages"] = {ISSUER + "/.well-known/openid-configuration": '{"authorization_endpoint":"%s/auth"}' % ISSUER}
+    untouched.save()
+    dialog = untouched.dialog()
+    _first(dialog, untouched.data, provider="1", then=((ASK_TENANT + LATER, ""),))
+    google, oidc = ("Client ID" + LATER, "1-x.apps.googleusercontent.com"), ("Issuer address, https://..." + LATER, ISSUER)
+    for number, name, values in (("1", "Microsoft Entra", [*ENTRA[:1], (ASK_CLIENT + LATER, "")]),
+                                 ("1", "Microsoft Entra", [*ENTRA[:2], (ASK_SECRET + HIDDEN, "")]),
+                                 ("2", "Google Workspace", [("Client ID" + LATER, "")]),
+                                 ("2", "Google Workspace", [google, ("Client secret" + HIDDEN, "")]),
+                                 ("3", "OpenID Connect", [(oidc[0], "")]),
+                                 ("3", "OpenID Connect", [oidc, ("Client ID" + LATER, "")]),
+                                 ("3", "OpenID Connect", [oidc, ("Client ID" + LATER, "my-app"), ("Client secret" + HIDDEN, "")]),
+                                 ("4", "SAML 2.0", [("Metadata address of your identity provider, https://..." + LATER, "")])):
+        dialog.answer(GO, "6")
+        dialog.answer(PROVIDER, number)
+        for question, text in values:
+            dialog.answer(question, text)   # never in brackets: the tries before left nothing
+        dialog.expect(f"{name} is left for later.")
+        dialog.expect(f'6  Sign-in         "admin" with the password ({name} later)')
+    dialog.expect(GO)
+    dialog.type(CTRL_C)
+    assert dialog.end() == 130
+    assert NOBODY not in dialog.out
+
+
+def test_later_is_remembered_at_the_end(host):
+    dialog = host.dialog()
+    _first(dialog, host.data, provider="1", then=((ASK_TENANT + LATER, ""),))
+    dialog.answer(GO)
+    assert dialog.end() == 0, dialog.out
+    assert (f"For sign-in with Microsoft Entra, register this address there, then start\r\n     ./install.sh again and "
+            f"choose 2: https://{HOST}/login/azure/authorized") in dialog.out
+    assert host.env_values()["AZURE_AD_CLIENT_ID"] == ""
+
+
+def test_the_other_providers_and_who_gets_the_account_admin(untouched):
+    """The email is asked only where the provider answers for its addresses."""
+    untouched.state["pages"] = {
+        "https://idp.other-site.edu/wrong": "<html/>",
+        METADATA: '<EntityDescriptor entityID="x"><IDPSSODescriptor/></EntityDescriptor>',
+        ISSUER + "/.well-known/openid-configuration": '{"authorization_endpoint":"%s/auth"}' % ISSUER}
+    untouched.save()
+    dialog = untouched.dialog()
+    domain = 'Domain, such as your-site.edu (or the word "anyone")'
+    _first(dialog, untouched.data, provider="2", then=(
+        ("Client ID" + LATER, "my-app"), ("ends in .apps.googleusercontent.com", ""), ("Client ID" + LATER, ""),))
+    dialog.answer(GO, "6")
+    dialog.answer(PROVIDER, "google")
+    dialog.expect(f"       https://{HOST}/login/google/authorized\r\n")
+    dialog.answer("Client ID" + LATER, "1-x.apps.googleusercontent.com")
+    dialog.answer("Client secret" + HIDDEN, "GOCSPX-****")
+    dialog.expect("Google shows only a part of this secret")
+    dialog.answer("Client secret" + HIDDEN, "GOCSPX-abcd")
+    dialog.answer(domain + ": ")
+    dialog.expect('or the word "anyone".')
+    dialog.answer(domain + ": ", "anyone")
+    dialog.expect("noted; the first sign-in shows whether the secret is right")
+    dialog.expect('6  Sign-in         Google Workspace, and "admin" with the password\r\n\r\n')   # no line 7
+    dialog.answer(GO, "6")
+    dialog.answer("[google]: ")
+    dialog.answer("Client ID [1-x.apps.googleusercontent.com]: ")
+    dialog.answer("Client secret" + KEEP)
+    dialog.answer(domain + " [anyone]: ", "our-site.edu")
+    dialog.expect("7  Your email      not given")
+    dialog.answer(GO, "1")
+    dialog.answer("Public hostname [", "10.1.2.3")
+    dialog.expect("Google does not accept an IP address, so this sign-in is left out.")
+    dialog.answer(GO, "6")
+    dialog.answer(PROVIDER, "2")
+    dialog.expect("Google does not accept an IP address. Give this host a name first.")
+    dialog.answer(PROVIDER, "3")
+    dialog.expect("Callback address:  https://10.1.2.3/login/oidc/authorized")
+    dialog.answer("Issuer address, https://..." + LATER, "sign-in.other-site.edu")
+    dialog.expect("must start with https://")
+    dialog.answer("Issuer address, https://..." + LATER, ISSUER)
+    dialog.answer("Client ID" + LATER, "my-app")
+    dialog.answer("Client secret" + HIDDEN, "abcd")
+    dialog.expect('6  Sign-in         OpenID Connect, and "admin" with the password\r\n\r\n')
+    dialog.answer(GO, "6")
+    dialog.answer("[oidc]: ", "4")
+    dialog.expect("Entity ID:    https://10.1.2.3/saml/metadata")
+    dialog.answer("Metadata address of your identity provider, https://..." + LATER, "https://idp.other-site.edu/wrong")
+    dialog.expect("There is no metadata")
+    dialog.answer("Metadata address of your identity provider, https://..." + LATER, METADATA)
+    dialog.answer(EMAIL, "me")
+    dialog.expect("That is not an email address.")
+    dialog.answer(EMAIL, "me@our-site.edu")
+    dialog.expect("7  Your email      me@our-site.edu")
+    dialog.expect(GO)
+    dialog.type(CTRL_C)
+    assert dialog.end() == 130
+
+
+def test_email_choice_and_rules_are_still_there_when_the_install_carries_on(host):
+    host.state["fail"] = {"build": 1}
+    host.save()
+    dialog = host.dialog()
+    _first(dialog, host.data, provider="1", then=(*ENTRA, (EMAIL, "me@our-site.edu"), *RULES))
+    dialog.answer(GO)
+    assert dialog.end() == 1
+    dialog = host.dialog()
+    dialog.answer("at the end): ")
+    assert dialog.end() == 0, dialog.out
+    assert "Which one?" not in dialog.out and "Who decides?" not in dialog.out
+    host.load()
+    assert host.state["groups"] | {"list": None} == {"decided_by": "both", "trial": False, "people": 0, "list": None,
+                                                     "rules": [f"{FACULTY}=faculty", f"{STAFF}=staff"]}
+    assert any("--email me@our-site.edu" in c for c in host.compose_calls())
 
 
 # --- stopped on the way ------------------------------------------------------------------
@@ -580,3 +857,180 @@ def test_a_stopped_stack_is_started_before_it_is_changed(running):
     assert running.run("--reconfigure").returncode == 0
     calls = [c for c in running.compose_calls() if c.startswith(("up", "restart"))]
     assert calls == ["up -d --no-recreate", *RESTART]
+
+
+# --- a running install: the menu and the sign-in step ------------------------------------------
+
+CHOICE = "Your choice (1-4) [1]: "
+GROUPS_CALL = "run --rm --no-deps -T app python -m backend.app.bootstrap groups "
+
+
+def _changes(host):
+    return [c for c in host.compose_calls() if c.startswith(("up", "restart", "build", "stop"))]
+
+
+def test_the_menu_checks_an_install_that_is_up_to_date(running):
+    dialog = running.dialog()
+    dialog.expect(f"MindRouter {VERSION} is installed here: https://{HOST}")
+    dialog.expect("Looking for a newer release... none")
+    dialog.expect("1  Check that everything works")
+    dialog.expect("2  Sign-in and groups (now: local accounts only)")
+    dialog.answer(CHOICE, "5")
+    dialog.expect("Please type a number from 1 to 4.")
+    dialog.answer(CHOICE)
+    assert dialog.end() == 0, dialog.out
+    assert "the app runs version" in dialog.out and _changes(running) == []
+
+
+def test_enter_in_the_menu_upgrades(running):
+    new = next_version(VERSION)
+    running.release(new)
+    dialog = running.dialog()
+    dialog.expect(f"Looking for a newer release... {new}")
+    dialog.expect(f"1  Upgrade to {new} (both databases are backed up first")
+    dialog.answer(CHOICE)
+    assert dialog.end() == 0, dialog.out
+    assert running.state_values()["INSTALLED_VERSION"] == new
+    assert dialog.out.count(CHOICE) == 1  # the new release's installer shows no menu
+
+
+def test_changed_files_and_no_network_stop_only_the_upgrade(running):
+    (running.repo / "docker-compose.prod.yml").open("a").write("# local edit\n")
+    shutil.move(running.origin, str(running.origin) + ".away")
+    dialog = running.dialog()
+    dialog.expect("Looking for a newer release... could not look")
+    dialog.expect("1  Check that everything works")
+    dialog.answer(CHOICE)
+    assert dialog.end() == 0, dialog.out
+    shutil.move(str(running.origin) + ".away", running.origin)
+    running.release(next_version(VERSION))
+    dialog = running.dialog()
+    dialog.answer(CHOICE, "4")
+    dialog.expect(f"MindRouter at https://{HOST}")
+    dialog.expect("Sign-in:      local accounts")
+    assert dialog.end() == 0
+    dialog = running.dialog()
+    dialog.answer(CHOICE, "1")
+    assert dialog.end() == 4 and "an upgrade would overwrite them" in dialog.out
+
+
+def test_with_an_option_there_is_no_menu(running):
+    """A script at a terminal keeps what it had: --yes upgrades, or says that there is nothing newer."""
+    dialog = running.dialog("--yes")
+    assert dialog.end() == 0 and "No release newer than" in dialog.out, dialog.out
+    assert "Your choice" not in dialog.out
+
+
+def test_the_menu_leads_to_the_other_settings(running):
+    dialog = running.dialog()
+    dialog.answer(CHOICE, "3")
+    dialog.expect(f"Public hostname [{HOST}]: ")
+    dialog.type(CTRL_C)
+    assert dialog.end() == 130 and "Stopped. Nothing was changed." in dialog.out
+
+
+def test_entra_is_switched_on_from_the_menu(running):
+    """An address left over from the example is corrected; only the app and nginx restart."""
+    _set_env(running, AZURE_AD_REDIRECT_URI="https://mindrouter.example.edu/login/azure/authorized")
+    dialog = running.dialog()
+    dialog.answer(CHOICE, "2")
+    for number, name in enumerate(("Microsoft Entra", "Google Workspace", "OpenID Connect", "SAML 2.0"), start=1):
+        dialog.expect(f"  {number}  {name:<19}off")
+    dialog.answer("Set up or change which one? (1-4, Enter = nothing): ", "1")
+    dialog.expect(f"       https://{HOST}/login/azure/authorized\r\n")
+    for question, text in (*ENTRA, *RULES):
+        dialog.answer(question, text)
+    for line in ("Sign-in         Microsoft Entra: switched on", "Groups          Entra rules, with exceptions",
+                 f"rule 2        Entra group {STAFF}: Staff", "MindRouter restarts for this."):
+        dialog.expect(line)
+    dialog.answer("Save and restart now? (yes/no) [yes]: ")
+    assert dialog.end() == 0, dialog.out
+    assert NOBODY not in dialog.out   # there is an administrator already
+    env = running.env_values()
+    assert env["AZURE_AD_CLIENT_SECRET"] == f"'{SECRET}'"
+    assert env["AZURE_AD_REDIRECT_URI"] == f"https://{HOST}/login/azure/authorized"
+    assert _changes(running) == RESTART
+    # The rules come last: the app refuses them until it runs with the new settings.
+    assert running.compose_calls().index("restart nginx") < running.index(GROUPS_CALL + "--decided-by both")
+    assert dialog.out.split("Sign-in with Microsoft Entra is on.")[1].count("To be administrator yourself") == 1
+    assert running.state_values()["LAST_RUN"] == "sso" and "not-a-comment" not in dialog.out
+
+
+def _with_entra(host, **groups):
+    _set_env(host, AZURE_AD_TENANT_ID=TENANT, AZURE_AD_CLIENT_ID=CLIENT, AZURE_AD_CLIENT_SECRET="old~one")
+    host.load()
+    host.state["groups"] = groups
+    host.save()
+
+
+SSO = "Set up or change which one? (1-5, Enter = nothing): "
+
+
+def test_a_new_secret_keeps_everything_else(running):
+    _with_entra(running)
+    dialog = running.dialog("--sso")
+    dialog.expect("  1  Microsoft Entra    on")
+    dialog.expect("  5  Groups             MindRouter decides")
+    dialog.answer(SSO, "1")
+    dialog.expect("For a new secret: Certificates & secrets > New client secret.")
+    dialog.answer(f"{ASK_TENANT} [{TENANT}]: ")
+    dialog.answer(f"{ASK_CLIENT} [{CLIENT}]: ")
+    dialog.answer(ASK_SECRET + KEEP, "new~one")
+    dialog.expect("Sign-in         Microsoft Entra: new values")
+    dialog.answer("Save and restart now? (yes/no) [yes]: ")
+    assert dialog.end() == 0, dialog.out
+    assert running.env_values()["AZURE_AD_CLIENT_SECRET"] == "new~one" and _changes(running) == RESTART
+    assert "Who decides?" not in dialog.out and "To be administrator" not in dialog.out
+
+
+@pytest.mark.parametrize("typed,status", [
+    ([(SSO, "")], 0),
+    ([(SSO, "1"), (f"{ASK_TENANT} [", ""), (f"{ASK_CLIENT} [", ""), (ASK_SECRET + KEEP, "")], 0),   # the same values
+    ([(SSO, "2"), ("Client ID" + LATER, "")], 0),                                                    # later
+    ([(SSO, "1"), (f"{ASK_TENANT} [", ""), (f"{ASK_CLIENT} [", ""), (ASK_SECRET + KEEP, "new~one"),
+      ("Save and restart now? (yes/no) [yes]: ", "no")], 4),
+], ids=["enter", "same", "later", "no"])
+def test_sign_in_stays_as_it_is(running, typed, status):
+    _with_entra(running)
+    before = _settings(running)
+    dialog = running.dialog("--sso")
+    for question, text in typed:
+        dialog.answer(question, text)
+    assert dialog.end() == status and "Nothing was changed." in dialog.out, dialog.out
+    assert _settings(running) == before and _changes(running) == []
+
+
+def test_rules_are_tried_first_where_people_sign_in_already(running):
+    _with_entra(running, people=12)
+    dialog = running.dialog("--sso")
+    dialog.answer(SSO, "5")
+    for question, text in RULES:
+        dialog.answer(question, text)
+    dialog.expect("the rules are tried first: nobody is\r\nmoved.")
+    dialog.expect("Groups          MindRouter decides; the rules are only tried")
+    dialog.answer("Save the rules? (yes/no) [yes]: ")
+    assert dialog.end() == 0, dialog.out
+    running.load()
+    assert running.state["groups"]["trial"] is True and running.state["groups"]["decided_by"] == "mindrouter"
+    assert _changes(running) == [] and "Groups: MindRouter decides (2 rules, on trial)." in dialog.out
+    # Now there are rules: they are changed on the page.
+    dialog = running.dialog("--sso")
+    dialog.answer(SSO, "5")
+    dialog.expect("Groups: MindRouter decides (2 rules, on trial). Change the rules, or who decides, here:")
+    dialog.expect(f"https://{HOST}/admin/group-rules")
+    assert dialog.end() == 0 and "Who decides?" not in dialog.out
+
+
+def test_a_stopped_sign_in_change_is_put_back(running):
+    before = _settings(running)
+    running.state["slow"] = {"up -d --no-deps app": [20]}
+    running.save()
+    dialog = running.dialog("--sso")
+    dialog.answer("which one? (1-4", "1")
+    for question, text in (*ENTRA, (WHO, "1")):
+        dialog.answer(question, text)
+    dialog.answer("Save and restart now? (yes/no) [yes]: ")
+    running.wait_until_slow("up -d --no-deps app")
+    dialog.type(CTRL_C)
+    assert dialog.end() == 130 and "previous settings back" in dialog.out, dialog.out
+    assert _settings(running) == before

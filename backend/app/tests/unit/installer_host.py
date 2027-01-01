@@ -54,6 +54,7 @@ def next_version(version, step=1):
 #   fail  {"up -d --no-deps app": 1}         this call fails once (-1: always)
 #   slow  {"up -d --no-deps app": [20, 0]}   takes 20 seconds, the next time none
 #   health  {"app": ["unhealthy"]}           what comes of the next start (then: healthy)
+#   groups  {"decided_by": "both", ...}      who decides about groups, as in the database
 # A key is the start of a Compose call, or one of the names used below.
 FAKE_DOCKER = r'''
 import json, os, re, signal, sys, time
@@ -175,6 +176,44 @@ def emit(text):
             time.sleep(0.05)
 
 
+GROUPS = ["students Students", "staff Staff", "faculty Faculty", "researchers Researchers", "nerds Nerds", "other Other"]
+
+
+def bootstrap_groups(options, env):
+    """python -m backend.app.bootstrap groups, as in backend/app/bootstrap/groups.py."""
+    now = st.setdefault("groups", {})
+    for key, value in (("decided_by", "mindrouter"), ("trial", False), ("rules", []), ("people", 0), ("list", GROUPS)):
+        now.setdefault(key, value)
+    if not options:
+        print("decided_by=%s\ntrial=%s\nrules=%d\nentra_people=%d" % (
+            now["decided_by"], "yes" if now["trial"] else "no", len(now["rules"]), now["people"]))
+        for line in now["list"]:
+            print("group=" + line)
+        return 0
+    rules = [options[i + 1] for i, word in enumerate(options) if word == "--rule"]
+    chosen = options[options.index("--decided-by") + 1] if "--decided-by" in options else None
+    decided, trial = chosen or now["decided_by"], "--trial" in options
+    names = [line.split(" ", 1)[0] for line in now["list"]]
+    if not all(re.fullmatch(r"[0-9a-f-]{36}=.+", rule) and rule.split("=")[1] in names for rule in rules):
+        print("Not saved: a rule is wrong.", file=sys.stderr)
+        return 2
+    if now["rules"] and rules and rules != now["rules"]:
+        print("Not saved: there are %d rules already, so nothing was changed. Change rules here: %s/admin/group-rules" % (
+            len(now["rules"]), env["APP_BASE_URL"]), file=sys.stderr)
+        return 3
+    if decided != "mindrouter":
+        reason = ("Rules can be tried only while MindRouter decides." if trial
+                  else "Add at least one rule first." if not (rules or now["rules"])
+                  else "" if env.get("AZURE_AD_CLIENT_ID") and env.get("AZURE_AD_TENANT_ID")
+                  else "Sign-in with Microsoft Entra is not set up.")
+        if reason:
+            print("Not saved: " + reason, file=sys.stderr)
+            return 2
+    now.update(decided_by=decided, trial=trial, rules=rules or now["rules"])
+    print("saved")
+    return 0
+
+
 def by_id(cid):
     for svc, c in st["containers"].items():
         if c["id"] == cid:
@@ -258,6 +297,8 @@ if argv[:1] == ["compose"]:
             finish(1 if failing("migrate") else 0)
         if cmd == "python -m backend.app.bootstrap schema":
             finish(0)
+        if cmd.startswith("python -m backend.app.bootstrap groups"):
+            finish(bootstrap_groups(args[i + 5:], env))
         if cmd.startswith("python -m backend.app.bootstrap admin"):
             password = sys.stdin.read()
             entry["stdin_bytes"] = len(password)
@@ -302,6 +343,8 @@ if argv[:1] == ["compose"]:
             print(st.get("app_version") or project_version(directory))
         elif svc == "app" and "readyz" in cmd:
             print(st.get("readyz", '{"status":"not_ready","checks":{"database":true,"schema":true,"backends":false},"timestamp":"x"}'))
+        elif svc == "app" and cmd == "python -m backend.app.bootstrap groups":
+            finish(bootstrap_groups([], env))
         elif "mariadb-dump" in cmd:
             if failing("dump"):
                 finish(2)
@@ -371,30 +414,101 @@ print("fake docker: unexpected " + " ".join(argv), file=sys.stderr)
 finish(98)
 '''
 
+# The state tells curl what the sign-in providers answer:
+#   microsoft  ["7000215", "ok"]   to a try of the three values, one after the other (the
+#                                  last one stays); "silent": no answer
+#   pages      {url: text}         a provider's public page; a number: this HTTP status
+#   knows_address  {"entra": True} whether the provider knows our redirect address
+#                                  (without it: a page that says nothing about that)
 FAKE_CURL = r'''
-import json, os, re, sys, time
+import base64, hashlib, json, os, re, sys, time
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 with open(os.environ["FAKE_STATE"]) as f:
     st = json.load(f)
 args = sys.argv[1:]
 url = [a for a in args if a.startswith("http")][-1]
-config = sys.stdin.read() if "--config" in args else ""
-with open(os.environ["FAKE_LOG"], "a") as f:
-    f.write(json.dumps({"curl": args, "config_has_header": "Authorization" in config}) + "\n")
+what = args[args.index("-w") + 1] if "-w" in args else ""
+call = {"curl": args}
+app = st.get("containers", {}).get("app", {}).get("env", {})
+
+
+def note():
+    with open(os.environ["FAKE_LOG"], "a") as f:
+        f.write(json.dumps(call) + "\n")
+
+
+def answer(text="", status=200, to="", code=0):
+    note()
+    if "-o" not in args:
+        sys.stdout.write(text)
+    sys.stdout.write(what.replace("\\n", "\n").replace("%{http_code}", "%03d" % status).replace("%{redirect_url}", to))
+    sys.exit(code)
+
+
+def provider_page(page):
+    if url not in st.get("pages", {}):
+        answer(status=0, code=6)
+    page = st["pages"][url]
+    answer(status=page) if isinstance(page, int) else answer(page)
+
+
+if any(re.match("MR_INSTALL_.*(PASSWORD|SECRET)$", name) for name in os.environ):
+    print("a secret answer was handed on to curl", file=sys.stderr)
+    sys.exit(95)
+
+if url.endswith("/oauth2/v2.0/token"):
+    call["secret_sha256"] = hashlib.sha256(sys.stdin.buffer.read()).hexdigest()
+    answers = st.setdefault("microsoft", ["ok"])
+    said = answers.pop(0) if len(answers) > 1 else answers[0]
+    with open(os.environ["FAKE_STATE"], "w") as f:
+        json.dump(st, f)
+    if said == "ok":
+        answer('{"token_type":"Bearer","expires_in":3599,"access_token":"eyJ0.a-token.x"}')
+    if said == "silent":
+        answer(status=0, code=28)
+    answer('{"error":"invalid_client","error_description":"AADSTS%s: no.","error_codes":[%s],"timestamp":"x"}' % (said, said), 401)
+
+if url.endswith("&prompt=none"):
+    provider = "entra" if "login.microsoftonline.com" in url else "google"
+    known = st.get("knows_address", {}).get(provider)
+    if known:
+        answer(status=302, to=parse_qs(urlsplit(url).query)["redirect_uri"][0] + "?error=login_required")
+    if known is None:
+        answer("<html>Sign in</html>")
+    if provider == "entra":
+        answer("<html>AADSTS50011: The redirect URI does not match.</html>")
+    why = base64.b64encode(b"\n\x15redirect_uri_mismatch\x12\xb0\x01You cannot").decode()
+    answer(status=302, to="https://accounts.google.com/signin/oauth/error?authError=" + quote(why))
+
 if not url.startswith(tuple("https://" + name + "/" for name in os.environ["FAKE_HOST"].split())):
+    if url.endswith("/openid-configuration") or "metadata" in url:
+        provider_page(url)
     if os.environ.get("FAKE_SLOW_NETWORK"):
         time.sleep(0.3)
+    note()
     sys.exit(0)  # the build's download sites
-code = "200"
+
+config = sys.stdin.read() if "--config" in args else ""
+call["config_has_header"] = "Authorization" in config
+if st.get("https_down"):
+    answer(status=0, code=7)
+if "/login/" in url:
+    here = url.split("/login/")[0]
+    provider = url.rsplit("/", 1)[1]
+    address = {"azure": app.get("AZURE_AD_REDIRECT_URI"), "google": here + "/login/google/authorized"}.get(provider)
+    client = app.get({"azure": "AZURE_AD_CLIENT_ID", "google": "GOOGLE_SSO_CLIENT_ID", "oidc": "OIDC_SSO_CLIENT_ID",
+                      "saml": "SAML_IDP_METADATA_URL"}[provider])
+    site = {"azure": "https://login.microsoftonline.com/%s/oauth2/v2.0/authorize" % app.get("AZURE_AD_TENANT_ID"),
+            "google": "https://accounts.google.com/o/oauth2/v2/auth"}.get(provider, "https://sign-in.other-site.edu/start")
+    if not client or provider in st.get("sign_in_broken", []):
+        answer(status=302, to=here + "/login?error=SSO+provider+discovery+failed")
+    answer(status=302, to=site + "?" + urlencode({"client_id": client, "redirect_uri": address}))
+status = 200
 if url.endswith("/api/admin/nodes"):
     m = re.search(r'Authorization: Bearer (\S+)"', config)
-    code = "200" if m and m.group(1) == st.get("admin_key") else "401"
-if st.get("https_down"):
-    if "-w" in args:
-        sys.stdout.write("000")
-    sys.exit(7)
-if "-w" in args:
-    sys.stdout.write(code)
+    status = 200 if m and m.group(1) == st.get("admin_key") else 401
+answer(status=status)
 '''
 
 FAKE_SUDO = """#!/bin/bash

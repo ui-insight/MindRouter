@@ -3,6 +3,7 @@
 # (docker-compose.prod.yml) on one gateway host.
 #
 #   ./install.sh                  install; adopt a manual install; or upgrade
+#   ./install.sh --sso            set up or change sign-in and groups
 #   ./install.sh --reconfigure    change the hostname, certificate or LibreOffice
 #   ./install.sh --status         show what is installed and whether it is healthy
 #   ./install.sh --help           all options
@@ -356,6 +357,7 @@ default_hostname() {
 # --- options and answers --------------------------------------------------------
 
 MODE=auto
+PLAIN=1    # 1: started without an option that says what to do
 REF=
 NONINTERACTIVE=0
 ANSWERS_FILE=
@@ -373,9 +375,12 @@ usage() {
 Usage: ./install.sh [options]
 
 Installs MindRouter's production stack on this host, adopts an install made
-by hand from deploy/DEPLOYMENT.md, or upgrades an earlier install.
+by hand from deploy/DEPLOYMENT.md, or upgrades an earlier install. It asks for
+everything it needs. On a running install, at a terminal and without options,
+it shows a menu: upgrade, sign-in and groups, other settings, status.
 
 Options:
+  --sso                  set up or change sign-in and groups (no upgrade)
   --reconfigure          change the hostname, certificate or LibreOffice
   --status               show the installed version, settings and health
   --ref REF              upgrade to this release tag, branch or commit
@@ -396,20 +401,41 @@ Answers (--answers file or environment):
   MR_INSTALL_TLS_KEY         its private key
   MR_INSTALL_DATA_DIR        data directory (default $DEFAULT_DATA_DIR)
   MR_INSTALL_ADMIN_PASSWORD  first admin's password (blank: generated)
-  MR_INSTALL_ADMIN_EMAIL     first admin's email (default $DEFAULT_ADMIN_EMAIL)
+  MR_INSTALL_ADMIN_EMAIL     first admin's email (default $DEFAULT_ADMIN_EMAIL);
+                             who signs in with this address gets that account
   MR_INSTALL_LIBREOFFICE     yes or no (default yes)
   MR_INSTALL_ADOPT           yes: take over a manual install (same as --yes)
 
+Answers for sign-in and groups, for a first install and for --sso. With --sso,
+what is not given stays as it is:
+  MR_INSTALL_SSO             none, entra, google, oidc or saml (one in each run)
+  MR_INSTALL_ENTRA_TENANT_ID, MR_INSTALL_ENTRA_CLIENT_ID,
+  MR_INSTALL_ENTRA_CLIENT_SECRET
+                             of the app registration in Microsoft Entra
+  MR_INSTALL_GOOGLE_CLIENT_ID, MR_INSTALL_GOOGLE_CLIENT_SECRET
+  MR_INSTALL_GOOGLE_DOMAIN   the Google Workspace domain that may sign in, or
+                             "anyone": everybody with a Google account
+  MR_INSTALL_OIDC_ISSUER, MR_INSTALL_OIDC_CLIENT_ID,
+  MR_INSTALL_OIDC_CLIENT_SECRET
+                             of an OpenID Connect provider
+  MR_INSTALL_SAML_METADATA_URL
+                             metadata address of a SAML 2.0 identity provider
+  MR_INSTALL_GROUPS          who decides about groups: mindrouter (default),
+                             both (Entra rules, with exceptions) or entra
+  MR_INSTALL_GROUP_RULES     "OBJECT-ID=faculty OBJECT-ID=staff": Entra group and
+                             MindRouter group; the first that fits counts
+
 Exit status: 0 done; 1 a step failed (run again to carry on); 2 a bad option
-or answer;
-3 this host is not ready; 4 refused, to avoid losing data or work;
+or answer; 3 this host is not ready; 4 refused, to avoid losing data or work;
 5 installed but the checks afterwards failed.
 EOF
 }
 
 parse_args() {
   while [ $# -gt 0 ]; do
+    [ "$1" = --no-banner ] || PLAIN=0
     case "$1" in
+      --sso) MODE=sso ;;
       --reconfigure) MODE=reconfigure ;;
       --status) MODE=status ;;
       --ref) [ $# -ge 2 ] || die "$EXIT_USAGE" "--ref needs a value"; REF=$2; shift ;;
@@ -452,11 +478,23 @@ answer() {  # name [secret] -> value, status 1 when not given
   unquote "$bare"
 }
 
+given() { [ -n "$(answer "$1" || true)" ]; }  # name: was a value given up front?
+
+warn_unknown_answers() {  # --help has all the names
+  local name known
+  known=$(usage | tr -c 'A-Z_' ' ')
+  while IFS='=' read -r name _ || [ -n "$name" ]; do
+    case "$name" in MR_INSTALL_*) ;; *) continue ;; esac
+    case " $known " in *" $name "*) ;; *) warn "$name in $ANSWERS_FILE is not a name this installer knows (see --help)" ;; esac
+  done <"$ANSWERS_FILE"
+}
+
 interactive() { [ "$NONINTERACTIVE" -eq 0 ]; }
 
 # One question: the answer given up front, else what is typed, else the default.
 # The check may tidy ANSWER up; when it refuses, it sets WHY. Then a typed
-# answer is asked for again, and a given one ends the run.
+# answer is asked for again, and a given one ends the run. The name "-" stands
+# for a question that only a person can answer.
 ANSWER=
 WHY=
 GIVEN=0    # 1: the last answer was given up front
@@ -466,7 +504,7 @@ ask() {  # answer-name prompt default check [secret] -> ANSWER
   local status
   while :; do
     WHY='' GIVEN=0
-    if [ "$RETYPE" -eq 0 ]; then
+    if [ "$1" != - ] && [ "$RETYPE" -eq 0 ]; then
       status=0
       ANSWER=$(answer "$1" "${5:-}") || status=$?
       [ "$status" -lt 2 ] || exit "$status"  # the message is out already
@@ -516,7 +554,7 @@ complain() { local nl=$'\n'; warn "${1//$nl/$nl      }"; }
 
 intro() {  # answer-name text: above a question, when a person will see it
   interactive || return 0
-  if [ "$RETYPE" -eq 0 ] && answer "$1" >/dev/null; then return 0; fi
+  if [ "$1" != - ] && [ "$RETYPE" -eq 0 ] && answer "$1" >/dev/null; then return 0; fi
   say ""
   say "$2"
 }
@@ -579,6 +617,78 @@ chk_yes_no() {
   esac
 }
 
+CHOICES=
+chk_choice() {  # a number, or the word itself -> the word of CHOICES
+  local word n=0
+  for word in $CHOICES; do
+    n=$((n + 1))
+    if [ "$ANSWER" = "$n" ] || [ "$(lower "$ANSWER")" = "$(lower "$word")" ]; then ANSWER=$word; return 0; fi
+  done
+  WHY="Please type a number from 1 to $n."
+  [ "$GIVEN" -eq 0 ] || WHY="'$ANSWER' is not one of these: $CHOICES"
+  return 1
+}
+
+chk_email() {  # the rule of backend/app/bootstrap/first_admin.py
+  ANSWER=$(lower "$ANSWER")
+  case "$ANSWER" in
+    none) ANSWER= ;;
+    ''|?*@?*) ;;
+    *) WHY="That is not an email address." ;;
+  esac
+  case "$ANSWER" in *[[:space:]]*) WHY="An email address has no spaces." ;; esac
+  [ ${#ANSWER} -le 255 ] || WHY="The email address is too long."
+  [ -z "$WHY" ]
+}
+
+# The checks of a provider's values. What is there already may stay as it is
+# (PRESENT), and blank is for need() to judge.
+PRESENT=
+chk_id() {
+  [ "$ANSWER" != "$PRESENT" ] || return 0
+  ANSWER=$(lower "$ANSWER")
+  case "$ANSWER" in
+    common|organizations|consumers) WHY="With \"$ANSWER\" people from everywhere could sign in. Enter the ID of your own organization." ;;
+    "$(getv NEW AZURE_AD_TENANT_ID)") WHY="That is the directory (tenant) ID. Another ID is needed here." ;;
+    "$(getv NEW AZURE_AD_CLIENT_ID)") WHY="That is the application (client) ID. Another ID is needed here." ;;
+    *) is_guid "$ANSWER" || WHY="That is not an ID. An ID looks like this: 1a2b3c4d-1111-2222-3333-444455556666" ;;
+  esac
+  [ -z "$WHY" ]
+}
+is_guid() { [[ $1 =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]; }
+
+chk_secret() {
+  [ "$ANSWER" != "$PRESENT" ] || return 0
+  ANSWER=$(trim "$ANSWER")
+  if is_guid "$ANSWER" && [ "$SSO" = entra ]; then WHY='That is the "Secret ID". Copy the column "Value" next to it.'
+  elif [[ $ANSWER == *\** ]] && [ "$SSO" = google ]; then WHY="Google shows only a part of this secret, with * for the rest. Make a new one there."
+  elif ! env_quote "$ANSWER" >/dev/null; then WHY="The secret contains a single quote or a backslash, which .env cannot hold. Make another one at the provider."; fi
+  [ -z "$WHY" ]
+}
+
+chk_text() {  # an ID of any form
+  env_quote "$ANSWER" >/dev/null || WHY="That contains a single quote or a backslash."
+  [ -z "$WHY" ]
+}
+
+chk_google_id() {
+  case "$ANSWER" in "$PRESENT"|*.apps.googleusercontent.com) chk_text ;; *) WHY="A client ID of Google ends in .apps.googleusercontent.com"; return 1 ;; esac
+}
+
+chk_domain() {
+  ANSWER=$(lower "$ANSWER") ANSWER=${ANSWER#@}
+  [ "$ANSWER" = anyone ] && return 0
+  valid_hostname "$ANSWER" && ! is_ip "$ANSWER" || WHY='Enter a domain such as your-site.edu, or the word "anyone".'
+  [ -z "$WHY" ]
+}
+
+chk_address() {
+  [ "$ANSWER" != "$PRESENT" ] || return 0
+  ANSWER=${ANSWER%/.well-known/openid-configuration}
+  [[ $ANSWER =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[^[:space:]]*)?$ ]] && env_quote "$ANSWER" >/dev/null || WHY="The address must start with https://"
+  [ -z "$WHY" ]
+}
+
 confirm() {  # prompt -> 0 for yes
   is_yes "$ASSUME_YES" && return 0
   is_yes "$(answer ADOPT 2>/dev/null || true)" && return 0
@@ -614,6 +724,11 @@ write_state() {  # last-run version
     echo "RESUME_FROM=$FROM_VERSION"
     echo "RESUME_COMMIT=$RESUME_COMMIT"
     echo "RESUME_BACKUP_DIR=$BACKUP_DIR"
+    if [ "$RESUME" = install ]; then
+      echo "PENDING_ADMIN_EMAIL=$ADMIN_EMAIL"
+      echo "PENDING_GROUPS=$DECIDES"
+      echo "PENDING_GROUP_RULES=$RULES"
+    fi
   } >"$STATE_FILE.tmp"
   chmod 644 "$STATE_FILE.tmp"
   mv "$STATE_FILE.tmp" "$STATE_FILE"
@@ -1184,16 +1299,14 @@ start_all() {
 ADMIN_PASSWORD=
 ADMIN_PASSWORD_GENERATED=0
 create_admin() {
-  local email key err
-  email=$(answer ADMIN_EMAIL || true)
-  email=${email:-$DEFAULT_ADMIN_EMAIL}
+  local key err
   printf 'Creating the first admin... ' >&3
   local code=0
   err=$(mktemp)
   # The password goes in on stdin and the key comes out on stdout: neither
   # appears on a command line or in a file inside the container.
   key=$(printf '%s\n' "$ADMIN_PASSWORD" | compose run --rm --no-deps -T app \
-    python -m backend.app.bootstrap admin --username admin --email "$email" 2>"$err") || code=$?
+    python -m backend.app.bootstrap admin --username admin --email "${ADMIN_EMAIL:-$DEFAULT_ADMIN_EMAIL}" 2>"$err") || code=$?
   if [ "$code" -eq 0 ] && [ -n "$key" ]; then
     (umask 077 && printf '%s\n' "$key" >"$KEY_FILE")
     chmod 600 "$KEY_FILE"
@@ -1213,6 +1326,50 @@ create_admin() {
   die "$EXIT_FAILED" "the first admin was not created"
 }
 
+# Saves who decides about groups, and RULES, in the database. Status 1: not
+# saved, WHY says why. Other rules that are there already stay.
+save_groups() {  # [trial]
+  local rule out args code=0
+  args=(--decided-by "$DECIDES")
+  [ "${1:-}" != trial ] || args=(--trial)
+  for rule in $RULES; do args+=(--rule "$rule"); done
+  printf 'Saving who decides about groups... ' >&3
+  out=$(compose run --rm --no-deps -T app python -m backend.app.bootstrap groups "${args[@]}" 2>&1 </dev/null) || code=$?
+  log "groups ${args[*]}: $out"
+  WHY=$(printf '%s\n' "$out" | sed -n 's/^Not saved: //p')
+  WHY=${WHY:-see $LOG_FILE_PATH}
+  case "$code" in
+    0) say "done" ;;
+    3) say "not changed"; warn "$WHY" ;;
+    *) say "failed"; return 1 ;;
+  esac
+}
+
+# What a running install has, from its database: NOW_... and GROUP_LIST.
+NOW_DECIDES='' NOW_TRIAL=no NOW_PEOPLE=0
+read_groups() {
+  local out line
+  out=$(compose exec -T app python -m backend.app.bootstrap groups 2>>"$LOG_FILE_PATH" </dev/null) || return 1
+  GROUP_LIST=
+  while IFS= read -r line; do
+    case "$line" in
+      decided_by=*) NOW_DECIDES=${line#*=} ;;
+      trial=*) NOW_TRIAL=${line#*=} ;;
+      rules=*) NOW_RULES=${line#*=} ;;
+      entra_people=*) NOW_PEOPLE=${line#*=} ;;
+      group=*) GROUP_LIST="$GROUP_LIST${GROUP_LIST:+$'\n'}${line#group=}" ;;
+    esac
+  done <<<"$out"
+  [ -n "$NOW_DECIDES" ]
+}
+
+now_groups() {  # after read_groups, in words
+  local trial=
+  [ "$NOW_TRIAL" != yes ] || trial=", on trial"
+  printf '%s' "$(decides_title "$NOW_DECIDES")"
+  [ "$NOW_RULES" -eq 0 ] || printf ' (%s %s%s)' "$NOW_RULES" "$([ "$NOW_RULES" -eq 1 ] && echo rule || echo rules)" "$trial"
+}
+
 # --- verification -------------------------------------------------------------------
 
 VERIFY_FAILED=0
@@ -1220,10 +1377,11 @@ vfail() { bad "$*"; VERIFY_FAILED=1; }
 
 # GET through nginx on this host, by the public name (DNS not needed), with
 # extra curl options (such as a header) read from stdin so that secrets stay
-# off the command line. Prints the HTTP status (000: no answer).
-https_get() {  # path
-  local args
-  args=(-s -o /dev/null -w '%{http_code}' --max-time 15)
+# off the command line. Prints the HTTP status (000: no answer), or what curl
+# can say instead.
+https_get() {  # path [what]
+  local args what='%{http_code}'
+  args=(-s -o /dev/null -w "${2:-$what}" --max-time 15)
   is_ip "$HOST" || args+=(--resolve "$HOST:443:127.0.0.1")
   if [ "$CERT_KIND" = self-signed ]; then
     args+=(--cacert "$SSL_DIR/fullchain.crt")
@@ -1234,6 +1392,38 @@ https_get() {  # path
 }
 
 https_answers() { [ "$(https_get /healthz </dev/null)" = 200 ]; }
+
+running_version() {
+  compose exec -T app python -c 'from backend.app.settings import get_settings; print(get_settings().app_version)' 2>/dev/null </dev/null \
+    | tr -d '\r' | tail -n 1 || true
+}
+
+# Does MindRouter's sign-in page lead to the provider? Microsoft and Google are
+# then asked once whether they know our address. Only a clear answer counts:
+# their pages are not made for this.
+ADDRESS_KNOWN=0
+check_sign_in() {  # provider
+  local name path=$1 to address said
+  name=$(provider_name "$1")
+  [ "$1" != entra ] || path=azure
+  to=$(https_get "/login/$path" '%{redirect_url}' </dev/null)
+  case "$to" in
+    ''|"https://$HOST/"*)
+      said=$(printf '%s' "$to" | sed -n 's/.*[?]error=\([^&]*\).*/: \1/p' | tr '+' ' ')
+      vfail "https://$HOST/login/$path does not lead to $name$said"
+      return ;;
+  esac
+  ok "https://$HOST/login/$path leads to $name"
+  case "$1" in entra|google) ;; *) return 0 ;; esac
+  address=$(redirect_address "$1")
+  said=$(curl -s --max-time 15 -w '\n%{redirect_url}' "$to&prompt=none" 2>/dev/null) || return 0
+  case "$said" in
+    *$'\n'"$address"*) ok "$name knows the address $address"; ADDRESS_KNOWN=1 ;;
+    # Google writes the name of the error in Base64.
+    *AADSTS50011*|*redirect_uri_mismatch*|*ZWRpcmVjdF91cmlfbWlzbWF0Y2*)
+      warn "$name does not know this address yet. Add it there, exactly: $address" ;;
+  esac
+}
 
 verify() {
   local code version expected
@@ -1254,7 +1444,7 @@ verify() {
     if [ "$code" = 200 ]; then ok "the admin API key works"; else vfail "the admin API key was refused (${code:-no answer})"; fi
   fi
   expected=$(repo_version)
-  version=$(compose exec -T app python -c 'from backend.app.settings import get_settings; print(get_settings().app_version)' 2>/dev/null | tr -d '\r' | tail -n 1 || true)
+  version=$(running_version)
   if [ "$version" = "$expected" ]; then ok "the app runs version $version"; else vfail "the app reports version ${version:-unknown}, not $expected"; fi
   local ready
   ready=$(compose exec -T app curl -s http://localhost:8000/readyz 2>/dev/null || true)
@@ -1269,8 +1459,22 @@ verify() {
 
 json_str() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
 
+json_sign_in() {  # the fields for it, when a provider is on
+  local provider list=
+  for provider in $(providers_on); do list="$list${list:+, }$(json_str "$provider")"; done
+  [ -n "$list" ] || return 0
+  printf ', "sso": [%s]' "$list"
+  case "$list" in *entra*) ! read_groups || printf ', "groups": %s' "$(json_str "$NOW_DECIDES")" ;; esac
+}
+
+cert_end() {  # file -> the day it ends, such as 1 January 2028
+  openssl x509 -in "$1" -noout -enddate 2>/dev/null | sed 's/^notAfter=//' | awk '{
+    split("January February March April May June July August September October November December", months, " ")
+    for (m in months) if (index(months[m], $1) == 1) print $2, months[m], $4}'
+}
+
 summary() {  # mode
-  local version
+  local version on cert
   version=$(repo_version)
   if [ "$JSON" -eq 1 ]; then
     {
@@ -1279,6 +1483,7 @@ summary() {  # mode
         "$(json_str "$version")" "$(json_str "https://$HOST")"
       printf ', "certificate": %s, "libreoffice": %s, "data_dir": %s' "$(json_str "$CERT_KIND")" \
         "$([ "$LIBREOFFICE" = true ] && echo true || echo false)" "$(json_str "$DATA_DIR")"
+      json_sign_in
       [ ! -s "$KEY_FILE" ] || printf ', "admin_api_key_file": %s' "$(json_str "$KEY_FILE")"
       [ "$1" != install ] || printf ', "admin_username": "admin"'
       [ "$ADMIN_PASSWORD_GENERATED" -ne 1 ] || [ -z "$ADMIN_PASSWORD" ] || printf ', "admin_password": %s' "$(json_str "$ADMIN_PASSWORD")"
@@ -1288,25 +1493,71 @@ summary() {  # mode
     ADMIN_UNSHOWN=0
     return
   fi
+  on=$(provider_names)
   say ""
+  if [ "$1" = sso ]; then
+    [ -z "$SSO" ] || say "Sign-in with $(provider_name "$SSO") is on."
+    [ "${SSO:-entra}" != entra ] || ! read_groups || say "Groups: $(now_groups)."
+    what_next sso
+    return
+  fi
   say "MindRouter $version is running at https://$HOST"
-  if [ "$CERT_KIND" = self-signed ]; then
-    say "  Certificate:    self-signed, for testing only: replace nginx/ssl/fullchain.crt"
-    say "                  and nginx/ssl/server.key, or run ./install.sh --reconfigure"
-  fi
   if [ "$1" = install ] && [ -n "$ADMIN_PASSWORD" ]; then
-    say "  Admin login:    admin"
-    if [ "$ADMIN_PASSWORD_GENERATED" -eq 1 ]; then say "  Admin password: $ADMIN_PASSWORD   (not shown again; store it now)"
-    else say "  Admin password: the one you entered"; fi
+    say "  Administrator:  admin"
+    if [ "$ADMIN_PASSWORD_GENERATED" -eq 1 ]; then say "  Password:       $ADMIN_PASSWORD   (not shown again; store it now)"
+    else say "  Password:       the one you entered"; fi
   elif [ "$1" = install ]; then
-    say "  Admin login:    admin (created by the earlier run, which showed its password)"
+    say "  Administrator:  admin (created by the earlier run, which showed its password)"
   fi
+  if [ -n "$on" ]; then say "  Sign-in:        $on; \"admin\" under \"Sign in with a local account\""
+  else say "  Sign-in:        local accounts only"; fi
+  case "$on" in *Entra*) ! read_groups || say "  Groups:         $(now_groups)" ;; esac
+  cert=$(cert_end "$CERT_FILE")
+  cert=${cert:+valid until $cert}
+  if [ "$CERT_KIND" = self-signed ]; then
+    cert="self-signed, for testing only${cert:+; $cert}"
+    [ "$1" = install ] || cert="$cert (replace it: ./install.sh --reconfigure)"
+  fi
+  say "  Certificate:    ${cert:-$CERT_KIND}"
+  say "  Settings:       $ENV_FILE (keep a copy: the passwords are in it)"
   [ ! -s "$KEY_FILE" ] || say "  Admin API key:  $KEY_FILE"
-  say "  Settings:       $ENV_FILE (back it up: it holds the database passwords)"
   say "  Data:           $DATA_DIR"
   [ -z "$BACKUP_DIR" ] || say "  Backup:         $BACKUP_DIR"
-  say "  Next:           register your inference backends (deploy/DEPLOYMENT.md, Step 9);"
-  say "                  single sign-on: docs/sso-configuration.md"
+  [ "$1" != install ] || what_next install
+}
+
+STEP=0
+next_step() {  # text
+  local nl=$'\n'
+  [ "$STEP" -gt 0 ] || { say ""; say "What you do next:"; }
+  STEP=$((STEP + 1))
+  say "$(printf '%3d  %s' "$STEP" "${1//$nl/$nl     }")"
+}
+
+what_next() {  # install, or sso: only what this run has opened
+  local expected='' address site="https://$HOST"
+  if [ "$CERT_KIND" = self-signed ]; then expected=$'\n'"(the browser's warning about the certificate is expected)"; fi
+  if [ -z "$SSO" ] && [ "$1" = install ]; then next_step "Sign in as admin: $site/login$expected"; fi
+  if [ -n "$SSO" ]; then
+    [ "$ADDRESS_KNOWN" -eq 1 ] || [ "$SSO" = saml ] || [ "$NEW_PROVIDER$ENTRA_ADDRESS" = 0 ] \
+      || next_step "Make sure that this address is registered at $(provider_name "$SSO"), exactly:"$'\n'"$(redirect_address "$SSO")"
+    [ "$SSO" != saml ] || next_step "Your identity provider can now read $site/saml/metadata"
+    next_step "Try the sign-in, in a private window: $site/login$expected"
+    [ -n "$ADMIN_EMAIL" ] || [ "$NEW_PROVIDER" -eq 0 ] \
+      || next_step "To be administrator yourself: after your first sign-in, sign in as admin and give"$'\n'"yourself the group Admin: $site/admin/users"
+  fi
+  if [ "$TRIAL" -eq 1 ]; then next_step "After some days, see who would move, and switch over: $site/admin/group-rules"
+  elif [ -n "$RULES" ]; then next_step "After some sign-ins, see whether the rules fit anybody: $site/admin/group-rules"; fi
+  [ "$1" = install ] || return 0
+  next_step "Add your first model server: $site/admin/backends"
+  next_step "Before others sign in, read the user agreement and set the time zone"$'\n'"($site/admin/settings) and your organization's name"$'\n'"($site/admin/branding)"
+  if [ -n "$LATER" ]; then
+    address=$(redirect_address "$LATER")
+    [ "$LATER" != saml ] || address="$address (entity ID $(entity_id))"
+    next_step "For sign-in with $(provider_name "$LATER"), register this address there, then start"$'\n'"./install.sh again and choose 2: $address"
+  elif [ -z "$SSO" ]; then next_step "For sign-in with your organization's accounts, start ./install.sh again and choose 2"; fi
+  [ "$CERT_KIND" != self-signed ] || next_step "Before real use, get a certificate, start ./install.sh again and choose 3"
+  next_step 'Back up the databases regularly: deploy/DEPLOYMENT.md, "Backup and Restore"'
 }
 
 rollback_note() {  # from-version backup-dir old-commit
@@ -1467,9 +1718,381 @@ it the image is much smaller. You can change this later."
 }
 yes_or_no() { if [ "$1" = true ]; then echo yes; else echo no; fi; }
 
-PLAN_LINES=5   # the lines of the summary that can be changed
+# --- the questions about sign-in and groups -------------------------------------------------
+#
+# The values wait in NEW_<KEY of .env>. A provider's q_ function asks for its
+# values and tries them; status 1 means that the person does not have them yet.
+
+SSO=            # the provider that is set up in this run
+LATER=          # the one that was left for later
+SETTLED=        # the keys that are answered, while the others are asked again
+ADMIN_EMAIL=    # of the person who gets the account admin at the first sign-in
+DECIDES=mindrouter   # who decides about groups: mindrouter, both or entra
+RULES=          # OBJECT-ID=GROUP OBJECT-ID=GROUP, the first that fits counts
+ENTRA_ON=0      # 1: a running install has Entra already
+NOW_RULES=0     # the number of rules it has
+GROUP_LIST=     # the groups it has, a line each: name, space, title
+
+fresh_groups() {  # those of a new database, without the administrators' (a test compares)
+  printf '%s\n' "students Students" "staff Staff" "faculty Faculty" "researchers Researchers" "nerds Nerds" "other Other"
+}
+
+provider_keys() {  # what .env needs for a provider, all of it from questions
+  case "$1" in
+    entra) echo AZURE_AD_TENANT_ID AZURE_AD_CLIENT_ID AZURE_AD_CLIENT_SECRET ;;
+    google) echo GOOGLE_SSO_CLIENT_ID GOOGLE_SSO_CLIENT_SECRET GOOGLE_SSO_HOSTED_DOMAIN ;;
+    oidc) echo OIDC_SSO_ISSUER OIDC_SSO_CLIENT_ID OIDC_SSO_CLIENT_SECRET ;;
+    saml) echo SAML_IDP_METADATA_URL ;;
+  esac
+}
+
+# Provider and group answers that do not fit together end an unattended run
+# before anything else happens.
+check_sign_in_answers() {
+  local name
+  if given GROUP_RULES; then
+    case "$(lower "$(answer GROUPS)")" in both|entra) ;; *) die "$EXIT_USAGE" "MR_INSTALL_GROUP_RULES needs MR_INSTALL_GROUPS=both or MR_INSTALL_GROUPS=entra" ;; esac
+  fi
+  if interactive || given SSO || { [ -f "$STATE_FILE" ] && given GROUPS; }; then return 0; fi
+  for name in $(usage | grep -oE 'MR_INSTALL_(ENTRA|GOOGLE|OIDC|SAML|GROUP)[A-Z_]*'); do
+    ! given "${name#MR_INSTALL_}" || die "$EXIT_USAGE" "$name needs MR_INSTALL_SSO (entra, google, oidc or saml)"
+  done
+  [ "$MODE" != sso ] || die "$EXIT_USAGE" "MR_INSTALL_SSO is missing (none, entra, google, oidc or saml)"
+}
+
+chk_provider() {
+  [ "$(lower "$ANSWER")" != none ] || ANSWER=
+  [ -n "$ANSWER" ] || return 0
+  chk_choice || return 1
+  if [ "$ANSWER" = google ] && is_ip "$HOST"; then WHY="Google does not accept an IP address. Give this host a name first."; return 1; fi
+}
+
+q_sign_in() {
+  local prompt="Which one? (1-4, Enter = none for now)"
+  [ -z "$SSO" ] || prompt="Which one? (1-4, or the word none)"
+  CHOICES="entra google oidc saml"
+  intro SSO 'People can sign in with the account they already have at your organization, if
+MindRouter is registered there. "admin" can always sign in with the password.
+  1  Microsoft Entra (Microsoft 365, Azure AD)
+  2  Google Workspace
+  3  OpenID Connect (Okta, Keycloak, Auth0, CILogon)
+  4  SAML 2.0 (Shibboleth, AD FS)'
+  ask SSO "$prompt" "$SSO" chk_provider
+  SSO=$ANSWER LATER=
+  [ -n "$SSO" ] && ! q_provider || return 0
+  ok "$(provider_name "$SSO") is left for later. What to register there is shown again at the end."
+  LATER=$SSO SSO=
+}
+
+q_provider() {  # the values of SSO; status 1, and nothing kept: later
+  local key
+  SETTLED=
+  "q_$SSO" && return 0
+  for key in $(provider_keys "$SSO"); do setv NEW "$key" ''; done
+  return 1
+}
+
+# One value of a provider. Enter keeps the one that is there; where none is, it
+# means "later", and an unattended run ends.
+need() {  # answer-name KEY prompt check [secret]
+  local hidden=${5:+hidden; } hint="Enter = I do not have it yet"
+  case "$SETTLED" in *" $2 "*) return 0 ;; esac
+  PRESENT=$(getv NEW "$2")
+  [ -z "$PRESENT" ] || hint=${5:+Enter = keep the present one}
+  ask "$1" "$3${hint:+ ($hidden$hint)}" "$PRESENT" "$4" "${5:-}"
+  if [ -z "$ANSWER" ]; then
+    interactive || die "$EXIT_USAGE" "MR_INSTALL_$1 is missing"
+    return 1
+  fi
+  [ -z "$hidden" ] || [ "$GIVEN" -eq 1 ] || [ "$ANSWER" = "$PRESENT" ] || ok "${#ANSWER} characters"
+  setv NEW "$2" "$ANSWER"
+  SETTLED="$SETTLED $2 "
+}
+
+refuse() {  # answer-name KEY why: the next need() asks for this value again
+  say "refused"
+  if ! interactive || { [ "$RETYPE" -eq 0 ] && given "$1"; }; then die "$EXIT_USAGE" "MR_INSTALL_$1: $3"; fi
+  complain "$3"
+  setv NEW "$2" ''
+  SETTLED=${SETTLED// $2 /}
+  return 1
+}
+
+# What to do at the provider first. Short, when its values are there already.
+steps() {  # provider
+  local address
+  address=$(redirect_address "$1")
+  case "$1$(getv NEW AZURE_AD_CLIENT_SECRET)" in entra?*)
+    cat <<EOF
+At https://entra.microsoft.com , App registrations > your app:
+  - Authentication: this redirect address must be there, exactly:
+      $address
+  - For a new secret: Certificates & secrets > New client secret. Copy its "Value"
+    at once: it is shown only now. Write down when it expires.
+EOF
+    return ;;
+  esac
+  case "$1" in
+    entra) cat <<EOF
+MindRouter must be registered in Entra once. That needs the role "Cloud
+Application Administrator"; a colleague who has it can do it for you. At
+https://entra.microsoft.com :
+  1. Entra ID > App registrations > New registration. Any name; accounts:
+     "Single tenant only". Then Register.
+  2. Authentication > Add Redirect URI > Web. Enter exactly:
+       $address
+  3. API permissions > Grant admin consent. Add no other permission.
+  4. Certificates & secrets > New client secret. Copy its "Value" at once: it is
+     shown only now. Write down when it expires; you need a new one by then.
+  5. Overview: here are the two IDs for the next questions.
+EOF
+      ;;
+    google) cat <<EOF
+MindRouter must be registered at Google once. At https://console.cloud.google.com ,
+menu "Google Auth Platform":
+  1. Audience: "Internal" if everybody has an account in your Google Workspace,
+     otherwise "External".
+  2. Clients > Create client > Web application. Authorized redirect URI, exactly:
+       $address
+  3. Copy the client ID and the client secret at once. Google does not show the
+     secret in full again.
+EOF
+      ;;
+    oidc) cat <<EOF
+At your provider, register a confidential web client (authorization code):
+  Callback address:  $address
+  Scopes:            openid profile email
+  PKCE:              not required (MindRouter does not use it)
+EOF
+      ;;
+    saml) cat <<EOF
+Give these values to the administrator of your identity provider:
+  Entity ID:    $(entity_id)
+  Reply (ACS):  $address
+  Assertions:   signed, not encrypted
+  NameID:       persistent
+  Attributes:   named mail, displayName and eduPersonPrincipalName
+Encryption or other names: docs/sso-configuration.md.
+EOF
+      ;;
+  esac
+}
+
+q_entra() {
+  intro ENTRA_CLIENT_SECRET "$(steps entra)"$'\n'
+  while :; do
+    need ENTRA_TENANT_ID AZURE_AD_TENANT_ID "Directory (tenant) ID" chk_id || return 1
+    need ENTRA_CLIENT_ID AZURE_AD_CLIENT_ID "Application (client) ID" chk_id || return 1
+    need ENTRA_CLIENT_SECRET AZURE_AD_CLIENT_SECRET 'Client secret, the "Value"' chk_secret secret || return 1
+    ! try_entra || return 0
+  done
+}
+
+# Asks Microsoft for a token with the three values, and throws it away. The
+# secret goes in on standard input.
+try_entra() {
+  local out code
+  printf 'Asking Microsoft... ' >&3
+  out=$(getv NEW AZURE_AD_CLIENT_SECRET | curl -s --max-time 15 \
+    "https://login.microsoftonline.com/$(getv NEW AZURE_AD_TENANT_ID)/oauth2/v2.0/token" \
+    -d grant_type=client_credentials --data-urlencode "client_id=$(getv NEW AZURE_AD_CLIENT_ID)" \
+    --data-urlencode client_secret@- --data-urlencode "scope=https://graph.microsoft.com/.default" 2>/dev/null) || out=
+  case "$out" in *'"access_token"'*) say "ok: the tenant, the app and the secret are right"; return 0 ;; esac
+  code=$(printf '%s' "$out" | sed -n 's/.*"error_codes": *\[\([0-9]*\).*/\1/p')
+  case "$code" in
+    90002) refuse ENTRA_TENANT_ID AZURE_AD_TENANT_ID "There is no organization with this tenant ID. (AADSTS90002)" ;;
+    700016) refuse ENTRA_CLIENT_ID AZURE_AD_CLIENT_ID "Your organization has no app with this client ID. (AADSTS700016)" ;;
+    7000215) refuse ENTRA_CLIENT_SECRET AZURE_AD_CLIENT_SECRET "The IDs are right, but the secret is wrong. Copy the column \"Value\", not \"Secret ID\". (AADSTS7000215)" ;;
+    7000222) refuse ENTRA_CLIENT_SECRET AZURE_AD_CLIENT_SECRET "The secret has expired. Make a new client secret in Entra. (AADSTS7000222)" ;;
+    '') say "no answer"
+      complain "This server cannot reach login.microsoftonline.com. MindRouter needs that address and"$'\n'"graph.microsoft.com, or nobody can sign in with Entra." ;;
+    *) say "not clear"; complain "Microsoft answered with the number $code: https://login.microsoftonline.com/error?code=$code" ;;
+  esac
+}
+
+q_google() {
+  local domain=
+  [ -z "$(getv NEW GOOGLE_SSO_CLIENT_SECRET)" ] || { domain=$(getv NEW GOOGLE_SSO_HOSTED_DOMAIN); domain=${domain:-anyone}; }
+  intro GOOGLE_CLIENT_SECRET "$(steps google)"$'\n'
+  need GOOGLE_CLIENT_ID GOOGLE_SSO_CLIENT_ID "Client ID" chk_google_id || return 1
+  need GOOGLE_CLIENT_SECRET GOOGLE_SSO_CLIENT_SECRET "Client secret" chk_secret secret || return 1
+  intro GOOGLE_DOMAIN "People with an account of which Google Workspace domain may sign in? Without a
+domain, everybody with a Google account gets an account here."
+  ask GOOGLE_DOMAIN 'Domain, such as your-site.edu (or the word "anyone")' "$domain" chk_domain
+  [ "$ANSWER" != anyone ] || ANSWER=
+  setv NEW GOOGLE_SSO_HOSTED_DOMAIN "$ANSWER"
+  ok "noted; the first sign-in shows whether the secret is right"
+}
+
+q_oidc() {
+  intro OIDC_CLIENT_SECRET "$(steps oidc)"$'\n'
+  while :; do
+    need OIDC_ISSUER OIDC_SSO_ISSUER "Issuer address, https://..." chk_address || return 1
+    ! try_oidc || break
+  done
+  need OIDC_CLIENT_ID OIDC_SSO_CLIENT_ID "Client ID" chk_text || return 1
+  need OIDC_CLIENT_SECRET OIDC_SSO_CLIENT_SECRET "Client secret" chk_secret secret || return 1
+  ok "noted; the first sign-in shows whether the secret is right"
+}
+
+# Reads a provider's public page into PAGE. Without an answer: a warning, and
+# the value is kept.
+PAGE=
+read_page() {  # url [options for curl]
+  printf 'Reading %s... ' "$1" >&3
+  PAGE=$(curl -s --max-time 15 -w '\n%{http_code}' "$@" 2>/dev/null) || PAGE=$'\n000'
+  case "${PAGE##*$'\n'}" in
+    000|5??) say "no answer"; warn "MindRouter needs this address, or nobody can sign in."; return 1 ;;
+  esac
+}
+
+try_oidc() {  # the app insists on the same: backend/app/dashboard/sso/oidc.py
+  local issuer page
+  issuer=$(getv NEW OIDC_SSO_ISSUER)
+  issuer=${issuer%/}
+  read_page "$issuer/.well-known/openid-configuration" || return 0
+  page=$(printf '%s' "$PAGE" | tr -d '\n' | sed 's,\\/,/,g' | sed -n 's/.*"authorization_endpoint" *: *"\([^"]*\)".*/\1/p')
+  case "$(lower "$page")/" in
+    /) refuse OIDC_ISSUER OIDC_SSO_ISSUER "There is no OpenID Connect provider at this address." ;;
+    "$(lower "$(printf '%s' "$issuer" | cut -d/ -f1-3)")"/*) say "ok" ;;
+    *) refuse OIDC_ISSUER OIDC_SSO_ISSUER "The sign-in page of this provider is $page. MindRouter accepts it only on the host of the issuer address." ;;
+  esac
+}
+
+q_saml() {
+  intro SAML_METADATA_URL "$(steps saml)"$'\n'
+  while :; do
+    need SAML_METADATA_URL SAML_IDP_METADATA_URL "Metadata address of your identity provider, https://..." chk_address || return 1
+    ! try_saml || return 0
+  done
+}
+
+try_saml() {
+  local providers
+  read_page "$(getv NEW SAML_IDP_METADATA_URL)" -L || return 0
+  providers=$(printf '%s' "$PAGE" | tr '\r\n\t' '   ' | { grep -oE '<([A-Za-z0-9_.-]+:)?EntityDescriptor ' || true; } | wc -l)
+  case "$((providers)):$PAGE" in
+    1:*IDPSSODescriptor*) say "ok" ;;
+    [01]:*) refuse SAML_METADATA_URL SAML_IDP_METADATA_URL "There is no metadata of an identity provider at this address." ;;
+    *) refuse SAML_METADATA_URL SAML_IDP_METADATA_URL "This metadata is for $((providers)) servers. MindRouter needs an address with your identity provider alone." ;;
+  esac
+}
+
+# Whoever signs in with the email address of an account gets that account. So
+# this is asked only where the provider answers for the addresses.
+asks_email() {
+  case "$SSO" in entra|saml) ;; google) [ -n "$(getv NEW GOOGLE_SSO_HOSTED_DOMAIN)" ] ;; *) return 1 ;; esac
+}
+
+q_email() {
+  local again=$RETYPE prompt="Your email address (Enter = nobody for now)"
+  if ! asks_email; then   # no question, but a given address counts
+    ADMIN_EMAIL=
+    given ADMIN_EMAIL || return 0
+    RETYPE=0
+  fi
+  [ -z "$ADMIN_EMAIL" ] || prompt="Your email address (or the word none)"
+  intro ADMIN_EMAIL 'Your own email address at your organization. Whoever signs in with it gets the
+account "admin" with all its rights. Everybody else starts as an ordinary user.'
+  ask ADMIN_EMAIL "$prompt" "$ADMIN_EMAIL" chk_email
+  ADMIN_EMAIL=$ANSWER RETYPE=$again
+}
+
+q_groups() {
+  local offer=1
+  case "$DECIDES" in both) offer=2 ;; entra) offer=3 ;; esac
+  RULES=
+  if [ "$SSO" != entra ] && [ "$ENTRA_ON" -eq 0 ]; then
+    DECIDES=mindrouter
+    if ! interactive && given GROUPS && [ "$(lower "$(answer GROUPS)")" != mindrouter ]; then
+      die "$EXIT_USAGE" "MR_INSTALL_GROUPS=$(answer GROUPS) needs sign-in with Microsoft Entra (MR_INSTALL_SSO=entra)"
+    fi
+    return 0
+  fi
+  intro GROUPS 'Each person is in one MindRouter group, which sets how much they may use. Who
+decides which group that is? You can change this at any time.
+  1  MindRouter. New people are put into Students, Faculty or Staff by their job
+     title in Entra, all others into Other. Later you can move them.
+  2  Entra rules, with exceptions. You say which Entra group belongs to which
+     MindRouter group. That is looked up each time a person signs in. If you
+     choose a group for somebody by hand, your choice counts.
+  3  Entra rules only. As 2, but without exceptions: whoever is in none of the
+     Entra groups gets Other.'
+  CHOICES="mindrouter both entra"
+  ask GROUPS "Who decides? (1-3)" "$offer" chk_choice
+  DECIDES=$ANSWER
+  [ "$DECIDES" = mindrouter ] || q_rules
+}
+
+chk_rule() {  # the Entra group of a rule; blank: no more rules
+  [ -n "$ANSWER" ] || return 0
+  PRESENT=
+  chk_id || return 1
+  case " $RULES" in *" $ANSWER="*) WHY="There is a rule for this Entra group already." ;; esac
+  [ -z "$WHY" ]
+}
+
+chk_group() { [ -n "$ANSWER" ] || ANSWER=-; chk_choice; }
+
+group_title() { printf '%s\n' "$GROUP_LIST" | awk -v name="$1" '$1 == name {sub(/^[^ ]* /, ""); print}'; }
+
+q_rules() {
+  local id name text='' n=0 enough="no rules yet"
+  GROUP_LIST=${GROUP_LIST:-$(fresh_groups)}
+  CHOICES=$(printf '%s\n' "$GROUP_LIST" | cut -d' ' -f1 | tr '\n' ' ')
+  if [ "$RETYPE" -eq 0 ] && given GROUP_RULES || ! interactive; then read_rules; return; fi
+  for name in $CHOICES; do n=$((n + 1)) text="$text  $n $(group_title "$name")"; done
+  text=$(printf 'These people get:%s' "$text" | fold -s -w 84 | sed 's/^/      /')
+  say ""
+  say 'Now the rules. If a person fits several, the first one counts, so begin with the
+group that may use the most. Enter the "Object ID" of each Entra group; it is at
+Entra ID > Groups > All groups > the group. Use only groups that people cannot
+join by themselves.'
+  for ((n = 1; n <= 20; n++)); do
+    say ""
+    ask - "Rule $n: Object ID of the Entra group (Enter = $enough)" "" chk_rule
+    [ -n "$ANSWER" ] || break
+    id=$ANSWER enough="no more rules"
+    say "$text"
+    ask - "      Which MindRouter group? (1-$(printf '%s\n' "$GROUP_LIST" | wc -l | tr -d ' '))" "" chk_group
+    RULES="$RULES$id=$ANSWER "
+  done
+  [ -z "$RULES" ] || return 0
+  DECIDES=mindrouter
+  ok "no rules yet, so MindRouter decides for now. Add rules and switch over here:"
+  say "      https://$HOST/admin/group-rules"
+}
+
+read_rules() {  # those that were given up front
+  local given_rules rule
+  given_rules=$(answer GROUP_RULES || true)
+  set -f   # no file names for a *
+  for rule in $given_rules; do
+    WHY='' GIVEN=1 ANSWER=${rule%%=*} ANSWER=${ANSWER:--}
+    if chk_rule; then ANSWER=${rule#*=}; chk_choice || true; fi
+    [ -z "$WHY" ] || die "$EXIT_USAGE" "MR_INSTALL_GROUP_RULES: $rule: $WHY"
+    RULES="$RULES$(lower "${rule%%=*}")=$ANSWER "
+  done
+  set +f
+  [ "$(printf '%s' "$RULES" | wc -w)" -le 20 ] || die "$EXIT_USAGE" "MR_INSTALL_GROUP_RULES: there can be at most 20 rules"
+  [ -n "$RULES" ] || [ "$NOW_RULES" -gt 0 ] || die "$EXIT_USAGE" "MR_INSTALL_GROUP_RULES is missing: MR_INSTALL_GROUPS=$DECIDES needs at least one rule"
+}
+
+decides_title() {
+  case "$1" in both) echo "Entra rules, with exceptions" ;; entra) echo "Entra rules only" ;; *) echo "MindRouter decides" ;; esac
+}
+
+plan_rules() {
+  local rule n=0
+  for rule in $RULES; do
+    n=$((n + 1))
+    say "$(printf '       %-14sEntra group %s: %s' "rule $n" "${rule%%=*}" "$(group_title "${rule#*=}")")"
+  done
+}
+
+PLAN_LINES=   # how many lines of the summary can be changed
 plan() {
-  local cert=$CERT admin=", with your password"
+  local cert=$CERT admin=", with your password" sign_in='"admin" with the password'
   if [ "$KEEP_CERT" -eq 1 ]; then cert="nginx/ssl/fullchain.crt, already here"; fi
   if [ "$ADMIN_PASSWORD_GENERATED" -eq 1 ]; then admin="; the password is made now and shown at the end"; fi
   say ""
@@ -1479,16 +2102,35 @@ plan() {
   say "  3  Data            $DATA_DIR"
   say "  4  Administrator   admin$admin"
   say "  5  LibreOffice     $(yes_or_no "$LIBREOFFICE")"
+  PLAN_LINES=6
+  [ -z "$SSO" ] || sign_in="$(provider_name "$SSO"), and $sign_in"
+  say "  6  Sign-in         $sign_in${LATER:+ ($(provider_name "$LATER") later)}"
+  [ -n "$SSO" ] && { asks_email || [ -n "$ADMIN_EMAIL" ]; } || return 0
+  PLAN_LINES=7
+  if [ -n "$ADMIN_EMAIL" ]; then say "  7  Your email      $ADMIN_EMAIL gets the account \"admin\""
+  else say '  7  Your email      not given: nobody gets the account "admin" by signing in'; fi
+  [ "$SSO" = entra ] || return 0
+  PLAN_LINES=8
+  say "  8  Groups          $(decides_title "$DECIDES")"
+  plan_rules
 }
 
 change_line() {  # number: asks the question behind that line of the summary again
+  local before=$SSO
   case "$1" in
-    1) q_hostname; review_certificate ;;
+    1) q_hostname
+      review_certificate
+      if [ "$SSO" = google ] && is_ip "$HOST"; then warn "Google does not accept an IP address, so this sign-in is left out."; SSO=
+      elif [ -n "$SSO" ]; then ok "this address must be registered at $(provider_name "$SSO"): $(redirect_address "$SSO")"; fi ;;
     2) q_certificate ;;
     3) q_data ;;
     4) q_password ;;
     5) q_libreoffice ;;
+    6) q_sign_in ;;
+    7) q_email ;;
+    8) q_groups ;;
   esac
+  [ "$SSO" = "$before" ] || { q_email; q_groups; }
 }
 
 chk_go() {
@@ -1510,7 +2152,7 @@ go_ahead() {
     say "The installation takes a while$rest"
     drop_typed_ahead
     RETYPE=1
-    ask INSTALL_NOW "Install now? (yes, no, or a number to change that line)" yes chk_go
+    ask - "Install now? (yes, no, or a number to change that line)" yes chk_go
     case "$ANSWER" in
       yes) break ;;
       no) say "Nothing was changed."; exit "$EXIT_REFUSED" ;;
@@ -1533,6 +2175,9 @@ ask_everything() {
   q_data
   q_password
   q_libreoffice
+  q_sign_in
+  q_email
+  q_groups
   go_ahead
 }
 
@@ -1553,17 +2198,38 @@ set_aside_leftovers() {
   fi
 }
 
+provider_settings() {  # the values of SSO as settings for a new .env
+  local key
+  [ -n "$SSO" ] || return 0
+  for key in $(provider_keys "$SSO"); do setv MRO "$key" "$(env_quote "$(getv NEW "$key")")"; done
+  [ "$SSO" != saml ] || setv MRO SAML_SP_ENTITY_ID "$(entity_id)"
+}
+
+say_answers_unused() {
+  if given SSO || given GROUPS; then
+    say "The answers for sign-in and groups are for a first install and for --sso. This run leaves both as they are."
+  fi
+}
+
 do_install() {  # [resume]
   local resuming=0
   [ "${1:-}" != resume ] || resuming=1
   if [ "$resuming" -eq 1 ]; then
     load_state_answers
     say "Carrying on with the install that stopped before it finished ($HOST)."
+    say_answers_unused
+    SSO=$(providers_on | head -n 1)
+    ADMIN_EMAIL=$(state_get PENDING_ADMIN_EMAIL)
+    DECIDES=$(state_get PENDING_GROUPS)
+    DECIDES=${DECIDES:-mindrouter}
+    RULES=$(state_get PENDING_GROUP_RULES)
+    ! given ADMIN_EMAIL || q_email
     preflight "$DATA_DIR" "$HOST" 0
     [ -s "$KEY_FILE" ] || q_password
     [ -s "$CERT_FILE" ] && [ -s "$CERT_KEY" ] || KEEP_CERT=0
   else
     say "This installs MindRouter on this host."
+    check_sign_in_answers
     preflight "" "" 0
     ask_everything
     PROJECT=$(default_project)
@@ -1576,7 +2242,8 @@ do_install() {  # [resume]
   if [ "$KEEP_CERT" -eq 0 ]; then install_certificate; else ok "the certificate in nginx/ssl stays"; fi
   printf 'Writing .env... ' >&3
   OLD_KEYS=
-  [ "$resuming" -eq 0 ] || load_existing   # keeps the passwords the databases were created with
+  if [ "$resuming" -eq 1 ]; then load_existing   # keeps the passwords the databases were created with
+  else provider_settings; fi
   resolve_settings
   RESUME=install
   trap '' INT TERM HUP   # .env without .install-state would look like an install made by hand
@@ -1594,10 +2261,15 @@ do_install() {  # [resume]
   start_databases
   migrate
   [ -s "$KEY_FILE" ] || create_admin
+  # Before anybody can sign in and get another group.
+  [ -z "$RULES" ] || save_groups || die "$EXIT_FAILED" "the rules for groups were not saved: $WHY
+Start ./install.sh again to try it once more. To go on without rules, first take the two lines
+with PENDING_GROUP out of .install-state."
   start_all
   RESUME=
   write_state install "$(repo_version)"
   verify
+  [ -z "$SSO" ] || check_sign_in "$SSO"
   summary install
 }
 
@@ -1618,6 +2290,7 @@ do_adopt() {
 not from $COMPOSE_NAME. The installer manages only the production stack in
 $COMPOSE_NAME, so it leaves this install alone. Nothing was changed." ;;
   esac
+  say_answers_unused
   PROJECT=$EXISTING_PROJECT
   OLD_KEYS=
   load_existing
@@ -1745,6 +2418,7 @@ resolve_ref() {  # ref -> full ref
 }
 
 do_upgrade() {
+  say_answers_unused
   load_state_answers
   local current target ref full old_commit new_commit
   current=$(repo_version)
@@ -1977,6 +2651,14 @@ providers_on() {  # as backend/app/settings.py decides it
     || all_set SAML_SP_ENTITY_ID SAML_IDP_ENTITY_ID SAML_IDP_SSO_URL SAML_IDP_X509_CERT; then echo saml; fi
 }
 
+is_on() { providers_on | has_line -x "$1"; }  # provider
+
+provider_names() {  # of all that are on, in one line
+  local provider list=
+  for provider in $(providers_on); do list="$list${list:+, }$(provider_name "$provider")"; done
+  printf '%s' "$list"
+}
+
 provider_name() {
   case "$1" in
     entra) echo "Microsoft Entra" ;;
@@ -1986,17 +2668,209 @@ provider_name() {
   esac
 }
 
-redirect_address() {  # provider -> the address that must be registered there
-  local key path value
+# The address that must be registered at a provider. Before the first install
+# has its state, a .env that lies there is not in use.
+ENTRA_ADDRESS=   # the one that this run is going to set
+redirect_address() {  # provider
+  local key path value=
   case "$1" in
     entra) key=AZURE_AD_REDIRECT_URI path=/login/azure/authorized ;;
     google) key=GOOGLE_SSO_REDIRECT_URI path=/login/google/authorized ;;
     oidc) key=OIDC_SSO_REDIRECT_URI path=/login/oidc/authorized ;;
     saml) key=SAML_SP_ACS_URL path=/login/saml/acs ;;
   esac
-  value=$(env_value "$key")
+  [ ! -f "$STATE_FILE" ] || value=$(env_value "$key")
+  [ "$1" != entra ] || value=${ENTRA_ADDRESS:-$value}
   value=${value:-$path}
   case "$value" in /*) printf 'https://%s%s' "$HOST" "$value" ;; *) printf '%s' "$value" ;; esac
+}
+
+entity_id() {  # the name by which a SAML identity provider knows this MindRouter
+  local value=
+  [ ! -f "$STATE_FILE" ] || value=$(env_value SAML_SP_ENTITY_ID)
+  printf '%s' "${value:-https://$HOST/saml/metadata}"
+}
+
+# --- sign-in on a running install ------------------------------------------------------------
+
+NEW_PROVIDER=1   # 0: SSO was on before this run
+TRIAL=0          # 1: the rules are only tried
+
+show_sign_in() {
+  local n=0 provider state
+  say ""
+  say "People can sign in to https://$HOST with a local account and with:"
+  for provider in entra google oidc saml; do
+    n=$((n + 1)) state=off
+    ! is_on "$provider" || state=on
+    say "$(printf '  %d  %-19s%s' "$n" "$(provider_name "$provider")" "$state")"
+  done
+  [ -z "$NOW_DECIDES" ] || say "$(printf '  5  %-19s%s' Groups "$(now_groups)")"
+}
+
+# Entra needs the whole address. One that names another host than this install
+# is the example's, or from before a change of name.
+set_entra_address() {
+  local base
+  base=$(env_value APP_BASE_URL)
+  base=${base:-https://$HOST}
+  base=${base%/}
+  case "$(lower "$(env_value AZURE_AD_REDIRECT_URI)")" in "$(lower "$base")"/*) ;; *) ENTRA_ADDRESS=$base/login/azure/authorized ;; esac
+}
+
+change_provider() {  # asks for the values of SSO, and prepares CHANGES; status 1: later
+  local key other
+  ! is_on "$SSO" || NEW_PROVIDER=0
+  for other in $(providers_on); do
+    [ "$NEW_PROVIDER" -eq 1 ] || break
+    complain "Who signs in with $(provider_name "$other") today cannot use $(provider_name "$SSO")"$'\n'"with the same email address."
+  done
+  for key in $(provider_keys "$SSO"); do setv NEW "$key" "$(env_value "$key")"; done
+  [ "$SSO" != entra ] || set_entra_address
+  if ! q_provider; then
+    say "Nothing was changed. When you have it, start ./install.sh again."
+    return 1
+  fi
+  for key in $(provider_keys "$SSO"); do will_set "$key" "$(getv NEW "$key")"; done
+  [ -z "$ENTRA_ADDRESS" ] || will_set AZURE_AD_REDIRECT_URI "$ENTRA_ADDRESS"
+  [ "$SSO" != saml ] || will_set SAML_SP_ENTITY_ID "$(entity_id)"
+}
+
+# Prepares a change of who decides: SAVE_GROUPS. Rules that are there already
+# are changed on the page for it, where they can be put in order.
+SAVE_GROUPS=0
+change_groups() {
+  local page="https://$HOST/admin/group-rules"
+  if [ -z "$NOW_DECIDES" ] && ! read_groups; then
+    interactive || die "$EXIT_FAILED" "cannot read the groups of this install; details: $LOG_FILE_PATH"
+    warn "cannot read the groups of this install. Who decides about them can be set here: $page"
+    return 0
+  fi
+  if ! given GROUPS && [ "$NOW_RULES" -gt 0 ]; then
+    say ""
+    say "Groups: $(now_groups). Change the rules, or who decides, here:"
+    say "  $page"
+    return 0
+  fi
+  DECIDES=$NOW_DECIDES
+  q_groups
+  [ -n "$RULES" ] || [ "$DECIDES" != "$NOW_DECIDES" ] || return 0
+  SAVE_GROUPS=1
+  if [ "$NOW_PEOPLE" -gt 0 ] && [ -n "$RULES" ] && ! given GROUPS; then
+    TRIAL=1
+    say ""
+    say "People sign in with Entra here already, so the rules are tried first: nobody is
+moved. After some days, see who would move, and switch over, here:
+  $page"
+  fi
+}
+
+confirm_sign_in() {  # the summary and the last question, when anything was typed
+  local question="Save the rules? (yes/no)" state="new values"
+  [ "$TYPED" -eq 1 ] || return 0
+  say ""
+  say "Please check. Nothing has been changed yet."
+  if [ ${#CHANGES[@]} -gt 0 ]; then
+    [ "$NEW_PROVIDER" -eq 0 ] || state="switched on"
+    say "     Sign-in         $(provider_name "$SSO"): $state"
+    question="Save and restart now? (yes/no)"
+  fi
+  if [ "$SAVE_GROUPS" -eq 1 ]; then
+    if [ "$TRIAL" -eq 1 ]; then say "     Groups          MindRouter decides; the rules are only tried"
+    else say "     Groups          $(decides_title "$DECIDES")"; fi
+    plan_rules
+  fi
+  say ""
+  [ ${#CHANGES[@]} -eq 0 ] || say "MindRouter restarts for this. Running requests get a minute to finish, and people
+stay signed in."
+  drop_typed_ahead
+  ask - "$question" yes chk_yes_no
+  [ "$ANSWER" = yes ] || { say "Nothing was changed."; exit "$EXIT_REFUSED"; }
+}
+
+do_sign_in() {
+  local version
+  check_sign_in_answers
+  load_state_answers
+  preflight_basics
+  [ "$(health app)" = healthy ] || die "$EXIT_REFUSED" "MindRouter does not run (app: $(health app)). Start it first: docker compose up -d"
+  version=$(running_version)
+  [ "$version" = "$(repo_version)" ] || die "$EXIT_REFUSED" "MindRouter runs ${version:-an unknown version}, but this checkout is $(repo_version). Finish the update first (deploy/DEPLOYMENT.md, Update Application)."
+  if is_on entra; then ENTRA_ON=1; read_groups || true; fi
+  if [ "$(lower "$(answer SSO || true)")" = none ]; then
+    say "Nothing was changed. This does not switch sign-in off: docs/sso-configuration.md"
+    [ "$JSON" -eq 0 ] || summary sso
+    return
+  fi
+
+  drop_typed_ahead
+  CHOICES="entra google oidc saml${NOW_DECIDES:+ groups}"
+  if interactive && ! given SSO; then show_sign_in; fi
+  ask SSO "Set up or change which one? (1-$(printf '%s' "$CHOICES" | wc -w | tr -d ' '), Enter = nothing)" "" chk_provider
+  SSO=$ANSWER
+  if [ "$SSO" = groups ]; then SSO=; change_groups
+  elif [ -n "$SSO" ]; then
+    change_provider || return 0
+    if given GROUPS || { [ "$SSO" = entra ] && [ "$NEW_PROVIDER" -eq 1 ] && interactive; }; then change_groups; fi
+  elif given GROUPS; then change_groups
+  fi
+  if [ ${#CHANGES[@]} -eq 0 ] && [ "$SAVE_GROUPS" -eq 0 ]; then
+    say "${SSO:+These values are in use already. }Nothing was changed."
+    [ "$JSON" -eq 0 ] || summary sso
+    return
+  fi
+  confirm_sign_in
+  say ""
+  if [ ${#CHANGES[@]} -gt 0 ]; then
+    https_answers || MUST_ANSWER=0
+    change_settings sso
+  fi
+  if [ "$SAVE_GROUPS" -eq 1 ]; then
+    if [ "$TRIAL" -eq 1 ]; then save_groups trial; else save_groups; fi \
+      || vfail "the rules were not saved: $WHY. Set them here: https://$HOST/admin/group-rules"
+  fi
+  verify
+  [ -z "$SSO" ] || check_sign_in "$SSO"
+  summary sso
+}
+
+# --- the menu ---------------------------------------------------------------------------
+
+fetch_releases() {  # without waiting long: this is only for the menu
+  local limit=
+  ! timeout --foreground 5 true 2>/dev/null || limit="timeout --foreground 30"
+  $limit git -C "$REPO_DIR" fetch --quiet --tags --force origin </dev/null >>"$LOG_FILE_PATH" 2>&1
+}
+
+do_menu() {
+  local newest='' first="Check that everything works" on
+  load_state_answers
+  say ""
+  say "MindRouter $(state_get INSTALLED_VERSION) is installed here: https://$HOST"
+  printf 'Looking for a newer release... ' >&3
+  if fetch_releases; then
+    newest=$(newest_tag)
+    newest=${newest#v}
+    [ -n "$newest" ] && ! ver_ge "$(repo_version)" "$newest" || newest=
+    say "${newest:-none}"
+  else say "could not look"; fi
+  [ -z "$newest" ] || first="Upgrade to $newest (both databases are backed up first; MindRouter is away
+     for a few minutes)"
+  on=$(provider_names)
+  say ""
+  say "  1  $first"
+  say "  2  Sign-in and groups (now: ${on:-local accounts only})"
+  say "  3  Hostname, certificate or LibreOffice"
+  say "  4  Show what is installed"
+  drop_typed_ahead
+  CHOICES="upgrade sign-in settings status"
+  ask - "Your choice (1-4)" 1 chk_choice
+  case "$ANSWER" in
+    upgrade) if [ -n "$newest" ]; then do_upgrade; else verify; summary status; fi ;;
+    sign-in) do_sign_in ;;
+    settings) do_reconfigure ;;
+    status) do_status ;;
+  esac
 }
 
 # --- reconfigure and status -------------------------------------------------------------
@@ -2019,6 +2893,7 @@ move_addresses() {  # old-hostname
 }
 
 do_reconfigure() {
+  say_answers_unused
   load_state_answers
   local old_host=$HOST old_lo=$LIBREOFFICE provider note
   say "This changes the hostname, the certificate or LibreOffice."
@@ -2054,9 +2929,9 @@ do_status() {
   [ -f "$STATE_FILE" ] || die "$EXIT_USAGE" "MindRouter was not installed with this installer here (no .install-state)"
   load_state_answers
   [ -z "$(state_get UNDO_DIR)" ] || warn "a change of settings did not finish; the next ./install.sh puts the previous ones back"
-  local svc states='' version
+  local svc states='' version on
   for svc in nginx app mariadb mariadb-archive redis; do states="$states $svc=$(health "$svc")"; done
-  version=$(compose exec -T app python -c 'from backend.app.settings import get_settings; print(get_settings().app_version)' 2>/dev/null | tr -d '\r' | tail -n 1 || true)
+  version=$(running_version)
   if [ "$JSON" -eq 1 ]; then
     printf '{"installed_version": %s, "running_version": %s, "url": %s, "libreoffice": %s, "certificate": %s, "data_dir": %s, "updated_at": %s, "services": {' \
       "$(json_str "$(state_get INSTALLED_VERSION)")" "$(json_str "${version:-unknown}")" "$(json_str "https://$HOST")" \
@@ -2067,13 +2942,17 @@ do_status() {
       printf '%s: %s' "$(json_str "${kv%%=*}")" "$(json_str "${kv#*=}")"
       first=0
     done
-    printf '}}\n'
+    printf '}'
+    json_sign_in
+    printf '}\n'
     return
   fi
   say "MindRouter at https://$HOST"
   say "  Installed:    $(state_get INSTALLED_VERSION) (last run: $(state_get LAST_RUN), $(state_get UPDATED_AT))"
   say "  Running:      ${version:-not running}"
   say "  LibreOffice:  $([ "$LIBREOFFICE" = true ] && echo included || echo 'not included')"
+  on=$(provider_names)
+  say "  Sign-in:      ${on:+$on, and }local accounts"
   say "  Certificate:  $CERT_KIND"
   say "  Data:         $DATA_DIR"
   say "  Services:    $states"
@@ -2108,6 +2987,7 @@ main() {
   log "=== install.sh $(repo_version) $*"
   trap stopped INT TERM HUP
   trap at_exit EXIT
+  [ -z "$ANSWERS_FILE" ] || [ "$UPGRADE_CONTINUE" -eq 1 ] || warn_unknown_answers
   command -v docker >/dev/null 2>&1 && pick_docker || true
 
   if [ "$UPGRADE_CONTINUE" -eq 1 ]; then
@@ -2120,9 +3000,22 @@ main() {
         [ -f "$STATE_FILE" ] || die "$EXIT_USAGE" "nothing to reconfigure: MindRouter was not installed with this installer here"
         [ -z "$(state_get RESUME)" ] || die "$EXIT_REFUSED" "the last run did not finish; run ./install.sh to carry on with it first"
         show_banner; do_reconfigure ;;
+      sso)
+        show_banner
+        case "$(state_get RESUME)" in
+          install) resume_run ;;
+          ?*) die "$EXIT_REFUSED" "the last run did not finish; run ./install.sh to carry on with it first" ;;
+          *) if [ -f "$STATE_FILE" ]; then do_sign_in
+            else
+              preflight_basics
+              ! detect_existing || die "$EXIT_REFUSED" "this MindRouter was not installed with the installer:$EXISTING_WHY run ./install.sh first, which takes it over"
+              do_install
+            fi ;;
+        esac ;;
       auto)
         show_banner
         if [ -f "$STATE_FILE" ] && [ -n "$(state_get RESUME)" ]; then resume_run
+        elif [ -f "$STATE_FILE" ] && [ "$PLAIN" -eq 1 ] && interactive; then do_menu
         elif [ -f "$STATE_FILE" ]; then do_upgrade
         else
           preflight_basics
