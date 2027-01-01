@@ -100,8 +100,12 @@ STAYS = (None, None)
       for g in ("admin", "auditors")
       for m, x, want in [("mindrouter", None, STAYS), ("both", {FACULTY_KEY}, ("faculty", "rule")),
                          ("entra", {FACULTY_KEY}, ("faculty", "rule"))]],
-    ("both", dict(current="faculty", matches=set(), set_by="rule", fallback="admin"), STAYS),
-    ("both", dict(current="faculty", matches=set(), set_by="rule", fallback="auditors"), STAYS),
+    ("both", dict(current="faculty", matches=set(), set_by="rule", fallback="admin"), ("other", "default")),
+    ("both", dict(current="faculty", matches=set(), set_by="rule", fallback="auditors", default="admin"), STAYS),
+    ("both", dict(current="other", matches=set(), unsettled=True, fallback="admin", default="admin"), STAYS),
+    *[(m, dict(current=None, matches=x, fallback="admin", default="auditors"), (None, "default"))
+      for m in ("both", "entra") for x in (set(), None)],
+    ("entra", dict(current=None, matches={FACULTY_KEY}, default="admin"), ("faculty", "rule")),
     # Out of the Entra group: start again like a new person.
     ("both", dict(current="faculty", matches=set(), set_by="rule"), ("students", "job_title")),
     ("mindrouter", dict(current="faculty", matches=None, set_by="rule"), STAYS),
@@ -618,13 +622,23 @@ async def test_an_old_choice_gives_no_rights(db, entra_ready):
     assert (await sign_in(db, {FACULTY_KEY})).group.name == "faculty"
     vip = await crud.get_group_by_name(db, "vip")
     await crud.update_group(db, vip.id, is_admin=True)
-    await db.refresh(user)
-    assert user.pinned_group_id is None
-    user.pinned_group_id = vip.id  # as after a restore, say
-    await db.commit()
     for mode in ("mindrouter", "both", "entra"):
         await switch(db, mode, rules=[FACULTY_RULE])
         assert (await sign_in(db, {FACULTY_KEY})).group.name == "faculty"
+    # Given by mistake and taken back: the choice was not lost.
+    await crud.update_group(db, vip.id, is_admin=False)
+    await switch(db, "both", rules=[FACULTY_RULE])
+    assert (await sign_in(db, {FACULTY_KEY})).group.name == "vip"
+
+
+async def test_a_chosen_group_that_a_rule_gave_too_may_get_rights(db, entra_ready):
+    user = await sign_in(db)
+    await choose(db, user, "vip")
+    await switch(db, "entra", rules=[VIP_RULE])
+    user = await sign_in(db, {VIP_KEY})
+    assert user.group_set_by == "rule"
+    await switch(db, "mindrouter", rules=[])
+    assert (await crud.update_group(db, user.group_id, is_auditor=True)).is_auditor is True
 
 
 async def test_the_default_group_stays_while_only_entra_decides(db, entra_ready):
@@ -733,5 +747,10 @@ async def test_the_preview_does_not_guess_an_unsettled_account(db, entra_ready):
     user.group_classified = False
     a = await switch(db, "mindrouter")
     assert service.preview_counts((await service.preview(db, a))["mindrouter"]) == {"stay": 0, "move": 0, "unknown": 1}
-    await sign_in(db, title=None)  # in person, and no job title decided
+    await switch(db, "mindrouter", trial=True)
+    await sign_in(db, title="Student", matches=None)
+    user.group_classified = False  # as if that had been an app, too
+    await db.commit()
+    assert service.preview_counts((await service.preview(db, a))["mindrouter"])["unknown"] == 1, "no answer yet"
+    await sign_in(db, set(), title=None)  # in person, and no job title decided
     assert service.preview_counts((await service.preview(db, a))["mindrouter"]) == {"stay": 1, "move": 0, "unknown": 0}

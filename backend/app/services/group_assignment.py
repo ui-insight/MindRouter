@@ -165,7 +165,8 @@ async def check_group_may_get_rights(db: AsyncSession, group: Group) -> None:
         )
     placed = (await db.execute(
         select(func.count(User.id)).where(
-            User.group_id == group.id, User.group_set_by == rules.SET_BY_RULE, User.deleted_at.is_(None))
+            User.group_id == group.id, User.group_set_by == rules.SET_BY_RULE, User.deleted_at.is_(None),
+            User.pinned_group_id.is_distinct_from(group.id))  # unless an administrator chose it, too
     )).scalar_one()
     if placed:
         raise rules.AssignmentError(
@@ -338,6 +339,11 @@ class PreviewRow:
         return self.then is not None and (self.now is None or self.then.id != self.now.id)
 
 
+def changed_since(user: User, group_set_at: datetime) -> bool:
+    """Was the person's group decided anew after a client read it?"""
+    return _utc(user.group_set_at) != _utc(group_set_at)
+
+
 def _answer_of(assignment: Assignment, user: User) -> Optional[Collection[str]]:
     """The stored answer, if it covers every rule there is now."""
     checked, newest = _utc(user.directory_checked_at), assignment.newest_rule_at
@@ -364,7 +370,7 @@ async def preview(db: AsyncSession, assignment: Assignment) -> dict[str, list[Pr
             answer = _answer_of(assignment, user)
             decision = await decide_for(db, assignment, user, answer, groups=groups, mode=mode)
             reason = decision.reason
-            if reason == "keep" and not user.group_classified and user.last_direct_login_at is None:
+            if reason == "keep" and not user.group_classified and answer is None:
                 # An app created the account. The job title decides at the
                 # first sign-in here, and it is not stored.
                 reason = "unknown"

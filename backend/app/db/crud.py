@@ -172,11 +172,6 @@ async def update_group(db: AsyncSession, group_id: int, **kwargs) -> Optional[Gr
         from backend.app.services.group_assignment import check_group_may_get_rights
 
         await check_group_may_get_rights(db, group)
-        # Chosen for people when it was an ordinary group, and they are not in
-        # it now: such a choice must not come back as one of these rights.
-        await db.execute(
-            update(User).where(User.pinned_group_id == group_id, User.group_id != group_id).values(pinned_group_id=None)
-        )
     for key, value in kwargs.items():
         if hasattr(group, key):
             setattr(group, key, value)

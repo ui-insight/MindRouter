@@ -198,6 +198,15 @@ async def test_choosing_and_releasing_a_group_through_the_api(world):
     await w.db.refresh(user)
     assert user.pinned_group_id == user.group_id == staff
 
+    # Read, then decided anew, then everything sent back: that undoes nothing.
+    read = (await w.client.get("/api/admin/users?search=p@example.edu")).json()["users"][0]
+    service.choose(user, await group_id(w, "vip"))
+    await w.db.commit()
+    stale = await w.client.patch(url, json={**read, "pinned_group_id": user.pinned_group_id, "full_name": "Stale"})
+    assert stale.status_code == 409 and "changed since you read it" in stale.json()["detail"]
+    await w.db.refresh(user)
+    assert user.group_id == await group_id(w, "vip") and user.full_name == "Changed"
+
     assert (await w.client.patch(url, json={"pinned_group_id": 3})).status_code == 400
     assert (await w.client.patch(url, json={"pinned_group_id": None, "group_id": 3})).status_code == 400
     assert (await w.client.patch(url, json={"pinned_group_id": None})).status_code == 200
@@ -341,6 +350,14 @@ async def test_the_page_says_what_is_wrong(world, monkeypatch):
     page = (await w.client.get(PAGE)).text
     assert "You can prepare rules now, but not try them" in page
     assert re.search(r'<input[^>]*id="trial"[^>]*disabled', page)
+
+
+async def test_the_page_warns_about_a_default_group_with_rights(world):
+    w = world
+    await switch(w.db, "both")
+    (await crud.get_group_by_name(w.db, "other")).is_auditor = True
+    await w.db.commit()
+    assert "New people who would be put into it cannot sign in" in text_of((await w.client.get(PAGE)).text)
 
 
 async def test_the_page_says_what_an_unusable_rule_does(world):

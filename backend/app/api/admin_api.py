@@ -2020,6 +2020,9 @@ class UpdateUserRequest(BaseModel):
     pinned_group_id: Optional[int] = Field(
         None, description="Only null: forget the chosen group, so that the rules decide at the next sign-in"
     )
+    group_set_at: Optional[datetime] = Field(
+        None, description="As read. With a group_id, 409 when the group was decided anew since then"
+    )
     full_name: Optional[str] = None
     college: Optional[str] = None
     department: Optional[str] = None
@@ -2050,6 +2053,16 @@ async def update_user(
             detail="No fields to update",
         )
     await group_assignment.lock(db, user)
+
+    read_at = updates.pop("group_set_at", None)
+    if (
+        read_at is not None and updates.get("group_id") not in (None, user.group_id)
+        and group_assignment.changed_since(user, read_at)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This person's group changed since you read it. Read the person again, or leave out group_set_at.",
+        )
 
     # Somebody who reads a person, changes a name and sends everything back
     # chooses nothing. group_id alone is a choice, also of the present group.

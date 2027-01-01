@@ -43,6 +43,12 @@
                 {{ entra_problem }}{% if assignment.mode == 'mindrouter' %} You can prepare rules now, but not try them.{% endif %}
             </div>
             {% endif %}
+            {% if default_group and default_group.has_admin_read %}
+            <div class="alert alert-danger">
+                The default group {{ default_label }} has administrator or auditor rights. {% if assignment.mode == 'mindrouter' %}New people without a fitting job title get them.{% else %}New people who would be put into it cannot sign in.{% endif %}
+                Take the rights away under <a href="/admin/groups">Groups</a>, or change <code>AZURE_AD_DEFAULT_GROUP</code>.
+            </div>
+            {% endif %}
             {% if not default_group %}
             <div class="alert alert-danger">
                 The default group <code>{{ default_name }}</code> does not exist, so new people cannot sign in with Entra.
@@ -179,7 +185,7 @@
                                     <td></td>
                                     <td colspan="{{ 2 if is_read_only else 3 }}">
                                         {% if assignment.decided_by == 'entra' %}{{ default_label }} (default group)
-                                        {% else %}MindRouter decides: new people, and people a rule had placed, get a group from the job title, or {{ default_label }}; everybody else keeps theirs{% endif %}
+                                        {% else %}MindRouter decides: people keep their group; a new person{% if assignment.decided_by == 'both' %}, or one a rule had placed,{% endif %} gets one from the job title, or {{ default_label }}{% endif %}
                                     </td>
                                 </tr>
                             </tbody>

@@ -197,7 +197,9 @@ curl -X PUT https://<your-mindrouter-host>/api/admin/group-assignment \
 Send the `revision` you read along with a change, and it is refused with 409 if
 somebody else changed the setting since. For one person, `PATCH
 /api/admin/users/{id}` with `group_id` chooses a group, and with
-`"pinned_group_id": null` gives the decision back to the rules. Under *Entra rules
+`"pinned_group_id": null` gives the decision back to the rules. A client that reads a
+person, changes something else and sends everything back chooses nothing; if the
+group was decided anew in between, it gets a 409. Under *Entra rules
 only* such a choice is refused with 409, except for administrator and auditor
 groups and while Entra cannot be asked. To empty a group by hand, switch to *Entra
 rules, with exceptions* for that time.

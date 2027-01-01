@@ -366,6 +366,12 @@ def decide(
         return own if new else _without_entra(current, pinned, set_by, unsettled, own)
 
     nowhere_else = own if mode == BOTH else Decision(default, SET_BY_DEFAULT, "no_rule_fits")
+    if nowhere_else.group is not None and nowhere_else.group.has_admin_read:
+        # Without an ordinary group a new account is refused, as when the
+        # default group is missing.
+        logger.error("group_fallback_refused", group=nowhere_else.group.name, reason="administrator or auditor group")
+        ordinary = default if default is not None and not default.has_admin_read else None
+        nowhere_else = replace(nowhere_else, group=ordinary, set_by=SET_BY_DEFAULT)
     if matches is None:
         return replace(nowhere_else, reason="unknown") if new else Decision(reason="unknown")
     if mode == BOTH and pinned is not None:
@@ -381,18 +387,12 @@ def decide(
         return Decision(target, SET_BY_RULE, "rule", rule)
 
     if mode == ENTRA:
-        if not new and (default is None or default.has_admin_read):
-            logger.error("group_default_refused", reason="missing" if default is None else "administrator or auditor group")
-            return Decision(reason="bad_target")
-        return nowhere_else
+        return nowhere_else if new or nowhere_else.group is not None else Decision(reason="bad_target")
     # both, and nothing fits: MindRouter's own rule, as for anyone. Someone a
     # rule had placed has lost that group and starts again like a new person.
-    if set_by == SET_BY_RULE and not new and own.group is not None and own.group.has_admin_read:
-        logger.error("group_own_rule_refused", reason="administrator or auditor group")
-        return Decision(reason="bad_target")
     if new or set_by == SET_BY_RULE:
-        return own
-    return _without_entra(current, pinned, set_by, unsettled, own)
+        return nowhere_else if new or nowhere_else.group is not None else Decision(reason="bad_target")
+    return _without_entra(current, pinned, set_by, unsettled, nowhere_else)
 
 
 def choice_returns(current: Any, pinned: Any, set_by: Optional[str]) -> bool:
