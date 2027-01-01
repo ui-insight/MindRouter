@@ -83,7 +83,7 @@ People can sign in with the account they already have at your organization, once
 - **The values are tried before anything is written.** Microsoft is asked about the three Entra values, and only a wrong one is asked again. For OpenID Connect and SAML the provider's public page is read. Whether a secret of Google or OpenID Connect is right shows only at the first sign-in.
 - **Something is missing?** Press Enter at that value. The installation goes on without the provider, and repeats the address to register at the end. Later start `./install.sh` again and choose 2.
 - **Google:** enter your Workspace domain. With the word `anyone` instead, everybody who has a Google account can sign in and gets an account. Google needs a DNS name; it does not accept an IP address.
-- **Your email address** is asked after Entra, SAML, and Google with a domain. Check it in the summary: with a colleague's address, the colleague would become administrator. In all other cases sign in once, then sign in as `admin` and give yourself the group Admin under **Admin → Users**.
+- **Your email address** is asked during a first install, after Entra, SAML, and Google with a domain. For Entra, enter the one that your profile there shows as "Email"; it can differ from the name you type to sign in. Check it in the summary: with a colleague's address, the colleague would become administrator. In all other cases sign in once, then sign in as `admin` and give yourself the group Admin under **Admin → Users**.
 - **`admin` can always sign in** with the password, under "Sign in with a local account".
 
 **Groups.** Each person is in one MindRouter group, which sets how much they may use. After Entra the installer asks who decides which group that is:
@@ -124,7 +124,7 @@ Set up one provider in each run, or change its values; Enter keeps what is there
 
 - **A new client secret for Entra** (they expire): make it in Entra, choose 2, then 1, press Enter at the two IDs and enter the new "Value".
 - **A second provider:** whoever signs in with one provider today cannot use another one with the same email address.
-- **Rules for groups:** if people sign in with Entra already, rules that you enter here are only tried at first, and nobody is moved. After some days see who would move, and switch over, under **Admin → Groups → Change**. Rules that are there already are changed only on that page.
+- **Rules for groups:** if people sign in with Entra already, or if there are rules, this is changed on the page **Admin → Groups → Change**. There you can try rules first, without moving anybody.
 - **Switching a provider off:** see [sso-configuration.md](sso-configuration.md#switching-a-provider-off).
 
 ### Hostname, certificate or LibreOffice (3)
@@ -289,6 +289,7 @@ At the end you see the login, where everything is, and a numbered list of what i
 | `.env` | 600 | All settings, including the database passwords and sign-in secrets. Back it up: the databases cannot be opened without it. |
 | `.admin_api_key` | 600 | The first admin's API key. |
 | `.install-state` | 644 | What was installed and when, and what an unfinished run needs to carry on. No secrets. |
+| `.install-pid` | 644 | The process number of the last run, so that two cannot work at the same time. |
 | `.install.log` | 600 | Every step's commands and output. No passwords or keys. |
 | `nginx/ssl/fullchain.crt`, `server.key` | 644, 600 | The certificate nginx serves. |
 | `.install-backups/` | 700 | The `.env` and certificate from before each change or takeover. They contain secrets: delete old folders when you no longer need them. |

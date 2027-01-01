@@ -26,6 +26,9 @@ import pytest
 REPO = Path(__file__).resolve().parents[4]
 VERSION = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["version"]
 HOST = "gateway.mindrouter-test.edu"
+TENANT, CLIENT = "11111111-2222-3333-4444-555555555555", "aaaaaaaa-2222-3333-4444-555555555555"
+FACULTY, STAFF = "9f1c2d3e-0000-1111-2222-333344445555", "9f1c2d3e-0000-1111-2222-333344446666"
+SECRET = "q~8Q$HOME #not-a-comment_x"   # all that .env could get wrong
 
 
 def _knows_names(program):
@@ -192,24 +195,11 @@ def bootstrap_groups(options, env):
         return 0
     rules = [options[i + 1] for i, word in enumerate(options) if word == "--rule"]
     chosen = options[options.index("--decided-by") + 1] if "--decided-by" in options else None
-    decided, trial = chosen or now["decided_by"], "--trial" in options
-    names = [line.split(" ", 1)[0] for line in now["list"]]
-    if not all(re.fullmatch(r"[0-9a-f-]{36}=.+", rule) and rule.split("=")[1] in names for rule in rules):
-        print("Not saved: a rule is wrong.", file=sys.stderr)
-        return 2
     if now["rules"] and rules and rules != now["rules"]:
         print("Not saved: there are %d rules already, so nothing was changed. Change rules here: %s/admin/group-rules" % (
             len(now["rules"]), env["APP_BASE_URL"]), file=sys.stderr)
         return 3
-    if decided != "mindrouter":
-        reason = ("Rules can be tried only while MindRouter decides." if trial
-                  else "Add at least one rule first." if not (rules or now["rules"])
-                  else "" if env.get("AZURE_AD_CLIENT_ID") and env.get("AZURE_AD_TENANT_ID")
-                  else "Sign-in with Microsoft Entra is not set up.")
-        if reason:
-            print("Not saved: " + reason, file=sys.stderr)
-            return 2
-    now.update(decided_by=decided, trial=trial, rules=rules or now["rules"])
+    now.update(decided_by=chosen or now["decided_by"], trial=False, rules=rules or now["rules"])
     print("saved")
     return 0
 
@@ -472,13 +462,14 @@ if url.endswith("/oauth2/v2.0/token"):
 if url.endswith("&prompt=none"):
     provider = "entra" if "login.microsoftonline.com" in url else "google"
     known = st.get("knows_address", {}).get(provider)
-    if known:
+    if known is True:
         answer(status=302, to=parse_qs(urlsplit(url).query)["redirect_uri"][0] + "?error=login_required")
     if known is None:
         answer("<html>Sign in</html>")
     if provider == "entra":
-        answer("<html>AADSTS50011: The redirect URI does not match.</html>")
-    why = base64.b64encode(b"\n\x15redirect_uri_mismatch\x12\xb0\x01You cannot").decode()
+        answer("<html>AADSTS50058: A silent sign-in request was sent but no user is signed in.</html>")
+    why = b"\n\x0einvalid_client\x12\x1fThe OAuth client" if known == "no app" else b"\n\x15redirect_uri_mismatch\x12\xb0\x01You cannot"
+    why = base64.b64encode(why).decode()
     answer(status=302, to="https://accounts.google.com/signin/oauth/error?authError=" + quote(why))
 
 if not url.startswith(tuple("https://" + name + "/" for name in os.environ["FAKE_HOST"].split())):
@@ -752,6 +743,19 @@ class Dialog:
         os.close(self.master)
         os.close(self.slave)
         return self.process.returncode
+
+
+def copy_back(tmp_path_factory, host):
+    """For one installed host that many tests share: a function that puts it back."""
+    saved = tmp_path_factory.mktemp("saved") / "copy"
+    shutil.copytree(host.tmp, saved, symlinks=True)
+
+    def back():
+        shutil.rmtree(host.tmp)
+        shutil.copytree(saved, host.tmp, symlinks=True)
+        host.load()
+        host.log_file.unlink()
+    return back
 
 
 def mode(path):

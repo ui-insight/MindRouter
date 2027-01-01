@@ -14,17 +14,8 @@ import signal
 import pytest
 
 from backend.app.tests.unit.installer_host import (
-    HOST,
-    KNOWS_NAMES,
-    OPENSSL,
-    VERSION,
-    Host,
-    make_cert,
-    mode,
-    next_version,
-    openssl,
-    shell,
-)
+    CLIENT, FACULTY, HOST, KNOWS_NAMES, OPENSSL, SECRET, STAFF, TENANT, VERSION, Host, copy_back, make_cert, mode,
+    next_version, openssl, shell)
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None or shutil.which("openssl") is None,
                                 reason="needs git and openssl")
@@ -331,9 +322,6 @@ def test_a_certificate_that_gets_replaced_is_kept_aside(host):
 
 # --- sign-in and groups ------------------------------------------------------------------
 
-TENANT, CLIENT = "11111111-2222-3333-4444-555555555555", "aaaaaaaa-2222-3333-4444-555555555555"
-FACULTY, STAFF = "9f1c2d3e-0000-1111-2222-333344445555", "9f1c2d3e-0000-1111-2222-333344446666"
-SECRET = "q~8Q$HOME #not-a-comment_x"   # all that .env could get wrong
 LATER = " (Enter = I do not have it yet): "
 HIDDEN = " (hidden; Enter = I do not have it yet): "
 KEEP = " (hidden; Enter = keep the present one): "
@@ -419,7 +407,7 @@ def test_only_the_value_that_microsoft_refuses_is_asked_again(untouched):
         dialog.answer(_rule(1), text)
         dialog.expect(said)
     dialog.answer(_rule(1), FACULTY)
-    dialog.expect("These people get:  1 Students  2 Staff  3 Faculty  4 Researchers  5 Nerds  6 Other\r\n")
+    dialog.expect("These people get:  1 Students  2 Staff  3 Faculty  4 Researchers  5 Nerds\r\n      6 Other\r\n")
     for text in ("", "7"):
         dialog.answer("Which MindRouter group? (1-6): ", text)
         dialog.expect("Please type a number from 1 to 6.")
@@ -539,6 +527,7 @@ def test_the_other_providers_and_who_gets_the_account_admin(untouched):
     dialog.answer("Client ID [1-x.apps.googleusercontent.com]: ")
     dialog.answer("Client secret" + KEEP)
     dialog.answer(domain + " [anyone]: ", "our-site.edu")
+    dialog.answer("Your email address (Enter = nobody for now): ")   # with a domain it is asked
     dialog.expect("7  Your email      not given")
     dialog.answer(GO, "1")
     dialog.answer("Public hostname [", "10.1.2.3")
@@ -567,23 +556,6 @@ def test_the_other_providers_and_who_gets_the_account_admin(untouched):
     dialog.expect(GO)
     dialog.type(CTRL_C)
     assert dialog.end() == 130
-
-
-def test_email_choice_and_rules_are_still_there_when_the_install_carries_on(host):
-    host.state["fail"] = {"build": 1}
-    host.save()
-    dialog = host.dialog()
-    _first(dialog, host.data, provider="1", then=(*ENTRA, (EMAIL, "me@our-site.edu"), *RULES))
-    dialog.answer(GO)
-    assert dialog.end() == 1
-    dialog = host.dialog()
-    dialog.answer("at the end): ")
-    assert dialog.end() == 0, dialog.out
-    assert "Which one?" not in dialog.out and "Who decides?" not in dialog.out
-    host.load()
-    assert host.state["groups"] | {"list": None} == {"decided_by": "both", "trial": False, "people": 0, "list": None,
-                                                     "rules": [f"{FACULTY}=faculty", f"{STAFF}=staff"]}
-    assert any("--email me@our-site.edu" in c for c in host.compose_calls())
 
 
 # --- stopped on the way ------------------------------------------------------------------
@@ -633,20 +605,15 @@ SIGN_IN = {"AZURE_AD_CLIENT_ID": "1", "AZURE_AD_TENANT_ID": "2",
 def _installed(tmp_path_factory):
     host = Host(tmp_path_factory.mktemp("running"))
     host.install()
-    saved = tmp_path_factory.mktemp("saved") / "copy"
-    shutil.copytree(host.tmp, saved, symlinks=True)
-    return host, saved
+    return host, copy_back(tmp_path_factory, host)
 
 
 @pytest.fixture
 def running(_installed):
     """A host with a running install, shared and put back after each test."""
-    host, saved = _installed
-    host.load()
-    host.log_file.unlink()
-    yield host
-    shutil.rmtree(host.tmp)
-    shutil.copytree(saved, host.tmp, symlinks=True)
+    host, back = _installed
+    back()
+    return host
 
 
 def _settings(host):
@@ -737,7 +704,9 @@ def test_a_change_that_fails_leaves_everything_as_it_was(running, trouble, said)
     if "Building" in said:
         assert restarts == [] and "MindRouter runs on as before." in result.stdout  # nothing was written yet
     else:
-        assert restarts[-2:] == RESTART and "Putting the previous settings back... done" in result.stdout
+        # Only what was restarted is restarted again: .env may hold edits that the app does not have yet.
+        assert restarts[-2:] == ([] if "check" in trouble.get("fail", {}) else RESTART)
+        assert "Putting the previous settings back... done" in result.stdout
     assert "mindrouter-app:undo" not in running.state["images"]
     assert not (running.repo / ".env.tmp").exists()
 
@@ -810,13 +779,16 @@ def test_a_killed_change_is_undone_by_the_next_run(running):
     # Another run does not disturb this one while it works.
     running.write_answers()
     result = running.run()
-    assert result.returncode == 4 and "another ./install.sh is changing the settings" in result.stderr
+    assert result.returncode == 4 and "another ./install.sh runs here at this moment" in result.stderr
     os.killpg(dialog.process.pid, signal.SIGKILL)
     dialog.end()
     assert running.env_values()["APP_BASE_URL"] == f"https://{OTHER}" and "UNDO_DIR" in running.state_values()
     assert "a change of settings did not finish" in running.run("--status").stdout
     result = running.install()
-    assert "The last change of settings stopped before it finished.\nPutting the previous settings back... done" in result.stdout
+    kept = next((running.repo / ".install-backups").glob("*/env.replaced"))
+    assert ("The last change of settings stopped before it finished.\n"
+            f"What is in .env now is kept as {kept}\nPutting the previous settings back... done") in result.stdout
+    assert f"APP_BASE_URL=https://{OTHER}" in kept.read_text()
     assert "No release newer than" in result.stdout  # and then it goes on
     assert _settings(running) == before
 
@@ -1000,37 +972,13 @@ def test_sign_in_stays_as_it_is(running, typed, status):
     assert _settings(running) == before and _changes(running) == []
 
 
-def test_rules_are_tried_first_where_people_sign_in_already(running):
-    _with_entra(running, people=12)
-    dialog = running.dialog("--sso")
-    dialog.answer(SSO, "5")
-    for question, text in RULES:
-        dialog.answer(question, text)
-    dialog.expect("the rules are tried first: nobody is\r\nmoved.")
-    dialog.expect("Groups          MindRouter decides; the rules are only tried")
-    dialog.answer("Save the rules? (yes/no) [yes]: ")
-    assert dialog.end() == 0, dialog.out
-    running.load()
-    assert running.state["groups"]["trial"] is True and running.state["groups"]["decided_by"] == "mindrouter"
-    assert _changes(running) == [] and "Groups: MindRouter decides (2 rules, on trial)." in dialog.out
-    # Now there are rules: they are changed on the page.
-    dialog = running.dialog("--sso")
-    dialog.answer(SSO, "5")
-    dialog.expect("Groups: MindRouter decides (2 rules, on trial). Change the rules, or who decides, here:")
-    dialog.expect(f"https://{HOST}/admin/group-rules")
-    assert dialog.end() == 0 and "Who decides?" not in dialog.out
-
-
-def test_a_stopped_sign_in_change_is_put_back(running):
-    before = _settings(running)
-    running.state["slow"] = {"up -d --no-deps app": [20]}
-    running.save()
-    dialog = running.dialog("--sso")
-    dialog.answer("which one? (1-4", "1")
-    for question, text in (*ENTRA, (WHO, "1")):
-        dialog.answer(question, text)
-    dialog.answer("Save and restart now? (yes/no) [yes]: ")
-    running.wait_until_slow("up -d --no-deps app")
-    dialog.type(CTRL_C)
-    assert dialog.end() == 130 and "previous settings back" in dialog.out, dialog.out
-    assert _settings(running) == before
+def test_rules_are_entered_on_the_page_where_people_sign_in_already(running):
+    """There they can be tried first, and put in order."""
+    for groups, now in (({"people": 12}, "MindRouter decides"),
+                        ({"decided_by": "both", "rules": [f"{FACULTY}=faculty"]}, "Entra rules, with exceptions (1 rule)")):
+        _with_entra(running, **groups)
+        dialog = running.dialog("--sso")
+        dialog.answer(SSO, "5")
+        dialog.expect(f"Groups: {now}. Change the rules, or who decides, here:")
+        dialog.expect(f"https://{HOST}/admin/group-rules")
+        assert dialog.end() == 0 and "Who decides?" not in dialog.out

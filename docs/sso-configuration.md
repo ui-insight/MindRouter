@@ -6,7 +6,7 @@
 > `./install.sh` and choose 2, *Sign-in and groups*. It shows what to register at
 > your provider, asks for the values and checks them, writes `.env` and restarts
 > the app. If anything fails, the previous settings are put back. A new install
-> asks about sign-in as well, and `--sso` does it without questions. See
+> asks about sign-in as well, and `--sso --non-interactive` does it without questions. See
 > [installer.md](installer.md#sign-in-and-groups).
 >
 > This guide is for installs made by hand, and for everything the installer does

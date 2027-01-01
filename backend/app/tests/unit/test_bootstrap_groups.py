@@ -175,23 +175,12 @@ async def test_the_choice_alone_leaves_the_rules(db, groups, entra_ready):  # no
     assert await stored(db) == ("mindrouter", False, [VIP, FACULTY])
 
 
-async def test_a_trial_moves_nobody(db, groups, entra_ready):  # noqa: F811
-    user = await sign_in(db, title=None)
-    assert (await groups("--trial", "--rule", FACULTY))[:2] == (0, "saved\n")
-    assert await stored(db) == ("mindrouter", True, [FACULTY])
-    assert (await groups("--decided-by", "mindrouter", "--trial", "--rule", FACULTY))[:2] == (0, "unchanged\n")
-    user = await sign_in(db, {ga.Rule("group", FACULTY_ID, "faculty").key}, title=None)
-    assert user.group.name == "other" and user.directory_matches
-
-
 # --- refused ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("options, reason", [
     (["--decided-by", "both"], "Add at least one rule first"),
     (["--decided-by", "entra"], "Add at least one rule first"),
-    (["--trial"], "Add at least one rule first"),
-    (["--decided-by", "both", "--trial", "--rule", FACULTY], "only while MindRouter decides"),
     (["--rule", "AI Faculty=faculty"], "Rule 1: this is not an object ID"),
     (["--rule", VIP, "--rule", FACULTY_ID], "Rule 2: write it as OBJECT-ID=GROUP"),
     (["--rule", f"{FACULTY_ID}=professors"], "there is no MindRouter group 'professors'"),

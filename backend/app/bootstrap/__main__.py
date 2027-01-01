@@ -87,8 +87,6 @@ def _parser() -> argparse.ArgumentParser:
     )
     groups.add_argument("--decided-by", choices=("mindrouter", "both", "entra"),
                         help="MindRouter, Entra rules with exceptions, or Entra rules only")
-    groups.add_argument("--trial", action="store_true",
-                        help="only try the rules while MindRouter decides: Entra is asked, nobody is moved")
     groups.add_argument("--rule", action="append", default=[], metavar="OBJECT-ID=GROUP",
                         help="people in this Entra group get this MindRouter group; repeatable, the first that fits counts")
     return parser
@@ -256,7 +254,7 @@ def cmd_admin(args, out: TextIO) -> int:
 
 
 def cmd_groups(args, out: TextIO) -> int:
-    showing = not (args.decided_by or args.trial or args.rule)
+    showing = not (args.decided_by or args.rule)
     prefix = "Not read" if showing else "Not saved"
     refusal = _schema_refusal(prefix)
     if refusal is not None:
@@ -270,7 +268,7 @@ def cmd_groups(args, out: TextIO) -> int:
             lines = asyncio.run(_in_database(show))
         else:
             saved = asyncio.run(
-                _in_database(change, decided_by=args.decided_by, trial=args.trial, given=args.rule)
+                _in_database(change, decided_by=args.decided_by, given=args.rule)
             )
             lines = ["saved" if saved else "unchanged"]
     except OtherRules as exc:

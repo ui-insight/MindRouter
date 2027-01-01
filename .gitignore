@@ -170,6 +170,7 @@ nginx/ssl/
 /.env.tmp
 /.install-state
 /.install-state.tmp
+/.install-pid
 /.admin_api_key
 /.install-backups/
 /.install.log

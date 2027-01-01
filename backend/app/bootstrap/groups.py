@@ -29,7 +29,6 @@ from sqlalchemy import func, select
 
 from backend.app.core.group_assignment import (
     KIND_GROUP,
-    MINDROUTER,
     Assignment,
     AssignmentError,
     build,
@@ -77,7 +76,7 @@ def _same_rules(one: Assignment, other: Assignment) -> bool:
     return [(r.key, r.group) for r in one.rules] == [(r.key, r.group) for r in other.rules]
 
 
-async def change(db, decided_by: str | None = None, trial: bool = False, given: Sequence[str] = ()) -> bool:
+async def change(db, decided_by: str | None = None, given: Sequence[str] = ()) -> bool:
     """Save what was given; the caller commits. False: it is so already.
 
     Raises AssignmentError with the reason, or OtherRules.
@@ -86,8 +85,7 @@ async def change(db, decided_by: str | None = None, trial: bool = False, given: 
     new = {
         "revision": now.revision,
         "decided_by": decided_by or now.decided_by,
-        # As on the page: choosing who decides ends a trial, unless it is asked for.
-        "trial": trial or (now.trial and not decided_by),
+        "trial": now.trial and not decided_by,   # as on the page: choosing who decides ends a trial
     }
     if given:
         rules = _parsed(given)
@@ -98,10 +96,6 @@ async def change(db, decided_by: str | None = None, trial: bool = False, given: 
             there_are = "there is 1 rule" if len(now.rules) == 1 else f"there are {len(now.rules)} rules"
             site = (get_settings().app_base_url or "").rstrip("/")
             raise OtherRules(f"{there_are} already, so nothing was changed. Change rules here: {site}/admin/group-rules")
-    if trial and new["decided_by"] != MINDROUTER:
-        raise AssignmentError("Rules can be tried only while MindRouter decides.")
-    if trial and not (given or now.rules):
-        raise AssignmentError("Add at least one rule first.")
     if "rules" not in new and (new["decided_by"], new["trial"]) == (now.decided_by, now.trial):
         return False
     await service.save(db, new, actor_id=None, detail="set with python -m backend.app.bootstrap groups")

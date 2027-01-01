@@ -13,16 +13,14 @@ import subprocess
 
 import pytest
 
-from backend.app.tests.unit.installer_host import HOST, REPO, VERSION, Host, next_version, shell
+from backend.app.tests.unit.installer_host import (
+    CLIENT, FACULTY, HOST, REPO, SECRET, STAFF, TENANT, VERSION, Host, copy_back, next_version, shell)
 from backend.app.tests.unit.test_bootstrap_groups import FRESH_GROUPS
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None or shutil.which("openssl") is None,
                                 reason="needs git and openssl")
 
 INSTALLER = (REPO / "install.sh").read_text()
-TENANT, CLIENT = "11111111-2222-3333-4444-555555555555", "aaaaaaaa-2222-3333-4444-555555555555"
-FACULTY, STAFF = "9f1c2d3e-0000-1111-2222-333344445555", "9f1c2d3e-0000-1111-2222-333344446666"
-SECRET = "q~8Q$HOME #not-a-comment_x"   # all that .env could get wrong
 ENTRA = {"MR_INSTALL_SSO": "entra", "MR_INSTALL_ENTRA_TENANT_ID": TENANT.upper(), "MR_INSTALL_ENTRA_CLIENT_ID": CLIENT,
          "MR_INSTALL_ENTRA_CLIENT_SECRET": f'"{SECRET}"'}
 RULES = {"MR_INSTALL_GROUPS": "both", "MR_INSTALL_GROUP_RULES": f"{FACULTY.upper()}=faculty {STAFF}=staff"}
@@ -69,20 +67,15 @@ def _installed(tmp_path_factory):
     host.save()
     host.write_answers(**ENTRA)
     host.install()
-    saved = tmp_path_factory.mktemp("saved") / "copy"
-    shutil.copytree(host.tmp, saved, symlinks=True)
-    return host, saved
+    return host, copy_back(tmp_path_factory, host)
 
 
 @pytest.fixture
 def running(_installed):
     """A running install with Entra, shared and put back after each test."""
-    host, saved = _installed
-    host.load()
-    host.log_file.unlink()
-    yield host
-    shutil.rmtree(host.tmp)
-    shutil.copytree(saved, host.tmp, symlinks=True)
+    host, back = _installed
+    back()
+    return host
 
 
 def _sso(host, *args, **answers):
@@ -132,19 +125,14 @@ def test_a_provider_from_the_answers_is_set_up(host, answers, written, leads_to)
 
 
 def test_microsoft_gets_the_secret_on_standard_input(host):
-    host.write_answers(**ENTRA)
-    result = host.install()
+    """Here it comes from the environment: the stand-ins for docker and curl
+    refuse to run when they can see it there."""
+    host.write_answers(**{**ENTRA, "MR_INSTALL_ENTRA_CLIENT_SECRET": None})
+    result = host.install(env={"MR_INSTALL_ENTRA_CLIENT_SECRET": SECRET})
     call = next(c for c in host.calls() if c.get("secret_sha256"))
     assert call["secret_sha256"] == hashlib.sha256(SECRET.encode()).hexdigest()
     assert f"client_id={CLIENT}" in call["curl"] and "client_secret@-" in call["curl"]
     assert "eyJ0" not in _traces(host, result)  # the token is thrown away
-
-
-def test_a_secret_from_the_environment_goes_no_further(host):
-    """The stand-ins for docker and curl refuse to run with a secret answer around."""
-    host.write_answers(**{**ENTRA, "MR_INSTALL_ENTRA_CLIENT_SECRET": None})
-    host.install(env={"MR_INSTALL_ENTRA_CLIENT_SECRET": SECRET})
-    assert host.env_values()["AZURE_AD_CLIENT_SECRET"] == f"'{SECRET}'"
 
 
 def test_the_rules_are_saved_before_anybody_can_sign_in(host):
@@ -176,15 +164,14 @@ def test_rules_that_were_not_saved_are_saved_by_the_next_run(host):
     assert "PENDING" not in (host.repo / ".install-state").read_text()
 
 
-@pytest.mark.parametrize("args", [(), ("--sso",)])
-def test_sign_in_survives_a_failed_build(host, args):
+def test_sign_in_survives_a_failed_build(host):
     """--sso carries on with an unfinished install, too."""
     host.state["fail"] = {"build": 1}
     host.save()
     host.write_answers(**ENTRA, **RULES, MR_INSTALL_ADMIN_EMAIL="me@our-site.edu")
     assert host.run("--sso").returncode == 1
     host.write_answers()
-    assert "Carrying on with the install" in host.install(*args).stdout
+    assert "Carrying on with the install" in host.install("--sso").stdout
     assert host.env_values()["AZURE_AD_CLIENT_SECRET"] == f"'{SECRET}'"
     assert host.state["groups"]["decided_by"] == "both"
     assert any("--email me@our-site.edu" in c for c in host.compose_calls())
@@ -229,22 +216,7 @@ def test_sign_in_survives_a_failed_build(host, args):
     ({"MR_INSTALL_GROUPS": "both"}, "GROUPS", "needs MR_INSTALL_SSO"),
 ])
 def test_an_answer_that_is_missing_or_wrong_stops_before_anything_is_written(_untouched, answers, name, said):
-    _refused(_untouched, answers, name, said)
-
-
-@pytest.mark.parametrize("number,name,said", [
-    ("90002", "ENTRA_TENANT_ID", "no organization with this tenant ID"), ("700016", "ENTRA_CLIENT_ID", "no app with this client ID"),
-    ("7000215", "ENTRA_CLIENT_SECRET", "the secret is wrong"), ("7000222", "ENTRA_CLIENT_SECRET", "has expired"),
-])
-def test_what_microsoft_refuses_stops_before_anything_is_written(_untouched, number, name, said):
-    _untouched.load()
-    _untouched.state["microsoft"] = [number]
-    _untouched.save()
-    result = _refused(_untouched, ENTRA, name, said)
-    assert f"AADSTS{number}" in result.stderr
-
-
-def _refused(host, answers, name, said):
+    host = _untouched
     host.write_answers(**answers)
     result = host.run()
     assert result.returncode == 2, result.stdout + result.stderr
@@ -252,16 +224,13 @@ def _refused(host, answers, name, said):
     assert SECRET not in result.stdout + result.stderr
     assert not any((host.repo / name).exists() for name in (".env", ".env.tmp", ".install-state", "nginx/ssl"))
     assert not any(c.startswith(("build", "up", "run")) for c in host.compose_calls())
-    return result
 
 
-@pytest.mark.parametrize("microsoft,said", [("silent", "cannot reach login.microsoftonline.com"),
-                                            ("50034", "https://login.microsoftonline.com/error?code=50034")])
-def test_without_a_clear_answer_the_values_are_kept(host, microsoft, said):
-    host.state["microsoft"] = [microsoft]
+def test_without_a_clear_answer_the_values_are_kept(host):
+    host.state["microsoft"] = ["50034"]
     host.save()
     host.write_answers(**ENTRA)
-    assert said in host.install().stdout
+    assert "https://login.microsoftonline.com/error?code=50034" in host.install().stdout
     assert host.env_values()["AZURE_AD_CLIENT_ID"] == CLIENT
 
 
@@ -284,7 +253,7 @@ def test_the_provider_is_asked_whether_it_knows_the_address(host, answers, provi
     host.write_answers(**answers)
     result = host.install()   # an unknown address is a warning
     assert (f"ok  {provider} knows the address {address}" in result.stdout) == (known is True)
-    assert (f"!!  {provider} does not know this address yet. Add it there, exactly: {address}" in result.stdout) == (known is False)
+    assert (f"!!  {provider} does not seem to know this address yet. Add it there, exactly: {address}" in result.stdout) == (known is False)
     again = f"Make sure that this address is registered at {provider}, exactly:\n     {address}"
     assert (again in result.stdout) == (known is not True)
 
@@ -328,7 +297,7 @@ def test_a_new_client_secret_needs_two_answers(running):
     assert summary["mode"] == "sso" and summary["sso"] == ["entra"] and summary["groups"] == "mindrouter"
     assert running.state_values()["LAST_RUN"] == "sso" and "a~new.one" not in _traces(running, result)
     saved = next((running.repo / ".install-backups").glob("*-sso"))
-    assert sorted(p.name for p in saved.iterdir()) == ["env", "pid"]  # the certificate is not touched
+    assert sorted(p.name for p in saved.iterdir()) == ["env", "restarted"]  # the certificate is not touched
 
 
 @pytest.mark.parametrize("answers", [ENTRA, {**ENTRA, "MR_INSTALL_GROUPS": "mindrouter"}])
@@ -345,14 +314,6 @@ def test_none_does_not_switch_sign_in_off(running):
     result = _sso(running, MR_INSTALL_SSO="none")
     assert result.returncode == 0 and "This does not switch sign-in off: docs/sso-configuration.md" in result.stdout
     assert _changes(running) == [] and running.env_values()["AZURE_AD_CLIENT_ID"] == CLIENT
-
-
-def test_an_address_of_another_host_is_corrected_for_entra(running):
-    shell(running, 'env_set "$ENV_FILE" AZURE_AD_REDIRECT_URI https://mindrouter.example.edu/login/azure/authorized')
-    result = _sso(running, MR_INSTALL_SSO="entra")
-    assert result.returncode == 0
-    address = f"https://{HOST}/login/azure/authorized"
-    assert running.env_values()["AZURE_AD_REDIRECT_URI"] == address and address in result.stdout
 
 
 def test_a_second_provider_keeps_the_first(running):

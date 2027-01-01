@@ -292,9 +292,9 @@ land in a **non-admin** group chosen at provision time (the provider's
 `students`/`faculty`/`staff`, falling back to `AZURE_AD_DEFAULT_GROUP`).
 Nothing promotes a first user, and creating an API key to drive the admin API
 requires a principal that does not exist yet. Bootstrap the local `admin` above
-first, then use **one** of these. (The installer asks for your email address when
-it sets up a provider, and gives it to `admin`: your first SSO login then gets
-that account.)
+first, then use **one** of these. (When the installer sets up a provider during
+the first install, it asks for your email address and gives it to `admin`: your
+first SSO login then gets that account.)
 
 1. **Email pre-linking (cleanest: do it before your first SSO login).** As the
    local `admin`, create an account (Admin → Users → Create Local User) whose

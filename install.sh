@@ -153,6 +153,7 @@ die() {
   local code=$1
   shift
   printf '\nError: %s\n' "$*" >&2
+  if [ "$code" -eq "$EXIT_FAILED" ] && [ "${STOP_TEXT:-}" = "${CARRY_ON:--}" ]; then printf 'Fix the cause, then start ./install.sh again: it carries on from here.\n' >&2; fi
   [ ! -s "$LOG_FILE_PATH" ] || printf 'Details: %s\n' "$LOG_FILE_PATH" >&2
   exit "$code"
 }
@@ -190,7 +191,7 @@ TTY_SAVED=                         # the terminal's settings while its echo is o
 
 stopped() {  # Ctrl-C, the end of input, a closed terminal
   set +e
-  trap '' INT TERM HUP
+  trap '' INT TERM HUP PIPE
   printf '\n\nStopped.%s\n' "${STOP_TEXT:+ $STOP_TEXT}" >&4
   exit 130
 }
@@ -246,7 +247,13 @@ env_get() {  # file key
   printf '%s' "$value"
 }
 
-env_value() { unquote "$(env_get "$ENV_FILE" "$1" || true)"; }  # key -> its value in .env, blank when not set
+env_value() {  # key -> its value in .env as Compose reads it (no comment after it), blank when not set
+  local raw v double='^"([^"]*)"([[:space:]]+#.*)?$' single="^'([^']*)'([[:space:]]+#.*)?\$"
+  raw=$(env_get "$ENV_FILE" "$1" || true)
+  v=$(trim "$raw")
+  if [[ $v =~ $double ]] || [[ $v =~ $single ]]; then printf '%s' "${BASH_REMATCH[1]}"; return; fi
+  trim "${raw%%[[:space:]]#*}"
+}
 
 # A value as .env needs it: in single quotes when Compose would change it
 # otherwise. Status 1 for what .env cannot hold.
@@ -275,7 +282,7 @@ env_set() {  # file key value [key value...]
     lines[last]="$key=$2"
     shift 2
   done
-  if ! (umask 077 && rm -f "$file.tmp" && printf '%s\n' "${lines[@]}" >"$file.tmp") || ! mv "$file.tmp" "$file"; then
+  if ! (umask 077 && rm -f "$file.tmp" && printf '%s\n' "${lines[@]}" >"$file.tmp") || ! mv -f "$file.tmp" "$file"; then
     die "$EXIT_FAILED" "could not write $file"
   fi
 }
@@ -482,10 +489,10 @@ given() { [ -n "$(answer "$1" || true)" ]; }  # name: was a value given up front
 
 warn_unknown_answers() {  # --help has all the names
   local name known
-  known=$(usage | tr -c 'A-Z_' ' ')
+  known=$(usage | tr -cs 'A-Z_' ' ')
   while IFS='=' read -r name _ || [ -n "$name" ]; do
-    case "$name" in MR_INSTALL_*) ;; *) continue ;; esac
-    case " $known " in *" $name "*) ;; *) warn "$name in $ANSWERS_FILE is not a name this installer knows (see --help)" ;; esac
+    case "$(trim "$name")" in \#*) continue ;; *MR_INSTALL_*) ;; *) continue ;; esac
+    case " $known " in *" $name "*) ;; *) warn "$name in $ANSWERS_FILE is not a name this installer knows (see --help; nothing before the name, and no space before the =)" ;; esac
   done <"$ANSWERS_FILE"
 }
 
@@ -514,7 +521,10 @@ ask() {  # answer-name prompt default check [secret] -> ANSWER
       if interactive; then read_answer "$2" "$3" "${5:-}"; else ANSWER=; fi
     fi
     ANSWER=${ANSWER:-$3}
-    "$4" && return 0
+    case "$(trim "$ANSWER")" in
+      *[[:cntrl:]]*) WHY="That contains a key such as an arrow or Tab, which does not work here. Please type it again." ;;
+      *) ! "$4" || return 0 ;;
+    esac
     if [ "$GIVEN" -eq 1 ] || ! interactive; then die "$EXIT_USAGE" "MR_INSTALL_$1: $WHY"; fi
     complain "$WHY"
   done
@@ -586,6 +596,10 @@ chk_key() {  # of the certificate $CERT
   [ -z "$WHY" ]
 }
 
+no_files() {  # directory: missing or empty (a disk of its own has lost+found)
+  [ ! -d "$1" ] || ! { ls -A "$1" 2>/dev/null || as_root_quiet ls -A "$1" 2>/dev/null || echo unreadable; } | grep -vx 'lost+found' >/dev/null
+}
+
 chk_data_dir() {
   ANSWER=${ANSWER%/}
   case "$ANSWER/" in
@@ -596,9 +610,7 @@ chk_data_dir() {
   esac
   local dir
   for dir in "$ANSWER/mariadb" "$ANSWER/archive-db"; do
-    [ -z "$WHY" ] && [ -d "$dir" ] || continue
-    [ -z "$(ls -A "$dir" 2>/dev/null || as_root_quiet ls -A "$dir" 2>/dev/null || echo unreadable)" ] \
-      || WHY="$dir is not empty. A new install cannot open a database that is there already: enter another directory."
+    [ -n "$WHY" ] || no_files "$dir" || WHY="$dir is not empty. A new install cannot open a database that is there already: enter another directory."
   done
   [ -z "$WHY" ]
 }
@@ -645,8 +657,8 @@ chk_email() {  # the rule of backend/app/bootstrap/first_admin.py
 # (PRESENT), and blank is for need() to judge.
 PRESENT=
 chk_id() {
-  [ "$ANSWER" != "$PRESENT" ] || return 0
   ANSWER=$(lower "$ANSWER")
+  [ "$ANSWER" != "$(lower "$PRESENT")" ] || { ANSWER=$PRESENT; return 0; }
   case "$ANSWER" in
     common|organizations|consumers) WHY="With \"$ANSWER\" people from everywhere could sign in. Enter the ID of your own organization." ;;
     "$(getv NEW AZURE_AD_TENANT_ID)") WHY="That is the directory (tenant) ID. Another ID is needed here." ;;
@@ -731,14 +743,14 @@ write_state() {  # last-run version
     fi
   } >"$STATE_FILE.tmp"
   chmod 644 "$STATE_FILE.tmp"
-  mv "$STATE_FILE.tmp" "$STATE_FILE"
+  mv -f "$STATE_FILE.tmp" "$STATE_FILE"
   if [ -n "$RESUME" ]; then STOP_TEXT=$CARRY_ON; else STOP_TEXT="MindRouter is installed; only the last checks are missing."; fi
 }
 
 state_set() {  # key value: changes one line of the state; blank: takes it out
-  { grep -v "^$1=" "$STATE_FILE" || true; [ -z "$2" ] || echo "$1=$2"; } >"$STATE_FILE.tmp"
+  { { grep -v "^$1=" "$STATE_FILE" || [ $? -eq 1 ]; } && { [ -z "$2" ] || echo "$1=$2"; }; } >"$STATE_FILE.tmp" || return 1
   chmod 644 "$STATE_FILE.tmp"
-  mv "$STATE_FILE.tmp" "$STATE_FILE"
+  mv -f "$STATE_FILE.tmp" "$STATE_FILE"
 }
 
 # --- preflight ------------------------------------------------------------------
@@ -789,7 +801,7 @@ check_docker() {
   cv=${cv#v}
   if [ -z "$cv" ]; then pf_fail "the Docker Compose plugin is not installed"; return; fi
   if ! ver_ge "$cv" 2.24; then pf_fail "Docker Compose $cv is too old: 2.24 or later is needed"; return; fi
-  ok "Docker $server, Compose $cv${DOCKER#docker}"
+  ok "Docker $server, Compose $cv$([ "$DOCKER" = docker ] || echo " (through sudo)")"
 }
 
 stack_running() { [ -n "$(compose ps -q nginx 2>/dev/null)" ]; }
@@ -958,7 +970,11 @@ detect_existing() {
   EXISTING_FILES=
   if [ -f "$LEGACY_ENV_FILE" ]; then EXISTING_WHY="$EXISTING_WHY .env.prod;"; fi
   if [ -f "$ENV_FILE" ] && v=$(env_get "$ENV_FILE" REDIS_PASSWORD) && [ -n "$v" ] && [ "${v#CHANGE_THIS}" = "$v" ]; then
-    EXISTING_WHY="$EXISTING_WHY .env with settings;"
+    # The installer's own, without a database, is from a first install that stopped.
+    v=$(env_value MARIADB_HOST_PATH)
+    if [ -z "$v" ] || ! no_files "$v" || ! head -n 1 "$ENV_FILE" | has_line '^# Written by install.sh'; then
+      EXISTING_WHY="$EXISTING_WHY .env with settings;"
+    fi
   fi
   p=$(unquote "$(env_get "$ENV_FILE" COMPOSE_PROJECT_NAME 2>/dev/null || true)")
   if [ -z "$p" ]; then
@@ -1065,7 +1081,7 @@ write_env() {
       printf '%s=%s\n' "$key" "$(getv MRO "$key")"
     done
   } >"$tmp"
-  mv "$tmp" "$ENV_FILE"
+  mv -f "$tmp" "$ENV_FILE"
 }
 
 # Reads the existing settings into MRO_<KEY>. Container settings come from
@@ -1300,6 +1316,11 @@ ADMIN_PASSWORD=
 ADMIN_PASSWORD_GENERATED=0
 create_admin() {
   local key err
+  # Shown now as well as at the end, so a later failure cannot lose it.
+  if [ "$ADMIN_PASSWORD_GENERATED" -eq 1 ]; then
+    if [ "$JSON" -eq 1 ]; then ADMIN_UNSHOWN=1
+    else say "  Admin login admin, password $ADMIN_PASSWORD (shown once more at the end; store it)"; fi
+  fi
   printf 'Creating the first admin... ' >&3
   local code=0
   err=$(mktemp)
@@ -1312,26 +1333,20 @@ create_admin() {
     chmod 600 "$KEY_FILE"
     rm -f "$err"
     say "done"
-    # Shown now as well as at the end, so a later failure cannot lose it.
-    if [ "$ADMIN_PASSWORD_GENERATED" -eq 1 ]; then
-      if [ "$JSON" -eq 1 ]; then ADMIN_UNSHOWN=1
-      else say "  Admin login admin, password $ADMIN_PASSWORD (shown once more at the end; store it)"; fi
-    fi
     return 0
   fi
   say "failed"
   sed 's/^/    /' "$err" >&2
   rm -f "$err"
-  if [ "$code" -eq 3 ]; then warn "an admin already exists; no new admin was created"; ADMIN_PASSWORD=; return 0; fi
+  if [ "$code" -eq 3 ]; then warn "an earlier run created admin already: the password of that run counts, not the one of this run"; ADMIN_PASSWORD=; ADMIN_UNSHOWN=0; return 0; fi
   die "$EXIT_FAILED" "the first admin was not created"
 }
 
 # Saves who decides about groups, and RULES, in the database. Status 1: not
 # saved, WHY says why. Other rules that are there already stay.
-save_groups() {  # [trial]
+save_groups() {
   local rule out args code=0
   args=(--decided-by "$DECIDES")
-  [ "${1:-}" != trial ] || args=(--trial)
   for rule in $RULES; do args+=(--rule "$rule"); done
   printf 'Saving who decides about groups... ' >&3
   out=$(compose run --rm --no-deps -T app python -m backend.app.bootstrap groups "${args[@]}" 2>&1 </dev/null) || code=$?
@@ -1399,8 +1414,9 @@ running_version() {
 }
 
 # Does MindRouter's sign-in page lead to the provider? Microsoft and Google are
-# then asked once whether they know our address. Only a clear answer counts:
-# their pages are not made for this.
+# then asked once whether they know our address. With prompt=none Microsoft
+# sends us back to an address it knows, and otherwise stays on its own page with
+# error 50058. Any other answer says nothing: their pages are not made for this.
 ADDRESS_KNOWN=0
 check_sign_in() {  # provider
   local name path=$1 to address said
@@ -1420,8 +1436,9 @@ check_sign_in() {  # provider
   case "$said" in
     *$'\n'"$address"*) ok "$name knows the address $address"; ADDRESS_KNOWN=1 ;;
     # Google writes the name of the error in Base64.
-    *AADSTS50011*|*redirect_uri_mismatch*|*ZWRpcmVjdF91cmlfbWlzbWF0Y2*)
-      warn "$name does not know this address yet. Add it there, exactly: $address" ;;
+    *AADSTS50058*|*AADSTS50011*|*ZWRpcmVjdF91cmlfbWlzbWF0Y2*)
+      warn "$name does not seem to know this address yet. Add it there, exactly: $address" ;;
+    *Cg5pbnZhbGlkX2NsaWVud*) warn "Google does not know this client ID" ;;
   esac
 }
 
@@ -1507,7 +1524,7 @@ summary() {  # mode
     if [ "$ADMIN_PASSWORD_GENERATED" -eq 1 ]; then say "  Password:       $ADMIN_PASSWORD   (not shown again; store it now)"
     else say "  Password:       the one you entered"; fi
   elif [ "$1" = install ]; then
-    say "  Administrator:  admin (created by the earlier run, which showed its password)"
+    say "  Administrator:  admin, with the password of the earlier run that created it"
   fi
   if [ -n "$on" ]; then say "  Sign-in:        $on; \"admin\" under \"Sign in with a local account\""
   else say "  Sign-in:        local accounts only"; fi
@@ -1546,8 +1563,7 @@ what_next() {  # install, or sso: only what this run has opened
     [ -n "$ADMIN_EMAIL" ] || [ "$NEW_PROVIDER" -eq 0 ] \
       || next_step "To be administrator yourself: after your first sign-in, sign in as admin and give"$'\n'"yourself the group Admin: $site/admin/users"
   fi
-  if [ "$TRIAL" -eq 1 ]; then next_step "After some days, see who would move, and switch over: $site/admin/group-rules"
-  elif [ -n "$RULES" ]; then next_step "After some sign-ins, see whether the rules fit anybody: $site/admin/group-rules"; fi
+  [ -z "$RULES" ] || next_step "After some sign-ins, see whether the rules fit anybody: $site/admin/group-rules"
   [ "$1" = install ] || return 0
   next_step "Add your first model server: $site/admin/backends"
   next_step "Before others sign in, read the user agreement and set the time zone"$'\n'"($site/admin/settings) and your organization's name"$'\n'"($site/admin/branding)"
@@ -1753,11 +1769,12 @@ check_sign_in_answers() {
   if given GROUP_RULES; then
     case "$(lower "$(answer GROUPS)")" in both|entra) ;; *) die "$EXIT_USAGE" "MR_INSTALL_GROUP_RULES needs MR_INSTALL_GROUPS=both or MR_INSTALL_GROUPS=entra" ;; esac
   fi
-  if interactive || given SSO || { [ -f "$STATE_FILE" ] && given GROUPS; }; then return 0; fi
+  if interactive || given SSO; then return 0; fi
   for name in $(usage | grep -oE 'MR_INSTALL_(ENTRA|GOOGLE|OIDC|SAML|GROUP)[A-Z_]*'); do
+    case "$name" in *_GROUP*) [ ! -f "$STATE_FILE" ] || continue ;; esac   # may change alone
     ! given "${name#MR_INSTALL_}" || die "$EXIT_USAGE" "$name needs MR_INSTALL_SSO (entra, google, oidc or saml)"
   done
-  [ "$MODE" != sso ] || die "$EXIT_USAGE" "MR_INSTALL_SSO is missing (none, entra, google, oidc or saml)"
+  [ "$MODE" != sso ] || { [ -f "$STATE_FILE" ] && given GROUPS; } || die "$EXIT_USAGE" "MR_INSTALL_SSO is missing (none, entra, google, oidc or saml)"
 }
 
 chk_provider() {
@@ -1951,7 +1968,7 @@ try_oidc() {  # the app insists on the same: backend/app/dashboard/sso/oidc.py
   issuer=$(getv NEW OIDC_SSO_ISSUER)
   issuer=${issuer%/}
   read_page "$issuer/.well-known/openid-configuration" || return 0
-  page=$(printf '%s' "$PAGE" | tr -d '\n' | sed 's,\\/,/,g' | sed -n 's/.*"authorization_endpoint" *: *"\([^"]*\)".*/\1/p')
+  page=$(printf '%s' "$PAGE" | tr -d '[:cntrl:]' | sed 's,\\/,/,g' | sed -n 's/.*"authorization_endpoint" *: *"\([^"]*\)".*/\1/p')
   case "$(lower "$page")/" in
     /) refuse OIDC_ISSUER OIDC_SSO_ISSUER "There is no OpenID Connect provider at this address." ;;
     "$(lower "$(printf '%s' "$issuer" | cut -d/ -f1-3)")"/*) say "ok" ;;
@@ -1985,17 +2002,15 @@ asks_email() {
 }
 
 q_email() {
-  local again=$RETYPE prompt="Your email address (Enter = nobody for now)"
-  if ! asks_email; then   # no question, but a given address counts
-    ADMIN_EMAIL=
-    given ADMIN_EMAIL || return 0
-    RETYPE=0
-  fi
+  local prompt="Your email address (Enter = nobody for now)" which=
+  asks_email || given ADMIN_EMAIL || { ADMIN_EMAIL=; return 0; }   # a given address counts everywhere
   [ -z "$ADMIN_EMAIL" ] || prompt="Your email address (or the word none)"
+  [ "$SSO" != entra ] || which=$'\n''Enter the one that your profile in Entra shows as "Email". It can differ from
+the name you type to sign in.'
   intro ADMIN_EMAIL 'Your own email address at your organization. Whoever signs in with it gets the
-account "admin" with all its rights. Everybody else starts as an ordinary user.'
+account "admin" with all its rights. Everybody else starts as an ordinary user.'"$which"
   ask ADMIN_EMAIL "$prompt" "$ADMIN_EMAIL" chk_email
-  ADMIN_EMAIL=$ANSWER RETYPE=$again
+  ADMIN_EMAIL=$ANSWER
 }
 
 q_groups() {
@@ -2009,15 +2024,18 @@ q_groups() {
     fi
     return 0
   fi
+  local other=
+  [ ! -f "$STATE_FILE" ] || other=$(group_title "$(env_value AZURE_AD_DEFAULT_GROUP)")
+  other=${other:-Other}
   intro GROUPS 'Each person is in one MindRouter group, which sets how much they may use. Who
 decides which group that is? You can change this at any time.
   1  MindRouter. New people are put into Students, Faculty or Staff by their job
-     title in Entra, all others into Other. Later you can move them.
+     title in Entra, all others into '"$other"'. Later you can move them.
   2  Entra rules, with exceptions. You say which Entra group belongs to which
      MindRouter group. That is looked up each time a person signs in. If you
      choose a group for somebody by hand, your choice counts.
   3  Entra rules only. As 2, but without exceptions: whoever is in none of the
-     Entra groups gets Other.'
+     Entra groups gets '"$other."
   CHOICES="mindrouter both entra"
   ask GROUPS "Who decides? (1-3)" "$offer" chk_choice
   DECIDES=$ANSWER
@@ -2042,7 +2060,7 @@ q_rules() {
   CHOICES=$(printf '%s\n' "$GROUP_LIST" | cut -d' ' -f1 | tr '\n' ' ')
   if [ "$RETYPE" -eq 0 ] && given GROUP_RULES || ! interactive; then read_rules; return; fi
   for name in $CHOICES; do n=$((n + 1)) text="$text  $n $(group_title "$name")"; done
-  text=$(printf 'These people get:%s' "$text" | fold -s -w 84 | sed 's/^/      /')
+  text=$(printf 'These people get:%s' "$text" | fold -s -w 74 | sed 's/^ */      /; s/ *$//')
   say ""
   say 'Now the rules. If a person fits several, the first one counts, so begin with the
 group that may use the most. Enter the "Object ID" of each Entra group; it is at
@@ -2116,12 +2134,13 @@ plan() {
 }
 
 change_line() {  # number: asks the question behind that line of the summary again
-  local before=$SSO
+  local before=$SSO asked=0
+  ! asks_email || asked=1
   case "$1" in
     1) q_hostname
       review_certificate
       if [ "$SSO" = google ] && is_ip "$HOST"; then warn "Google does not accept an IP address, so this sign-in is left out."; SSO=
-      elif [ -n "$SSO" ]; then ok "this address must be registered at $(provider_name "$SSO"): $(redirect_address "$SSO")"; fi ;;
+      elif [ -n "$SSO" ]; then ok "this address must be registered at $(provider_name "$SSO"): $(redirect_address "$SSO")$([ "$SSO" != saml ] || echo " (entity ID $(entity_id))")"; fi ;;
     2) q_certificate ;;
     3) q_data ;;
     4) q_password ;;
@@ -2130,12 +2149,14 @@ change_line() {  # number: asks the question behind that line of the summary aga
     7) q_email ;;
     8) q_groups ;;
   esac
-  [ "$SSO" = "$before" ] || { q_email; q_groups; }
+  if ! asks_email; then given ADMIN_EMAIL || ADMIN_EMAIL=
+  elif [ "$SSO" != "$before" ] || [ "$asked" -eq 0 ]; then q_email; fi
+  [ "$SSO" = "$before" ] || q_groups
 }
 
 chk_go() {
-  [[ $ANSWER =~ ^[0-9]+$ ]] && [ "$ANSWER" -ge 1 ] && [ "$ANSWER" -le "$PLAN_LINES" ] && return 0
-  chk_yes_no || { WHY="Please type yes, no or a number from 1 to $PLAN_LINES."; return 1; }
+  [[ $ANSWER =~ ^[1-9]$ ]] && [ "$ANSWER" -le "$PLAN_LINES" ] && return 0
+  case "$ANSWER" in [0-9]*) false ;; *) chk_yes_no ;; esac || { WHY="Please type yes, no or a number from 1 to $PLAN_LINES."; return 1; }
 }
 
 # The summary and the last question, when anything was typed. A run that got
@@ -2218,7 +2239,8 @@ do_install() {  # [resume]
     load_state_answers
     say "Carrying on with the install that stopped before it finished ($HOST)."
     say_answers_unused
-    SSO=$(providers_on | head -n 1)
+    SSO=$(providers_on)
+    SSO=${SSO%%$'\n'*}
     ADMIN_EMAIL=$(state_get PENDING_ADMIN_EMAIL)
     DECIDES=$(state_get PENDING_GROUPS)
     DECIDES=${DECIDES:-mindrouter}
@@ -2239,6 +2261,9 @@ do_install() {  # [resume]
   fi
   # Before .env: a run that stops here leaves nothing that the next one would
   # take for an install.
+  run_step "Creating the data directories under $DATA_DIR" as_root mkdir -p \
+    "$DATA_DIR/artifacts" "$DATA_DIR/chat_files" "$DATA_DIR/video" "$DATA_DIR/mesh" "$DATA_DIR/logs" \
+    "$DATA_DIR/mariadb" "$DATA_DIR/archive-db"
   if [ "$KEEP_CERT" -eq 0 ]; then install_certificate; else ok "the certificate in nginx/ssl stays"; fi
   printf 'Writing .env... ' >&3
   OLD_KEYS=
@@ -2251,9 +2276,6 @@ do_install() {  # [resume]
   write_state install "$(repo_version)"
   trap stopped INT TERM HUP
   say "done"
-  run_step "Creating the data directories under $DATA_DIR" as_root mkdir -p \
-    "$DATA_DIR/artifacts" "$DATA_DIR/chat_files" "$DATA_DIR/video" "$DATA_DIR/mesh" "$DATA_DIR/logs" \
-    "$DATA_DIR/mariadb" "$DATA_DIR/archive-db"
   ensure_backups_dir
   build_app
   check_config
@@ -2392,6 +2414,8 @@ load_state_answers() {
   HOST=$(state_get HOSTNAME)
   DATA_DIR=$(state_get DATA_DIR)
   CERT_KIND=$(state_get CERTIFICATE)
+  # A real certificate may have been copied over the installer's own.
+  [ "$CERT_KIND" != self-signed ] || [ ! -s "$CERT_FILE" ] || CERT_KIND=$(cert_kind "$CERT_FILE")
   LIBREOFFICE=$(unquote "$(env_get "$ENV_FILE" INSTALL_LIBREOFFICE 2>/dev/null || state_get LIBREOFFICE)")
   if is_yes "$LIBREOFFICE"; then LIBREOFFICE=true; else LIBREOFFICE=false; fi
   PROJECT=$(unquote "$(env_get "$ENV_FILE" COMPOSE_PROJECT_NAME 2>/dev/null || state_get COMPOSE_PROJECT_NAME)")
@@ -2455,7 +2479,9 @@ do_upgrade() {
   keep_image "$current-rollback"
   RESUME=upgrade FROM_VERSION=$current RESUME_COMMIT=$new_commit
   write_state upgrade "$current"
-  run_step "Checking out $ref" git -C "$REPO_DIR" checkout --quiet "$new_commit"
+  # Nothing has changed when this fails, so nothing is left to carry on with.
+  ( run_step "Checking out $ref" git -C "$REPO_DIR" checkout --quiet "$new_commit" ) \
+    || { cp -p "$BACKUP_DIR/install-state" "$STATE_FILE"; exit "$EXIT_FAILED"; }
 
   # The new release finishes with its own installer, which knows the
   # settings that release added.
@@ -2546,7 +2572,6 @@ change_settings() {  # label
   [ "$down" -eq 0 ] || run_step "Starting MindRouter as it is, since it does not run" compose up -d --no-recreate
   new_config_backup "$1"
   cp -p "$ENV_FILE" "$SAVED/env"
-  echo $$ >"$SAVED/pid"
   UNDO_DIR=$SAVED
   # First the image, which can take long: until the state has UNDO_DIR,
   # nothing else was touched.
@@ -2560,6 +2585,7 @@ change_settings() {  # label
   [ "$KEEP_CERT" -eq 1 ] || install_certificate
   [ ${#CHANGES[@]} -eq 0 ] || env_set "$ENV_FILE" "${CHANGES[@]}"
   check_config "MindRouter cannot run with these settings"
+  : >"$SAVED/restarted"
   run_step "Restarting MindRouter" compose up -d --no-deps app
   wait_healthy app
   run_step "Restarting nginx" compose restart nginx
@@ -2594,7 +2620,7 @@ apart() { ( set -m; "$@" & wait $! ) </dev/null >>"$LOG_FILE_PATH" 2>&1; }
 # nginx with it. Runs at the end of a run that failed or was stopped, or at the
 # start of the next one, when this one was killed.
 undo_change() {
-  trap '' INT TERM HUP
+  trap '' INT TERM HUP PIPE
   local file good=1 DOCKER=${DOCKER/#sudo /sudo -n }   # no question now
   # shellcheck disable=SC2086  # $DOCKER may be "sudo docker"
   if [ -e "$UNDO_DIR/image" ] && apart $DOCKER image inspect "$PROJECT-app:undo"; then
@@ -2603,12 +2629,16 @@ undo_change() {
   [ -n "$(state_get UNDO_DIR)" ] || { say "MindRouter runs on as before."; return 0; }
   printf 'Putting the previous settings back... ' >&3
   for file in fullchain.crt server.key; do
-    [ ! -e "$UNDO_DIR/$file" ] || mv "$UNDO_DIR/$file" "$SSL_DIR/$file" || good=0
+    { [ ! -e "$UNDO_DIR/$file" ] && [ ! -L "$UNDO_DIR/$file" ]; } || mv -f "$UNDO_DIR/$file" "$SSL_DIR/$file" || good=0
   done
-  { cp -p "$UNDO_DIR/env" "$ENV_FILE.tmp" && mv "$ENV_FILE.tmp" "$ENV_FILE"; } || good=0
-  { apart compose up -d --no-deps app && apart compose restart nginx; } || good=0
+  # Once only: what somebody writes into .env after that stays.
+  if [ ! -e "$UNDO_DIR/put-back" ]; then
+    { cp -p "$ENV_FILE" "$UNDO_DIR/env.replaced" && cp -p "$UNDO_DIR/env" "$ENV_FILE.tmp" \
+      && mv -f "$ENV_FILE.tmp" "$ENV_FILE" && : >"$UNDO_DIR/put-back"; } || good=0
+  fi
+  [ ! -e "$UNDO_DIR/restarted" ] || { apart compose up -d --no-deps app && apart compose restart nginx; } || good=0
+  [ "$good" -eq 0 ] || state_set UNDO_DIR "" || good=0
   if [ "$good" -eq 1 ]; then
-    state_set UNDO_DIR ""
     say "done"
   else
     say "not complete; details in $LOG_FILE_PATH. The next ./install.sh tries it again."
@@ -2616,13 +2646,9 @@ undo_change() {
 }
 
 undo_unfinished() {  # at the start of a run
-  local dir pid
+  local dir
   dir=$(state_get UNDO_DIR)
   [ -n "$dir" ] || return 0
-  pid=$(cat "$dir/pid" 2>/dev/null || true)
-  if [ -n "$pid" ] && ps -p "$pid" -o args= 2>/dev/null | has_line install.sh; then
-    die "$EXIT_REFUSED" "another ./install.sh is changing the settings at this moment (process $pid)"
-  fi
   if [ ! -f "$dir/env" ]; then
     warn "the last change of settings stopped halfway, and the previous ones are no longer in $dir: check .env"
     state_set UNDO_DIR ""
@@ -2631,9 +2657,10 @@ undo_unfinished() {  # at the start of a run
   say "The last change of settings stopped before it finished."
   load_state_answers
   UNDO_DIR=$dir
+  [ -e "$dir/put-back" ] || say "What is in .env now is kept as $dir/env.replaced"
   undo_change || true
   UNDO_DIR=
-  trap stopped INT TERM HUP
+  trap stopped INT TERM HUP PIPE
 }
 
 # --- sign-in providers ---------------------------------------------------------------------
@@ -2694,7 +2721,6 @@ entity_id() {  # the name by which a SAML identity provider knows this MindRoute
 # --- sign-in on a running install ------------------------------------------------------------
 
 NEW_PROVIDER=1   # 0: SSO was on before this run
-TRIAL=0          # 1: the rules are only tried
 
 show_sign_in() {
   local n=0 provider state
@@ -2746,23 +2772,16 @@ change_groups() {
     warn "cannot read the groups of this install. Who decides about them can be set here: $page"
     return 0
   fi
-  if ! given GROUPS && [ "$NOW_RULES" -gt 0 ]; then
+  if ! given GROUPS && [ "$NOW_RULES$NOW_PEOPLE" != 00 ]; then
     say ""
     say "Groups: $(now_groups). Change the rules, or who decides, here:"
+    [ "$NOW_PEOPLE" -eq 0 ] || say "(people sign in with Entra already, so you can try rules there first)"
     say "  $page"
     return 0
   fi
   DECIDES=$NOW_DECIDES
   q_groups
-  [ -n "$RULES" ] || [ "$DECIDES" != "$NOW_DECIDES" ] || return 0
-  SAVE_GROUPS=1
-  if [ "$NOW_PEOPLE" -gt 0 ] && [ -n "$RULES" ] && ! given GROUPS; then
-    TRIAL=1
-    say ""
-    say "People sign in with Entra here already, so the rules are tried first: nobody is
-moved. After some days, see who would move, and switch over, here:
-  $page"
-  fi
+  [ -z "$RULES" ] && [ "$DECIDES" = "$NOW_DECIDES" ] || SAVE_GROUPS=1
 }
 
 confirm_sign_in() {  # the summary and the last question, when anything was typed
@@ -2776,8 +2795,7 @@ confirm_sign_in() {  # the summary and the last question, when anything was type
     question="Save and restart now? (yes/no)"
   fi
   if [ "$SAVE_GROUPS" -eq 1 ]; then
-    if [ "$TRIAL" -eq 1 ]; then say "     Groups          MindRouter decides; the rules are only tried"
-    else say "     Groups          $(decides_title "$DECIDES")"; fi
+    say "     Groups          $(decides_title "$DECIDES")"
     plan_rules
   fi
   say ""
@@ -2826,8 +2844,8 @@ do_sign_in() {
     change_settings sso
   fi
   if [ "$SAVE_GROUPS" -eq 1 ]; then
-    if [ "$TRIAL" -eq 1 ]; then save_groups trial; else save_groups; fi \
-      || vfail "the rules were not saved: $WHY. Set them here: https://$HOST/admin/group-rules"
+    STOP_TEXT="Look whether the rules for groups were saved: https://$HOST/admin/group-rules"
+    save_groups || vfail "the rules were not saved: $WHY. Set them here: https://$HOST/admin/group-rules"
   fi
   verify
   [ -z "$SSO" ] || check_sign_in "$SSO"
@@ -2839,7 +2857,7 @@ do_sign_in() {
 fetch_releases() {  # without waiting long: this is only for the menu
   local limit=
   ! timeout --foreground 5 true 2>/dev/null || limit="timeout --foreground 30"
-  $limit git -C "$REPO_DIR" fetch --quiet --tags --force origin </dev/null >>"$LOG_FILE_PATH" 2>&1
+  GIT_TERMINAL_PROMPT=0 $limit git -C "$REPO_DIR" fetch --quiet --tags --force origin </dev/null >>"$LOG_FILE_PATH" 2>&1
 }
 
 do_menu() {
@@ -2895,7 +2913,10 @@ move_addresses() {  # old-hostname
 do_reconfigure() {
   say_answers_unused
   load_state_answers
-  local old_host=$HOST old_lo=$LIBREOFFICE provider note
+  local url version provider note
+  url=$(env_value APP_BASE_URL) url=${url#*://}
+  HOST=${url%%[:/]*} HOST=${HOST:-$(state_get HOSTNAME)}   # what MindRouter uses now
+  local old_host=$HOST old_lo=$LIBREOFFICE
   say "This changes the hostname, the certificate or LibreOffice."
   preflight "$DATA_DIR" "" 0
   https_answers || MUST_ANSWER=0
@@ -2909,7 +2930,10 @@ do_reconfigure() {
   q_libreoffice
   say ""
   [ "$HOST" = "$old_host" ] || move_addresses "$old_host"
-  [ "$LIBREOFFICE" = "$old_lo" ] || REBUILD=1
+  if [ "$LIBREOFFICE" != "$old_lo" ]; then
+    REBUILD=1 version=$(running_version)
+    [ "${version:-$(repo_version)}" = "$(repo_version)" ] || die "$EXIT_REFUSED" "MindRouter runs $version, but this checkout is $(repo_version). Finish the update first (deploy/DEPLOYMENT.md, Update Application)."
+  fi
   will_set INSTALL_LIBREOFFICE "$LIBREOFFICE"
   change_settings reconfigure
   verify
@@ -2985,7 +3009,16 @@ main() {
   fi
   (umask 077 && : >>"$LOG_FILE_PATH")
   log "=== install.sh $(repo_version) $*"
-  trap stopped INT TERM HUP
+  if [ "$MODE" != status ]; then
+    name=$(cat "$REPO_DIR/.install-pid" 2>/dev/null || true)
+    if [ -n "$name" ] && [ "$name" != $$ ] && ps -p "$name" -o args= 2>/dev/null | has_line install.sh; then
+      die "$EXIT_REFUSED" "another ./install.sh runs here at this moment. Wait for it, or stop it with: kill $name"
+    fi
+    echo $$ >"$REPO_DIR/.install-pid"
+  fi
+  # PIPE: from Bash 5.2 on, writing to a closed "| tee" would end this script
+  # without at_exit, so nothing would be put back.
+  trap stopped INT TERM HUP PIPE
   trap at_exit EXIT
   [ -z "$ANSWERS_FILE" ] || [ "$UPGRADE_CONTINUE" -eq 1 ] || warn_unknown_answers
   command -v docker >/dev/null 2>&1 && pick_docker || true
