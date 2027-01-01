@@ -16,6 +16,7 @@
 
 import asyncio
 import json
+import re
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -64,7 +65,7 @@ from backend.app.core.translators.vllm_out import (
 )
 from backend.app.core.quota_budget import effective_token_budget, token_quota_exceeded
 from backend.app.core.rpm_limits import enforce_rpm
-from backend.app.core.server_answers import MAX_COLUMN_INT, text as one_line, whole_number
+from backend.app.core.server_answers import MAX_COLUMN_INT, BadAnswer, text as one_line, whole_number
 from backend.app.core.whole_characters import whole_characters
 from backend.app.db import crud
 from backend.app.db.models import ApiKey, Backend, BackendEngine, BackendStatus, Modality, User
@@ -229,6 +230,14 @@ async def _tiktoken_estimate(request: "CanonicalChatRequest") -> int:
 
 # Hard cap on max_tokens to prevent any single response from being excessively large
 _MAX_OUTPUT_TOKENS = 65536
+
+# Texts in one request to Ollama's /api/embed. It opens a connection to its own model
+# process for every text at once: one list of 3,000, or 16 of 1,000, were too many.
+OLLAMA_EMBED_TEXTS = 100
+# What its 400 says when it could not reach its own model process. Every other 400
+# counts as the client's: held against the server, a few would switch it off for all.
+_OLLAMA_EMBED_SERVER_FAULT = re.compile(
+    r"127\.0\.0\.1:|no longer running|not responding|connection refused|no slots available|unexpected EOF")
 
 # Buffer reserved for internal overhead (template tokens, special tokens, etc.)
 _TOKEN_BUFFER = 1024
@@ -1902,11 +1911,13 @@ class InferenceService:
         user: User,
         api_key: ApiKey,
         http_request: Request,
+        embed: bool = False,
     ) -> Dict[str, Any]:
         """Handle Ollama embedding request.
 
-        One text is answered as Ollama's /api/embeddings does. That endpoint
-        takes no list; a list (in ``input``) is answered as its /api/embed does.
+        With ``embed`` the answer is that of Ollama's /api/embed. Without it, one
+        text is answered as Ollama's /api/embeddings does. That endpoint takes no
+        list; a list (in ``input``) is answered as its /api/embed does.
         An empty list has nothing to embed, so no model server is asked.
         """
         if request.input == []:
@@ -1915,8 +1926,10 @@ class InferenceService:
         result = await self.embedding(request, user, api_key, http_request)
         rows = sorted(result.get("data") or [], key=lambda row: row.get("index", 0))
         vectors = [row["embedding"] for row in rows]
-        if isinstance(request.input, str):
+        if isinstance(request.input, str) and not embed:
             return {"embedding": vectors[0] if vectors else []}
+        if vectors == [[]]:
+            vectors = []  # an empty text: Ollama's /api/embed answers with none
         return {
             "model": result.get("model") or request.model,
             "embeddings": vectors,
@@ -3439,25 +3452,50 @@ class InferenceService:
     ) -> Dict[str, Any]:
         """Proxy embedding request to backend."""
         if backend.engine == BackendEngine.OLLAMA:
-            payload = OllamaOutTranslator.translate_embedding_request(request)
-            url = f"{backend.url}/api/embeddings"
+            canonical = await self._ollama_embeddings(request, f"{backend.url}/api/embed")
         else:
             payload = VLLMOutTranslator.translate_embedding_request(request)
-            url = f"{backend.url}/v1/embeddings"
-
-        async with self._make_inference_client() as client:
-            response = await client.post(url, json=payload)
-            response.raise_for_status()
-            data = response.json()
-
-        if backend.engine == BackendEngine.OLLAMA:
-            canonical = OllamaOutTranslator.translate_embedding_response(
-                data, request.model
-            )
-        else:
+            async with self._make_inference_client() as client:
+                response = await client.post(f"{backend.url}/v1/embeddings", json=payload)
+                response.raise_for_status()
+                data = response.json()
             canonical = VLLMOutTranslator.translate_embedding_response(data)
 
         return canonical.model_dump(exclude_none=True, by_alias=True)
+
+    async def _ollama_embeddings(
+        self, request: CanonicalEmbeddingRequest, url: str
+    ) -> CanonicalEmbeddingResponse:
+        """Ask an Ollama server, for a long list in several requests."""
+        texts, groups = request.input, [request]
+        if isinstance(texts, list) and len(texts) > OLLAMA_EMBED_TEXTS:
+            groups = [
+                request.model_copy(update={"input": texts[i:i + OLLAMA_EMBED_TEXTS]})
+                for i in range(0, len(texts), OLLAMA_EMBED_TEXTS)
+            ]
+        rows, tokens = [], 0
+        async with self._make_inference_client() as client:
+            for group in groups:
+                response = await client.post(
+                    url, json=OllamaOutTranslator.translate_embedding_request(group))
+                if response.status_code == 400 and _OLLAMA_EMBED_SERVER_FAULT.search(response.text):
+                    response.status_code = 500  # so that another server is asked
+                response.raise_for_status()
+                try:
+                    answer = OllamaOutTranslator.translate_embedding_response(response.json(), group)
+                except BadAnswer as e:
+                    # Not retried and not held against the server: it would answer
+                    # this request the same way again, and other requests properly.
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=f"The model server returned {e}",
+                    ) from e
+                rows += [{**row, "index": len(rows) + i} for i, row in enumerate(answer.data)]
+                tokens = min(tokens + answer.usage.prompt_tokens, MAX_COLUMN_INT // 2)
+        return CanonicalEmbeddingResponse(
+            data=rows, model=request.model,
+            usage=UsageInfo(prompt_tokens=tokens, completion_tokens=0, total_tokens=tokens),
+        )
 
     async def _proxy_rerank_request(
         self,

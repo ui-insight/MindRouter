@@ -382,6 +382,9 @@ class CanonicalEmbeddingRequest(BaseModel):
     # Optional parameters
     encoding_format: Literal["float", "base64"] = "float"
     dimensions: Optional[int] = None
+    # Ollama's own field: cut a text that is too long for the model. Without it
+    # such a text is an error, as it is on vLLM.
+    truncate: bool = False
 
     # MindRouter metadata
     request_id: Optional[str] = None

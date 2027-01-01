@@ -204,6 +204,13 @@ class TestPublicModelsPage:
         assert (models["bad"]["model_url"], models["bad"]["huggingface_url"]) == (None, None)
         assert (models["good"]["model_url"], models["good"]["huggingface_url"]) == ("https://example.org/m", "https://huggingface.co/a/b")
 
+    async def test_an_embedding_model_without_embed_in_its_name(self, monkeypatch):
+        from backend.app.db.models import Modality
+
+        page = await _models_page(monkeypatch, _model(name="bge-m3", modality=Modality.EMBEDDING), _model(name="qwen3"))
+        models = {m["name"]: m for m in json.loads(page.split("const MODELS = ")[1].split(";\n")[0])}
+        assert {n: m["capabilities"]["embeddings"] for n, m in models.items()} == {"bge-m3": True, "qwen3": False}
+
 
 def test_the_admin_page_shows_only_web_links_of_a_model():
     """A link saved before the check existed can still be anything."""

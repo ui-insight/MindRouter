@@ -432,7 +432,7 @@ async def models_catalog(
     # image/video/voice models are browsable on their own surfaces, not here,
     # where picking one for chat gives a confusing failure. Fails open on
     # NULL modality so a discovery gap never hides a working chat model.
-    from backend.app.api.models_api import is_catalog_model
+    from backend.app.api.models_api import is_catalog_model, model_type
 
     model_data: dict = {}
     for backend in backends:
@@ -474,7 +474,7 @@ async def models_catalog(
                 md["capabilities"]["thinking"] = True
             if model.supports_tools:
                 md["capabilities"]["tools"] = True
-            if "embed" in model.name.lower():
+            if model_type(model) == "embedding" or "embed" in model.name.lower():
                 md["capabilities"]["embeddings"] = True
 
             if model.context_length is not None:

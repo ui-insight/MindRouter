@@ -33,6 +33,7 @@ from backend.app.core.telemetry.models import (
     BackendCapabilities,
     BackendHealth,
     CircuitBreakerState,
+    ModelInfo,
     SidecarResponse,
     TelemetrySnapshot,
 )
@@ -106,6 +107,22 @@ def normalize_server_url(url: str) -> str:
         return f"{scheme}://{netloc}{parts.path.rstrip('/')}"
     except ValueError:
         return raw.rstrip("/")
+
+
+def text_modality(model: ModelInfo) -> Modality:
+    """The kind of a model on an Ollama or vLLM server. Ollama says which of its
+    models make embeddings, whatever their name is ("bge-m3"); some of them take
+    images too."""
+    name = model.name.lower()
+    if "embedding" in (model.capabilities or []) and "rerank" not in name:
+        return Modality.EMBEDDING
+    if model.supports_multimodal:
+        return Modality.MULTIMODAL
+    if "rerank" in name:
+        return Modality.RERANKING
+    if "embed" in name:
+        return Modality.EMBEDDING
+    return Modality.CHAT
 
 
 class BackendRegistry:
@@ -1474,14 +1491,8 @@ class BackendRegistry:
                                     # speaches advertises the whisper CT2 model
                                     # and silero_vad_v5
                                     modality = Modality.STT
-                                elif model_info.supports_multimodal:
-                                    modality = Modality.MULTIMODAL
-                                elif "rerank" in model_info.name.lower():
-                                    modality = Modality.RERANKING
-                                elif "embed" in model_info.name.lower():
-                                    modality = Modality.EMBEDDING
                                 else:
-                                    modality = Modality.CHAT
+                                    modality = text_modality(model_info)
 
                                 # Serialize capabilities list to JSON string for DB
                                 caps_json = None

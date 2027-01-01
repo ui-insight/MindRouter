@@ -116,5 +116,5 @@ class TestDiscoveryModalityMapping:
         checks — a whisper model id containing neither must still be STT."""
         src = _read("backend/app/core/telemetry/registry.py")
         i = src.index("BackendEngine.STT")
-        j = src.index('"embed" in model_info.name.lower()')
+        j = src.index("modality = text_modality(model_info)")
         assert i < j, "engine checks must come before the name heuristics"

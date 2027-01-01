@@ -363,12 +363,12 @@ class TestResponseRoundTrip:
     def test_embedding_ollama_to_canonical(self):
         """Ollama embedding response format -> Canonical."""
         ollama_response = {
-            "embedding": [0.1, 0.2, 0.3],
+            "embeddings": [[0.1, 0.2, 0.3]],
             "prompt_eval_count": 5,
         }
 
         canonical = OllamaOutTranslator.translate_embedding_response(
-            ollama_response, "nomic-embed-text"
+            ollama_response, CanonicalEmbeddingRequest(model="nomic-embed-text", input="hello")
         )
 
         assert canonical.model == "nomic-embed-text"
@@ -536,14 +536,14 @@ class TestEmbeddingParameterGaps:
         vllm_payload = VLLMOutTranslator.translate_embedding_request(canonical)
         assert vllm_payload["dimensions"] == 512
 
-    def test_multi_input_to_ollama_uses_first(self):
-        """Ollama only supports single input — documents taking first element."""
+    def test_multi_input_to_ollama_preserved(self):
+        """Ollama's /api/embed takes a list."""
         canonical = CanonicalEmbeddingRequest(
             model="nomic-embed-text",
             input=["first", "second", "third"],
         )
         ollama_payload = OllamaOutTranslator.translate_embedding_request(canonical)
-        assert ollama_payload["prompt"] == "first"
+        assert ollama_payload["input"] == ["first", "second", "third"]
 
     def test_multi_input_to_vllm_preserved(self):
         """vLLM supports list inputs natively."""

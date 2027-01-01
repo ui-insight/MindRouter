@@ -230,7 +230,7 @@ async def list_models(
                 model_data[model.name]["capabilities"]["thinking"] = True
             if model.supports_tools:
                 model_data[model.name]["capabilities"]["tools"] = True
-            if "embed" in model.name.lower():
+            if kind == "embedding" or "embed" in model.name.lower():
                 model_data[model.name]["capabilities"]["embeddings"] = True
 
             # Use max context_length across backends

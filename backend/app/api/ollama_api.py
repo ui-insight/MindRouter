@@ -258,7 +258,27 @@ async def ollama_embeddings(
     """
     Ollama-compatible /api/embeddings endpoint.
     """
+    return await _embeddings(request, db, auth, "/api/embeddings")
+
+
+@router.post("/embed")
+async def ollama_embed(
+    request: Request,
+    db: AsyncSession = Depends(get_async_db),
+    auth: Tuple[User, ApiKey] = Depends(authenticate_request),
+):
+    """
+    Ollama-compatible /api/embed endpoint: one text or a list.
+    """
+    return await _embeddings(request, db, auth, "/api/embed")
+
+
+async def _embeddings(
+    request: Request, db: AsyncSession, auth: Tuple[User, ApiKey], endpoint: str
+) -> Dict[str, Any]:
+    """Answer a request to one of Ollama's two embedding endpoints."""
     user, api_key = auth
+    embed = endpoint == "/api/embed"
 
     try:
         body = await request.json()
@@ -272,7 +292,10 @@ async def ollama_embeddings(
     bind_request_context(request_id=request_id, user_id=user.id)
 
     try:
-        canonical = OllamaInTranslator.translate_embedding_request(body)
+        if embed:
+            canonical = OllamaInTranslator.translate_embed_request(body)
+        else:
+            canonical = OllamaInTranslator.translate_embedding_request(body)
         canonical.request_id = request_id
         canonical.user_id = user.id
         canonical.api_key_id = api_key.id
@@ -296,8 +319,7 @@ async def ollama_embeddings(
 
     # Inline DLP prompt gate (no-op unless blocking or redacting is on).
     await service.enforce_prompt_dlp(
-        canonical, user, api_key, request, endpoint="/api/embeddings"
+        canonical, user, api_key, request, endpoint=endpoint
     )
 
-    response = await service.ollama_embedding(canonical, user, api_key, request)
-    return response
+    return await service.ollama_embedding(canonical, user, api_key, request, embed=embed)

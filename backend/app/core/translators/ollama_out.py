@@ -15,11 +15,13 @@
 """Canonical schema to Ollama API format translator."""
 
 import json
+import struct
 import time
+from base64 import b64encode
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 from backend.app.core.text_stream import Utf8StreamDecoder, end_last_line, incomplete_stream, raise_for_stream_error
-from backend.app.core.server_answers import MAX_COLUMN_INT, whole_number
+from backend.app.core.server_answers import MAX_COLUMN_INT, BadAnswer, whole_number
 from backend.app.core.whole_characters import whole_characters
 from backend.app.core.canonical_schemas import (
     CanonicalChatRequest,
@@ -158,17 +160,17 @@ class OllamaOutTranslator:
             canonical: Canonical embedding request
 
         Returns:
-            Ollama API request body
+            Request body for Ollama's /api/embed
         """
-        # Ollama uses "prompt" for single text, but we may have a list
-        input_text = canonical.input
-        if isinstance(input_text, list):
-            input_text = input_text[0] if input_text else ""
-
-        return {
+        payload: Dict[str, Any] = {
             "model": canonical.model,
-            "prompt": input_text,
+            "input": canonical.input,
+            # Ollama's default is to cut a text that is too long and not say so.
+            "truncate": canonical.truncate,
         }
+        if canonical.dimensions is not None:
+            payload["dimensions"] = canonical.dimensions
+        return payload
 
     @staticmethod
     def _finish_reason(data: Dict[str, Any], called_tool: bool) -> Optional[str]:
@@ -372,32 +374,45 @@ class OllamaOutTranslator:
     @staticmethod
     def translate_embedding_response(
         ollama_response: Dict[str, Any],
-        model: str,
+        request: CanonicalEmbeddingRequest,
     ) -> CanonicalEmbeddingResponse:
-        """Translate Ollama embedding response to canonical format.
+        """Translate the answer of Ollama's /api/embed to canonical format.
 
         Args:
             ollama_response: Raw Ollama response
-            model: Model name
+            request: The request it answers
 
         Returns:
             CanonicalEmbeddingResponse
+
+        Raises:
+            BadAnswer: not one embedding for each text, so the client could not
+                tell which text one belongs to, or one that is not numbers.
         """
-        embedding = ollama_response.get("embedding", [])
+        vectors = ollama_response.get("embeddings") or []
+        if not isinstance(vectors, list):
+            raise BadAnswer("something else than a list of embeddings")
+        if request.input == "" and not vectors:
+            vectors = [[]]  # Ollama has none for an empty text
+        elif not all(vectors):
+            raise BadAnswer("an empty embedding")
+        texts = 1 if isinstance(request.input, str) else len(request.input)
+        if len(vectors) != texts:
+            raise BadAnswer(f"{len(vectors)} embeddings for {texts} texts")
+        try:
+            packed = [struct.pack(f"<{len(vector)}f", *vector) for vector in vectors]
+        except (TypeError, struct.error, OverflowError):
+            raise BadAnswer("an embedding that is not a list of numbers") from None
+        if request.encoding_format == "base64":
+            vectors = [b64encode(numbers).decode() for numbers in packed]
 
         return CanonicalEmbeddingResponse(
             data=[
-                {
-                    "object": "embedding",
-                    "embedding": embedding,
-                    "index": 0,
-                }
+                {"object": "embedding", "embedding": vector, "index": index}
+                for index, vector in enumerate(vectors)
             ],
-            model=model,
-            usage=UsageInfo(
-                prompt_tokens=ollama_response.get("prompt_eval_count", 0),
-                total_tokens=ollama_response.get("prompt_eval_count", 0),
-            ),
+            model=request.model,
+            usage=OllamaOutTranslator._usage(ollama_response),
         )
 
     @staticmethod
