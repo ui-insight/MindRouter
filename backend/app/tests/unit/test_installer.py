@@ -608,6 +608,12 @@ def test_answers_are_read_not_executed(host):
     ("X=' a '", " a "),
     ("X=two words", "two words"),
     ('X="/srv/data"   # a comment', "/srv/data"),
+    ('X=""   # blank means "generated"', ""),
+    ("X=''  # don't use ''", ""),
+    ('X="a #b"   # was "c"\r', "a #b"),
+    ('X="a #b" ', "a #b"),
+    ("X='say \"hi\"'", 'say "hi"'),
+    ('X="a"b"', 'a"b'),
 ])
 def test_comments_and_spaces_in_the_answers_file(host, line, value):
     """As in .env. A comment behind a blank password used to become the password."""
@@ -736,6 +742,21 @@ def test_a_key_that_does_not_match_the_certificate_is_refused(host):
     host.write_answers(MR_INSTALL_TLS_CERT=str(cert), MR_INSTALL_TLS_KEY=str(other_key))
     result = host.run()
     assert result.returncode == 2 and "does not belong" in result.stderr
+    # Corrected, the same command installs.
+    host.write_answers(MR_INSTALL_TLS_CERT=str(cert), MR_INSTALL_TLS_KEY=str(cert.with_suffix(".key")))
+    host.install()
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory"])
+@pytest.mark.parametrize("args", [(), ("--reconfigure",)])
+def test_an_answers_file_that_cannot_be_read_stops_the_run(host, kind, args):
+    """Not: carry on with the defaults."""
+    host.answers.unlink(missing_ok=True)
+    if kind == "directory":
+        host.answers.mkdir()
+    result = host.run(*args)
+    assert result.returncode == 2 and "cannot read the answers file" in result.stderr
+    assert not (host.repo / ".env").exists()
 
 
 @pytest.mark.parametrize("answers,message", [
@@ -744,6 +765,9 @@ def test_a_key_that_does_not_match_the_certificate_is_refused(host):
     ({"MR_INSTALL_ADMIN_PASSWORD": "short"}, "at least 12 characters"),
     # Neither cut off silently nor taken with the comment in it.
     ({"MR_INSTALL_ADMIN_PASSWORD": "correct horse #1 battery"}, "put the value in quotes"),
+    ({"MR_INSTALL_ADMIN_PASSWORD": '"correct"horse #1 battery"'}, "put the value in quotes"),
+    ({"MR_INSTALL_DATA_DIR": '"/srv/data #2"'}, "must not contain ' #'"),
+    ({"MR_INSTALL_TLS_CERT": "/nowhere/site.crt", "MR_INSTALL_TLS_KEY": "/nowhere/site.key"}, "cannot read the certificate"),
 ])
 def test_bad_answers_stop_before_anything_is_written(host, answers, message):
     host.write_answers(**answers)
