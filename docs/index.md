@@ -2725,13 +2725,14 @@ Consequences worth knowing:
 
 ### Install-time commands
 
-`python -m backend.app.bootstrap` (2.9.125) has three commands, run in a one-off app container. Each exits non-zero on a problem, and `--help` lists the exit statuses.
+`python -m backend.app.bootstrap` (2.9.125) has four commands, run in a one-off app container. Each exits non-zero on a problem, and `--help` lists the exit statuses.
 
 | Command | What it does |
 |---------|--------------|
-| `check` | Checks the configuration without a database (`run --rm --no-deps`): example secrets, a `SECRET_KEY` the app would refuse, the shape of `APP_BASE_URL`, database and Redis URLs that disagree with `MYSQL_*` / `REDIS_PASSWORD`, SSO redirect URIs on another origin, `SameSite=strict` with SSO, invalid values. Prints setting names, never values. `--json` for scripts |
+| `check` | Checks the configuration without a database (`run --rm --no-deps`): example secrets, a `SECRET_KEY` the app would refuse, the shape of `APP_BASE_URL`, database and Redis URLs that disagree with `MYSQL_*` / `REDIS_PASSWORD`, SSO redirect URIs on another origin, Microsoft Entra without a client secret, `SameSite=strict` with SSO, invalid values. Prints setting names, never values. `--json` for scripts |
 | `schema` | Says whether the database schema matches this release: `current` (exit 0), `behind` or `missing` (1, run `alembic upgrade head`), `ahead` (5, a newer release migrated it), unreachable (6). `--json` for scripts |
 | `admin` | Creates the first admin account (password read from the terminal or the first line of stdin, at least 12 characters), its quota and an API key, and prints only the key on stdout. Changes nothing and exits 3 if any admin exists. Replaces `scripts/seed_dev_data.py` for production |
+| `groups` (2.9.154) | Without options, prints who decides a person's group (MindRouter, Entra rules, or both), the number of rules and the groups a rule can lead into, as plain lines. With `--decided-by`, `--trial` and `--rule OBJECT-ID=GROUP` (repeatable), saves them, checked and recorded as on the admin page. Prints `saved` or `unchanged`; exits 2 with the reason when the page would refuse it. Rules that are there already are never replaced (exit 3): change those on the page or through the admin API. Also works in the running container (`exec app`) |
 
 The app runs the schema check at startup (`schema_current`, or `schema_behind` / `schema_missing` / `schema_ahead` with the revisions and the fix) and in `/readyz`.
 
