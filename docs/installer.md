@@ -21,7 +21,7 @@ To run it from a script, see [Without questions](#without-questions). To do each
 
 ## Before you start
 
-- **A Linux host:** Rocky Linux 8 or 10, or Ubuntu 24.04. A full install and upgrades have been run on Rocky Linux 10.3. Other distributions work if they run Docker.
+- **A Linux host:** Rocky Linux 8 or 10, or Ubuntu 24.04. Full installs and upgrades have been run on Rocky Linux 10.3 and Ubuntu 24.04. Other distributions work if they run Docker.
 - **Docker Engine with the Compose plugin 2.24 or later**, from Docker's own repository ([DEPLOYMENT.md, Step 1](../deploy/DEPLOYMENT.md#step-1-install-dependencies-if-needed)), and **git, openssl and curl**. Run the installer as a user in the `docker` group, or as a user who can `sudo`.
 - **Ports 80 and 443 free.** Docker publishes them around firewalld and ufw, so the host firewall neither has to be opened for MindRouter nor keeps anyone out: restrict access in the network's firewall if you need to.
 - **A DNS name for the host**, and ideally a certificate for it. Both can come later.
