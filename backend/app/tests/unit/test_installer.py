@@ -3,476 +3,34 @@ it refuses to do.
 
 The installer runs for real (bash, git, openssl) against a fake ``docker``
 that records every call and answers like Docker and Compose would, plus
-stand-ins for curl, sudo, ss, df and getent. Nothing here builds an image or
-starts a container; an install on a real host is in TESTING.md.
+stand-ins for curl, sudo, ss, df and getent (installer_host.py). Nothing here
+builds an image or starts a container; an install on a real host is in
+TESTING.md. What it asks at a terminal is in test_installer_dialog.py.
 """
 
 import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
-import tomllib
-from pathlib import Path
+import time
 
 import pytest
 import yaml
 
-REPO = Path(__file__).resolve().parents[4]
+from backend.app.tests.unit.installer_host import HOST, REPO, VERSION, Host, copy_back
+from backend.app.tests.unit.installer_host import make_cert as _make_cert
+from backend.app.tests.unit.installer_host import mode as _mode
+from backend.app.tests.unit.installer_host import next_version as _next_version
+from backend.app.tests.unit.installer_host import shell as _shell
+
 INSTALLER = REPO / "install.sh"
 EXAMPLE_TEXT = (REPO / ".env.prod.example").read_text()
 COMPOSE_TEXT = (REPO / "docker-compose.prod.yml").read_text()
-VERSION = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["version"]
-HOST = "gateway.mindrouter-test.edu"
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None or shutil.which("openssl") is None,
                                 reason="needs git and openssl")
-
-
-def _next_version(version, step=1):
-    major, minor, patch = (int(x) for x in version.split("."))
-    return f"{major}.{minor}.{patch + step}"
-
-
-# --- the stand-ins ---------------------------------------------------------------
-
-FAKE_DOCKER = r'''
-import json, os, re, sys
-
-state_path = os.environ["FAKE_STATE"]
-with open(state_path) as f:
-    st = json.load(f)
-argv = sys.argv[1:]
-entry = {"argv": argv}
-APP_MOUNTS = [("/data/artifacts", "ARTIFACT_HOST_PATH", "/opt/mindrouter/artifacts"),
-              ("/data/chat_files", "CHAT_FILES_HOST_PATH", "/opt/mindrouter/chat_files"),
-              ("/data/video", "VIDEO_HOST_PATH", "/opt/mindrouter/video"),
-              ("/data/mesh", "MESH_HOST_PATH", "/opt/mindrouter/mesh"),
-              ("/var/log/mindrouter", "LOG_HOST_PATH", "/opt/mindrouter/logs")]
-
-
-def finish(code=0):
-    with open(os.environ["FAKE_LOG"], "a") as f:
-        f.write(json.dumps(entry) + "\n")
-    with open(state_path, "w") as f:
-        json.dump(st, f)
-    sys.exit(code)
-
-
-def failing(name):
-    n = st.setdefault("fail", {}).get(name, 0)
-    if n:
-        if n > 0:
-            st["fail"][name] = n - 1
-        return True
-    return False
-
-
-def read_env(directory):
-    env = {}
-    path = os.path.join(directory, ".env")
-    if os.path.exists(path):
-        for line in open(path):
-            m = re.match(r"^([A-Z][A-Z0-9_]*)=(.*)$", line.rstrip("\n"))
-            if m:
-                env[m.group(1)] = m.group(2)
-    return env
-
-
-def project_version(directory):
-    text = open(os.path.join(directory, "pyproject.toml")).read()
-    return re.search(r'^version = "(.*)"$', text, re.M).group(1)
-
-
-def db_image(env):
-    return "mariadb:" + env.get("MARIADB_IMAGE_TAG", "12.3")
-
-
-def mounts_for(service, env, project):
-    if service == "app":
-        return [[t, env.get(var, default)] for t, var, default in APP_MOUNTS]
-    if service == "mariadb":
-        return [["/var/lib/mysql", env.get("MARIADB_HOST_PATH") or "volume:%s_mariadb_data" % project]]
-    if service == "mariadb-archive":
-        return [["/var/lib/mysql", env.get("ARCHIVE_DB_HOST_PATH") or "volume:%s_mariadb_archive_data" % project]]
-    return []
-
-
-def emit(text):
-    """Writes lines like docker does. With slow_pipe, one at a time with a
-    pause, and dying on a closed pipe: so a reader that stops at its first
-    match (grep -q) makes the writer fail, as docker compose logs did."""
-    import time
-    for line in text.split("\n"):
-        try:
-            print(line, flush=True)
-        except BrokenPipeError:
-            with open(os.environ["FAKE_LOG"], "a") as f:
-                f.write(json.dumps(entry) + "\n")
-            os._exit(141)
-        if st.get("slow_pipe"):
-            time.sleep(0.05)
-
-
-def by_id(cid):
-    for svc, c in st["containers"].items():
-        if c["id"] == cid:
-            return svc, c
-    return None, None
-
-
-if argv[:1] == ["info"]:
-    if st.get("daemon_down"):
-        finish(1)
-    if "--format" in argv:
-        fmt = argv[argv.index("--format") + 1]
-        print(st["root_dir"] if "DockerRootDir" in fmt else "[name=seccomp]")
-    finish(0)
-
-if argv[:1] == ["version"]:
-    print("29.1.0")
-    finish(0)
-
-if argv[:2] == ["compose", "version"]:
-    print(st.get("compose_version", "2.29.7"))
-    finish(0)
-
-if argv[:1] == ["compose"]:
-    rest = argv[1:]
-    directory = None
-    while rest and rest[0] in ("-f", "--project-directory"):
-        if rest[0] == "--project-directory":
-            directory = rest[1]
-        rest = rest[2:]
-    env = read_env(directory)
-    project = env.get("COMPOSE_PROJECT_NAME") or os.path.basename(directory)
-    sub, args = rest[0], rest[1:]
-    flags = [a for a in args if a.startswith("-")]
-    words = [a for a in args if not a.startswith("-")]
-    st.setdefault("containers", {})
-
-    if sub == "ps":
-        if not os.path.exists(os.path.join(directory, ".env")):
-            finish(1)  # Compose cannot read the stack without .env
-        c = st["containers"].get(words[0]) if words else None
-        if c:
-            print(c["id"])
-        finish(0)
-    if sub == "config":
-        svc = words[0]
-        print(db_image(env) if svc.startswith("mariadb") else {"redis": "redis:7-alpine"}.get(svc, svc))
-        finish(0)
-    if sub == "build":
-        if failing("build"):
-            print("ERROR: failed to solve", file=sys.stderr)
-            finish(1)
-        st.setdefault("builds", []).append(env.get("INSTALL_LIBREOFFICE"))
-        st.setdefault("images", []).append(project + "-app")
-        finish(0)
-    if sub == "pull":
-        finish(1 if failing("pull") else 0)
-    if sub == "run":
-        i = 0
-        while args[i].startswith("-"):
-            i += 1
-        svc, cmd = args[i], " ".join(args[i + 1:])
-        if svc == "storage-init":
-            finish(0)
-        if cmd == "python -m backend.app.bootstrap check":
-            sys.stderr.write(st.get("check_output", ""))
-            if failing("check"):
-                print("error: SECRET_KEY is the example value", file=sys.stderr)
-                finish(1)
-            finish(0)
-        if cmd == "alembic upgrade head":
-            finish(1 if failing("migrate") else 0)
-        if cmd == "python -m backend.app.bootstrap schema":
-            finish(0)
-        if cmd.startswith("python -m backend.app.bootstrap admin"):
-            password = sys.stdin.read()
-            entry["stdin_bytes"] = len(password)
-            if st.get("admin_exists"):
-                print("an admin already exists", file=sys.stderr)
-                finish(3)
-            st["admin_password"] = password.rstrip("\n")
-            st["admin_exists"] = True
-            st["admin_key"] = "mr2_" + "k" * 43
-            print(st["admin_key"])
-            finish(0)
-        print("unexpected run: " + cmd, file=sys.stderr)
-        finish(99)
-    if sub == "up":
-        services = words or ["nginx", "app", "mariadb", "mariadb-archive", "redis"]
-        if not words and failing("up_all"):
-            finish(1)
-        for svc in services:
-            image = db_image(env) if svc.startswith("mariadb") else (project + "-app" if svc == "app" else svc)
-            old = st["containers"].get(svc)
-            if old and old["image"] != image and svc.startswith("mariadb"):
-                st.setdefault("db_upgraded", []).append(svc)
-            st["containers"][svc] = {"id": "cid-" + svc, "image": image, "health": "healthy",
-                                     "mounts": mounts_for(svc, env, project),
-                                     "config_files": os.path.join(directory, "docker-compose.prod.yml")}
-        st["working_dir"] = directory
-        st["project"] = project
-        finish(0)
-    if sub in ("stop", "restart"):
-        finish(0)
-    if sub == "port":
-        print(st.get("nginx_port", "0.0.0.0:443"))
-        finish(0)
-    if sub == "exec":
-        i = 0
-        while args[i].startswith("-"):
-            i += 1
-        svc, cmd = args[i], " ".join(args[i + 1:])
-        if svc == "app" and "app_version" in cmd:
-            print(st.get("app_version") or project_version(directory))
-        elif svc == "app" and "readyz" in cmd:
-            print(st.get("readyz", '{"status":"not_ready","checks":{"database":true,"schema":true,"backends":false},"timestamp":"x"}'))
-        elif "mariadb-dump" in cmd:
-            if failing("dump"):
-                finish(2)
-            entry["dumped"] = svc
-            print("-- MariaDB dump 10.19\nCREATE TABLE users (id int);\n-- Dump completed on 2026-12-20 12:00:00")
-        elif "SELECT" in cmd:
-            print("0")
-        finish(0)
-    if sub == "logs":
-        svc = words[-1]
-        default = {"app": "archive_db_initialized"}.get(svc, "")
-        if svc.startswith("mariadb") and svc in st.get("db_upgraded", []):
-            default = "Finished mariadb-upgrade"
-        emit(st.get("logs", {}).get(svc, default))
-        finish(0)
-    finish(0)
-
-if argv[:1] == ["ps"]:
-    filters = [argv[i + 1] for i, a in enumerate(argv) if a == "--filter"]
-    fmt = argv[argv.index("--format") + 1] if "--format" in argv else ""
-    for flt in filters:
-        key, _, value = flt[len("label="):].partition("=")
-        if key == "com.docker.compose.project.working_dir" and st.get("containers") and st.get("working_dir") == value:
-            print(st.get("project", ""))
-        if key == "com.docker.compose.project" and value == st.get("project"):
-            for c in st.get("containers", {}).values():
-                print(c["config_files"] if "config_files" in fmt else c["id"])
-    finish(0)
-
-if argv[:2] == ["volume", "ls"]:
-    emit("\n".join(st.get("volumes", [])))
-    finish(0)
-
-if argv[:1] == ["inspect"]:
-    fmt, cid = argv[argv.index("--format") + 1], argv[-1]
-    svc, c = by_id(cid)
-    if not c:
-        finish(1)
-    if "Health" in fmt:
-        print(c["health"])
-    elif "Config.Image" in fmt:
-        print(c["image"])
-    elif "Mounts" in fmt:
-        for dest, src in c["mounts"]:
-            print(dest + "|" + src)
-    finish(0)
-
-if argv[:2] == ["image", "inspect"]:
-    finish(0 if argv[2] in st.get("images", []) else 1)
-if argv[:2] == ["image", "tag"]:
-    st.setdefault("tags", []).append(argv[3])
-    finish(0)
-if argv[:1] in (["cp"], ["start"]):
-    finish(0)
-print("fake docker: unexpected " + " ".join(argv), file=sys.stderr)
-finish(98)
-'''
-
-FAKE_CURL = r'''
-import json, os, re, sys
-
-with open(os.environ["FAKE_STATE"]) as f:
-    st = json.load(f)
-args = sys.argv[1:]
-url = [a for a in args if a.startswith("http")][-1]
-config = sys.stdin.read() if "--config" in args else ""
-with open(os.environ["FAKE_LOG"], "a") as f:
-    f.write(json.dumps({"curl": args, "config_has_header": "Authorization" in config}) + "\n")
-if not url.startswith("https://" + os.environ["FAKE_HOST"]):
-    sys.exit(0)  # the build's download sites
-code = "200"
-if url.endswith("/api/admin/nodes"):
-    m = re.search(r'Authorization: Bearer (\S+)"', config)
-    code = "200" if m and m.group(1) == st.get("admin_key") else "401"
-if st.get("https_down"):
-    if "-w" in args:
-        sys.stdout.write("000")
-    sys.exit(7)
-if "-w" in args:
-    sys.stdout.write(code)
-'''
-
-FAKE_SUDO = """#!/bin/bash
-[ "$1" = "-n" ] && shift
-case "$1" in chown) echo "$*" >>"$FAKE_SUDO_LOG"; exit 0 ;; esac
-exec "$@"
-"""
-
-
-def _write_exe(path, text):
-    path.write_text(text)
-    path.chmod(0o755)
-
-
-class Host:
-    """A checkout on a pretend gateway host, with the stand-ins on PATH."""
-
-    def __init__(self, tmp_path):
-        self.tmp = tmp_path
-        self.bin = tmp_path / "bin"
-        self.bin.mkdir()
-        self.data = tmp_path / "data"
-        self.state_file = tmp_path / "fake-state.json"
-        self.log_file = tmp_path / "fake-calls.jsonl"
-        self.sudo_log = tmp_path / "sudo.log"
-        self.answers = tmp_path / "answers.env"
-        self.origin = tmp_path / "origin.git"
-        self.maint = tmp_path / "maintainer"
-        self.repo = tmp_path / "host" / "mindrouter"
-        python = sys.executable
-        _write_exe(self.bin / "docker", f"#!{python} -I\n" + FAKE_DOCKER)
-        _write_exe(self.bin / "curl", f"#!{python} -I\n" + FAKE_CURL)
-        _write_exe(self.bin / "sudo", FAKE_SUDO)
-        _write_exe(self.bin / "ss", '#!/bin/bash\nprintf "%s" "${FAKE_SS:-}"\n')
-        _write_exe(self.bin / "getent", "#!/bin/bash\nexit 0\n")
-        _write_exe(self.bin / "df", '#!/bin/bash\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n'
-                                    'echo "fake 2000000000 0 ${FAKE_DF_KB:-900000000} 0% /"\n')
-        self.state = {"root_dir": str(tmp_path)}
-        self.save()
-        self.env = {
-            "PATH": f"{self.bin}:{os.environ['PATH']}",
-            "HOME": str(tmp_path),
-            "LANG": "C",
-            "TERM": "dumb",
-            "FAKE_STATE": str(self.state_file),
-            "FAKE_LOG": str(self.log_file),
-            "FAKE_SUDO_LOG": str(self.sudo_log),
-            "FAKE_HOST": HOST,
-            "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@test.invalid",
-            "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@test.invalid",
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "MR_INSTALL_WAIT_SECONDS": "5",
-        }
-        self._make_release()
-        self.write_answers()
-
-    # -- fake state ------------------------------------------------------------
-
-    def save(self):
-        self.state_file.write_text(json.dumps(self.state))
-
-    def load(self):
-        self.state = json.loads(self.state_file.read_text())
-        return self.state
-
-    def calls(self):
-        if not self.log_file.exists():
-            return []
-        return [json.loads(line) for line in self.log_file.read_text().splitlines()]
-
-    def docker_calls(self):
-        return [c["argv"] for c in self.calls() if "argv" in c]
-
-    def compose_calls(self):
-        """Compose subcommands with their arguments, without -f/--project-directory."""
-        out = []
-        for argv in self.docker_calls():
-            if argv[:1] == ["compose"] and argv[1] != "version":
-                out.append(" ".join(argv[5:]))
-        return out
-
-    def index(self, prefix):
-        for i, call in enumerate(self.compose_calls()):
-            if call.startswith(prefix):
-                return i
-        raise AssertionError(f"no compose call starting {prefix!r} in {self.compose_calls()}")
-
-    # -- the checkout ----------------------------------------------------------
-
-    def git(self, *args, cwd=None):
-        return subprocess.run(["git", *args], cwd=cwd or self.repo, env=self.env, check=True,
-                              capture_output=True, text=True).stdout.strip()
-
-    def _make_release(self):
-        """A maintainer repository with this release tagged, pushed to a bare
-        origin, and the host's clone of that tag."""
-        self.maint.mkdir()
-        for rel in ("install.sh", "deploy/install/banner.sh", "docker-compose.prod.yml",
-                    ".env.prod.example", ".gitignore", "nginx/nginx.conf"):
-            dest = self.maint / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(REPO / rel, dest)
-        self.set_version(VERSION)
-        self.git("init", "-q", cwd=self.maint)
-        self.git("symbolic-ref", "HEAD", "refs/heads/main", cwd=self.maint)  # git 2.27 has no init -b
-        self.git("add", "-A", cwd=self.maint)
-        self.git("commit", "-q", "-m", "release", cwd=self.maint)
-        self.git("tag", f"v{VERSION}", cwd=self.maint)
-        subprocess.run(["git", "init", "-q", "--bare", str(self.origin)], env=self.env, check=True)
-        self.git("push", "-q", "--tags", str(self.origin), "main", cwd=self.maint)
-        self.repo.parent.mkdir()
-        self.git("clone", "-q", str(self.origin), str(self.repo), cwd=self.tmp)
-        self.git("checkout", "-q", f"v{VERSION}")
-
-    def set_version(self, version):
-        (self.maint / "pyproject.toml").write_text(f'[project]\nname = "mindrouter"\nversion = "{version}"\n')
-
-    def release(self, version, edit=None):
-        """Publishes a new tagged release to origin; edit(maintainer_dir) may change files."""
-        self.set_version(version)
-        if edit:
-            edit(self.maint)
-        self.git("add", "-A", cwd=self.maint)
-        self.git("commit", "-q", "-m", f"release {version}", cwd=self.maint)
-        self.git("tag", f"v{version}", cwd=self.maint)
-        self.git("push", "-q", "--tags", str(self.origin), "main", cwd=self.maint)
-
-    def write_answers(self, **overrides):
-        answers = {"MR_INSTALL_HOSTNAME": HOST, "MR_INSTALL_DATA_DIR": str(self.data),
-                   "MR_INSTALL_LIBREOFFICE": "no"}
-        answers.update(overrides)
-        self.answers.write_text("".join(f"{k}={v}\n" for k, v in answers.items() if v is not None))
-
-    # -- running it ------------------------------------------------------------
-
-    def run(self, *args, env=None, stdin=subprocess.DEVNULL, interactive=False):
-        argv = ["bash", str(self.repo / "install.sh")]
-        if not interactive:
-            argv += ["--non-interactive", "--answers", str(self.answers)]
-        result = subprocess.run(argv + list(args), cwd=self.repo, env={**self.env, **(env or {})},
-                                stdin=stdin, capture_output=True, text=True, timeout=180)
-        self.load()
-        return result
-
-    def install(self, *args, **kw):
-        result = self.run(*args, **kw)
-        assert result.returncode == 0, result.stdout + result.stderr
-        return result
-
-    def env_values(self):
-        values = {}
-        for line in (self.repo / ".env").read_text().splitlines():
-            m = re.match(r"^([A-Z][A-Z0-9_]*)=(.*)$", line)
-            if m:
-                assert m.group(1) not in values, f"{m.group(1)} is set twice in .env"
-                values[m.group(1)] = m.group(2)
-        return values
-
-    def state_values(self):
-        return dict(line.split("=", 1) for line in (self.repo / ".install-state").read_text().splitlines()
-                    if "=" in line and not line.startswith("#"))
 
 
 @pytest.fixture
@@ -480,15 +38,19 @@ def host(tmp_path):
     return Host(tmp_path)
 
 
-def _mode(path):
-    return stat.S_IMODE(path.stat().st_mode)
+@pytest.fixture(scope="module")
+def _installed(tmp_path_factory):
+    host = Host(tmp_path_factory.mktemp("running"))
+    host.install()
+    return host, copy_back(tmp_path_factory, host)
 
 
-def _shell(host, script, env=None):
-    """Runs bash with install.sh's functions loaded (main is not run)."""
-    return subprocess.run(["bash", "-c", f'MR_INSTALL_SOURCED=1; . "{host.repo}/install.sh"; set +e; {script}'],
-                          cwd=host.repo, env={**host.env, **(env or {})}, capture_output=True, text=True,
-                          timeout=60)
+@pytest.fixture
+def running(_installed):
+    """A running install, shared and put back after each test."""
+    host, back = _installed
+    back()
+    return host
 
 
 # --- the tables in install.sh agree with the stack ---------------------------------
@@ -560,6 +122,49 @@ def test_installer_is_executable_and_parses():
     assert subprocess.run(["bash", "-n", str(INSTALLER)]).returncode == 0
 
 
+# --- what scripts rely on --------------------------------------------------------------
+
+def test_an_answers_file_with_every_name_gives_the_same_settings_and_fields(host):
+    """For automation: the keys in .env and the fields of --json stay as they are."""
+    cert, key = _make_cert(host, "site")
+    host.write_answers(MR_INSTALL_TLS_CERT=str(cert), MR_INSTALL_TLS_KEY=str(key), MR_INSTALL_LIBREOFFICE="yes",
+                       MR_INSTALL_ADMIN_PASSWORD="'correct # horse'", MR_INSTALL_ADMIN_EMAIL="ops@mindrouter-test.edu",
+                       MR_INSTALL_ADOPT="yes")
+    summary = json.loads(host.install("--json").stdout)
+    written = {row[0] for row in _table() if row[1] in {"fixed", "project", "asked", "generated", "derived"}}
+    in_example = set(re.findall(r"^([A-Z][A-Z0-9_]*)=", EXAMPLE_TEXT, re.M))
+    assert set(host.env_values()) == written | in_example
+    assert set(summary) == {"status", "mode", "version", "url", "certificate", "libreoffice", "data_dir",
+                            "admin_api_key_file", "admin_username"}  # admin_password only when it was generated
+    assert (summary["status"], summary["mode"], summary["certificate"]) == ("ok", "install", "provided")
+    assert summary["libreoffice"] is True and summary["data_dir"] == str(host.data)
+    assert host.state["admin_password"] == "correct # horse"
+    assert any("--email ops@mindrouter-test.edu" in c for c in host.compose_calls())
+
+
+def test_an_upgrade_at_a_terminal_with_yes_asks_nothing(host):
+    host.install()
+    new = _next_version(VERSION)
+    host.release(new)
+    dialog = host.dialog("--yes")
+    assert dialog.end() == 0, dialog.out
+    assert host.state_values()["INSTALLED_VERSION"] == new
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_piped_answers_are_refused(host, installed):
+    """Questions are only for a terminal; "yes | ./install.sh" changes nothing."""
+    if installed:
+        host.install()
+        host.release(_next_version(VERSION))
+    (host.tmp / "typed").write_text("yes\n" * 20)
+    with open(host.tmp / "typed") as typed:
+        result = host.run(interactive=True, stdin=typed)
+    assert result.returncode == 2 and "--non-interactive" in result.stderr
+    assert (host.repo / ".env").exists() == installed
+    assert host.git("rev-parse", "HEAD") == host.git("rev-parse", f"v{VERSION}^{{commit}}")
+
+
 # --- helpers ---------------------------------------------------------------------------
 
 def test_env_set_replaces_uncomments_or_appends(host):
@@ -572,6 +177,46 @@ def test_env_set_replaces_uncomments_or_appends(host):
     assert _mode(f) == 0o600
 
 
+def test_env_set_writes_several_keys_in_one_move(host):
+    f = host.tmp / "e.env"
+    f.write_text("A=1\n#B=example\n")
+    result = _shell(host, f'mv() {{ echo moved; command mv "$@"; }}; env_set "{f}" B "x y" A 2 C "[\\"z\\"]" A 3')
+    assert result.stdout == "moved\n" and f.read_text() == 'A=3\nB=x y\nC=["z"]\n'
+    assert not (host.tmp / "e.env.tmp").exists()
+
+
+@pytest.mark.parametrize("value,written", [
+    ("plain-1.2~_x:/@+=,", "plain-1.2~_x:/@+=,"), ("", ""),
+    ("q~8Q$HOME #no-comment", "'q~8Q$HOME #no-comment'"), ('say "hi"', "'say \"hi\"'"), ("50%*", "'50%*'"),
+    ("it's", None), ("back\\slash", None), ("two\nlines", None),
+])
+def test_unusual_values_are_quoted_for_env(host, value, written):
+    """Compose replaces $NAME and cuts at ' #' in a value without quotes."""
+    result = _shell(host, 'env_quote "$VALUE" || echo refused', env={"VALUE": value})
+    assert result.stdout == ("refused\n" if written is None else written)
+    if written:
+        (host.repo / ".env").write_text(f"KEY={written}\n")
+        assert _shell(host, "env_value KEY").stdout == value
+
+
+def test_values_written_by_hand_are_read_as_compose_reads_them(host):
+    values = [("https://idp.edu/main   # no slash at the end", "https://idp.edu/main"), ("   # no value", "# no value"),
+              (" two words \r", "two words"), ("a#b", "a#b"), ("a\t#b", "a\t#b"), ("'a #b'  # it's new", "a #b"), ('" a "', " a "), ('""  # "x"', "")]
+    (host.repo / ".env").write_text("".join(f"KEY{n}={raw}\n" for n, (raw, _) in enumerate(values)))
+    result = _shell(host, "; ".join(f'echo "[$(env_value KEY{n})]"' for n in range(len(values))))
+    assert result.stdout.splitlines() == [f"[{value}]" for _, value in values]
+    (host.repo / ".env").write_text("INSTALL_LIBREOFFICE=true   # for Word files\nCOMPOSE_PROJECT_NAME=old   # as before\n")
+    assert _shell(host, 'load_state_answers; echo "$LIBREOFFICE $PROJECT"').stdout == "true old\n"
+
+
+def test_a_full_disk_does_not_empty_the_state(host):
+    """Here files can be made and moved, but nothing can be written into them."""
+    state = host.repo / ".install-state"
+    state.write_text("HOSTNAME=gateway\nUNDO_DIR=/saved\n")
+    result = _shell(host, "trap '' XFSZ; ulimit -f 0; state_set UNDO_DIR '' || echo refused")
+    assert result.stdout == "refused\n" and state.read_text() == "HOSTNAME=gateway\nUNDO_DIR=/saved\n"
+
+
 def test_version_comparison(host):
     script = "; ".join(f"ver_ge {a} {b} && echo y || echo n" for a, b in
                        [("2.9.128", "2.9.128"), ("2.9.129", "2.9.128"), ("2.10.0", "2.9.200"),
@@ -580,7 +225,7 @@ def test_version_comparison(host):
 
 
 @pytest.mark.parametrize("name,good", [
-    ("mindrouter.uidaho.edu", True), ("gw.research.example-univ.org", True), ("10.1.2.3", True),
+    ("mindrouter.your-site.edu", True), ("gw.research.example-univ.org", True), ("10.1.2.3", True),
     ("mindrouter.example.edu", False), ("example.com", False), ("localhost", False),
     ("box.localdomain", False), ("gateway", False), ("bad_name.edu", False), ("-x.edu", False),
 ])
@@ -720,14 +365,6 @@ def test_self_signed_certificate_names_the_host(host):
     assert host.state_values()["CERTIFICATE"] == "self-signed"
 
 
-def _make_cert(host, name, cn=HOST):
-    key, cert = host.tmp / f"{name}.key", host.tmp / f"{name}.crt"
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "90", "-subj", f"/CN={cn}",
-                    "-addext", f"subjectAltName=DNS:{cn}", "-keyout", str(key), "-out", str(cert)],
-                   check=True, capture_output=True)
-    return cert, key
-
-
 def test_a_provided_certificate_is_checked_and_installed(host):
     cert, key = _make_cert(host, "site")
     host.write_answers(MR_INSTALL_TLS_CERT=str(cert), MR_INSTALL_TLS_KEY=str(key))
@@ -773,6 +410,8 @@ def test_an_answers_file_that_cannot_be_read_stops_the_run(host, kind, args):
     ({"MR_INSTALL_ADMIN_PASSWORD": "correct horse #1 battery"}, "put the value in quotes"),
     ({"MR_INSTALL_ADMIN_PASSWORD": '"correct"horse #1 battery"'}, "put the value in quotes"),
     ({"MR_INSTALL_DATA_DIR": '"/srv/data #2"'}, "must not contain ' #'"),
+    ({"MR_INSTALL_DATA_DIR": "/srv/data:fast"}, "must not contain"),
+    ({"MR_INSTALL_LIBREOFFICE": "maybe"}, "MR_INSTALL_LIBREOFFICE: Please type yes or no"),
     ({"MR_INSTALL_TLS_CERT": "/nowhere/site.crt", "MR_INSTALL_TLS_KEY": "/nowhere/site.key"}, "cannot read the certificate"),
 ])
 def test_bad_answers_stop_before_anything_is_written(host, answers, message):
@@ -800,6 +439,54 @@ def test_an_unused_env_is_saved_before_a_fresh_install(host):
     assert "AZURE_AD_CLIENT_ID=my-app-id" in (saved / "env").read_text()
     assert "saved as" in result.stdout
     assert re.fullmatch(r"[0-9a-f]{64}", host.env_values()["REDIS_PASSWORD"])
+
+
+def test_an_install_that_stopped_before_its_state_starts_afresh(host):
+    """A power cut, or a full disk. With a database, .env holds its passwords."""
+    host.state["fail"] = {"build": 1}
+    host.save()
+    assert host.run().returncode == 1
+    (host.repo / ".install-state").unlink()
+    old, database = (host.repo / ".env").read_bytes(), host.data / "mariadb/ibdata1"
+    database.write_text("a database")
+    result = host.run()
+    assert result.returncode == 4 and "not taken over" in result.stderr and (host.repo / ".env").read_bytes() == old
+    database.unlink()
+    host.install()
+    assert any(saved.read_bytes() == old for saved in (host.repo / ".install-backups").glob("*-install/env"))
+    assert host.state_values()["LAST_RUN"] == "install"
+
+
+def test_the_key_of_an_earlier_install_is_set_aside(host):
+    """It does not belong to the new, empty database; taken for the new one, it
+    would leave the install without an admin."""
+    (host.repo / ".admin_api_key").write_text("mr2_of_an_earlier_install\n")
+    host.install()
+    saved = next((host.repo / ".install-backups").glob("*-install"))
+    assert (saved / "admin_api_key").read_text() == "mr2_of_an_earlier_install\n"
+    assert (host.repo / ".admin_api_key").read_text().strip() == host.state["admin_key"]
+
+
+def test_a_database_in_the_data_directory_is_refused(host):
+    """It was made with other passwords, so the new install could not open it."""
+    for name in ("archive-db", "mariadb"):   # each on a new disk of its own
+        (host.data / name / "lost+found").mkdir(parents=True)
+    host.install()
+    shutil.rmtree(host.repo / "nginx/ssl")
+    for name in (".env", ".install-state"):
+        (host.repo / name).unlink()
+    host.state["containers"] = {}
+    host.save()
+    (host.data / "mariadb/ibdata1").write_text("a database")
+    result = host.run()
+    assert result.returncode == 2 and f"{host.data}/mariadb is not empty" in result.stderr
+    assert not (host.repo / ".env").exists() and not (host.repo / "nginx/ssl").exists()
+
+
+def test_a_secret_answer_from_the_environment_goes_no_further(host):
+    """The stand-in for docker refuses to run with a secret answer around."""
+    host.install(env={"MR_INSTALL_ADMIN_PASSWORD": "correct horse battery"})
+    assert host.state["admin_password"] == "correct horse battery"
 
 
 def test_an_ip_address_host_gets_an_ip_certificate(host):
@@ -857,17 +544,17 @@ def test_a_busy_port_names_who_holds_it(host, ss, ps, named):
     assert "failed=1" in result.stdout
 
 
-ROUTE = "1.1.1.1 via 172.27.192.1 dev ens192 src 172.27.192.238 uid 0"
+ROUTE = "1.1.1.1 via 192.0.2.1 dev ens192 src 192.0.2.10 uid 0"
 
 
 @pytest.mark.parametrize("full,reverse,offered", [
-    ("gw.research.uidaho.edu", "other.uidaho.edu", "gw.research.uidaho.edu"),  # a full name wins
-    ("mrinstalltest", "mrinstallrocky.nkn.uidaho.edu", "mrinstallrocky.nkn.uidaho.edu"),  # as on the Rocky host
-    ("box.localdomain", "gw.uidaho.edu", "gw.uidaho.edu"),
-    ("mrinstalltest", "", "mrinstalltest"),  # nothing better: refused later, with a message
+    ("gw.research.your-site.edu", "other.your-site.edu", "gw.research.your-site.edu"),  # a full name wins
+    ("gateway", "gw.lab.your-site.edu", "gw.lab.your-site.edu"),  # as on a Rocky Linux host
+    ("box.localdomain", "gw.your-site.edu", "gw.your-site.edu"),
+    ("gateway", "", "gateway"),  # nothing better: refused later, with a message
 ])
 def test_the_offered_hostname_is_a_usable_dns_name(host, full, reverse, offered):
-    getent = f"echo '172.27.192.238  {reverse}'" if reverse else "return 2"
+    getent = f"echo '192.0.2.10  {reverse}'" if reverse else "return 2"
     result = _shell(host, f"hostname() {{ echo {full}; }}; ip() {{ echo '{ROUTE}'; }}; "
                           f"getent() {{ {getent}; }}; default_hostname")
     assert result.stdout == offered
@@ -883,7 +570,7 @@ def _firewalld(zones, default="public"):
 
 
 def test_firewalld_is_checked_in_the_zone_of_the_default_route(host):
-    """The Rocky host's ens192 was in a "management" zone that allowed 443; "public" did not."""
+    """On a Rocky Linux host ens192 was in a "management" zone that allowed 443; "public" did not."""
     fw = _firewalld({"management": ("ens192", "ssh https"), "public": ("", "ssh")})
     result = _shell(host, f"ip() {{ echo '{ROUTE}'; }}; {fw} check_firewall")
     assert "ok  firewalld allows HTTPS (zone management)" in result.stdout
@@ -968,6 +655,7 @@ def test_no_pipeline_ends_in_grep_q():
     """The fix is has_line everywhere; a new `| grep -q` would bring the bug back."""
     code = [line for line in INSTALLER.read_text().splitlines() if not line.lstrip().startswith("#")]
     assert not [line for line in code if re.search(r"\|\s*grep\s+-[a-zA-Z]*q", line)]
+    assert not [line for line in code if re.search(r"\|\s*grep\b[^|]*>\s*/dev/null", line)]  # GNU grep stops early here, too
 
 
 def test_too_little_disk_for_images_is_refused(host):
@@ -982,6 +670,8 @@ def test_a_failed_build_stops_and_the_next_run_carries_on(host):
     host.save()
     first = host.run()
     assert first.returncode == 1 and "Building the app image" in first.stderr
+    carry_on = "start ./install.sh again: it carries on from here."
+    assert carry_on in first.stderr
     secrets = host.env_values()
     assert host.state_values()["RESUME"] == "install"
     second = host.install()
@@ -990,6 +680,12 @@ def test_a_failed_build_stops_and_the_next_run_carries_on(host):
     for key in ("SECRET_KEY", "MYSQL_ROOT_PASSWORD", "MYSQL_PASSWORD", "REDIS_PASSWORD"):
         assert after[key] == secrets[key]  # the databases may already have these
     assert host.state_values()["RESUME"] == ""
+    # A change that fails is undone, so there is nothing to carry on with.
+    host.state["fail"] = {"build": 1}
+    host.save()
+    host.write_answers(MR_INSTALL_LIBREOFFICE="yes")
+    change = host.run("--reconfigure")
+    assert change.returncode == 1 and carry_on not in change.stderr
 
 
 def test_a_failure_after_the_admin_exists_does_not_make_a_second(host):
@@ -1001,6 +697,25 @@ def test_a_failure_after_the_admin_exists_does_not_make_a_second(host):
     host.install()
     admins = [c for c in host.compose_calls() if "bootstrap admin" in c]
     assert len(admins) == 1
+
+
+def test_the_password_is_shown_although_the_key_cannot_be_written(host):
+    key_file = host.repo / ".admin_api_key"
+    key_file.symlink_to(host.tmp / "nowhere/key")
+    first = host.run()
+    assert first.returncode == 1 and f"Admin login admin, password {host.state['admin_password']} " in first.stdout
+    key_file.unlink()
+    second = host.install()
+    assert "Administrator:  admin, with the password of the earlier run that created it" in second.stdout
+
+
+def test_a_failure_with_json_says_that_the_password_was_not_shown(host):
+    host.state["fail"] = {"up_all": 1}
+    host.save()
+    result = host.run("--json")
+    assert result.returncode == 1 and result.stdout == ""
+    assert "The password made for admin was not shown." in result.stderr
+    assert host.state["admin_password"] not in result.stderr
 
 
 def test_configuration_problems_stop_before_the_databases_start(host):
@@ -1083,6 +798,8 @@ def test_adopting_keeps_every_password_setting_and_directory(host):
 
 def test_adopting_backs_up_both_databases_before_migrating(host):
     _manual_install(host)
+    env = host.repo / ".env"
+    env.write_text(env.read_text().replace(f"PATH={host.tmp}/old/artifacts", f'PATH="{host.tmp}/old/artifacts"'))
     host.install("--yes")
     dumps = [i for i, c in enumerate(host.calls()) if c.get("dumped")]
     assert [host.calls()[i]["dumped"] for i in dumps] == ["mariadb", "mariadb-archive"]
@@ -1269,6 +986,36 @@ def test_an_interrupted_upgrade_carries_on_with_its_first_backup(host):
     assert host.state_values()["RESUME"] == ""
 
 
+def test_an_upgrade_whose_checkout_fails_leaves_nothing_unfinished(running):
+    new = _next_version(VERSION)
+    running.release(new, edit=lambda maint: (maint / "notes.txt").write_text("of the release\n"))
+    (running.repo / "notes.txt").write_text("the operator's own\n")
+    state = (running.repo / ".install-state").read_bytes()
+    result = running.run()
+    assert result.returncode == 1 and "notes.txt" in result.stderr
+    assert (running.repo / ".install-state").read_bytes() == state
+    (running.repo / "notes.txt").unlink()
+    running.install()
+    assert running.state_values()["INSTALLED_VERSION"] == new
+
+
+def test_ctrl_c_does_not_come_between_the_state_and_the_checkout(running):
+    """Git catches it even when its caller ignores it, and would leave half a release."""
+    def edit(maint):
+        (maint / ".gitattributes").write_text("slow.txt filter=slow\n")
+        (maint / "slow.txt").write_text("of the release\n")
+    new, busy = _next_version(VERSION), running.tmp / "busy"
+    running.git("config", "filter.slow.smudge", f"touch '{busy}'; sleep 1; cat")
+    running.release(new, edit=edit)
+    dialog = running.dialog("--yes")
+    end = time.monotonic() + 20
+    while not busy.exists() and time.monotonic() < end:
+        time.sleep(0.02)
+    dialog.type("\x03")
+    assert dialog.end() == 0, dialog.out
+    assert running.state_values()["INSTALLED_VERSION"] == new and running.git("status", "--porcelain") == ""
+
+
 def test_a_moved_checkout_stops_an_unfinished_upgrade(host):
     host.install()
     host.release(_next_version(VERSION))
@@ -1297,6 +1044,57 @@ def test_reconfigure_changes_the_hostname_and_libreoffice(host):
     assert f"DNS:{new_host}" in cert
     assert host.state_values()["HOSTNAME"] == new_host
     assert _mode(host.repo / ".env") == 0o600
+
+
+def test_a_certificate_copied_over_the_installers_own_stays(running):
+    """Also in its last days. Until now the state calls it self-signed. A name in
+    .env that is none for the public does not stop this."""
+    _shell(running, 'env_set "$ENV_FILE" APP_BASE_URL https://mindrouter.local')
+    cert, key = _make_cert(running, "theirs", issuer="a-real-authority", days=20)
+    ssl = running.repo / "nginx/ssl"
+    shutil.copy(cert, ssl / "fullchain.crt")
+    shutil.copy(key, ssl / "server.key")
+    running.write_answers(MR_INSTALL_HOSTNAME="", MR_INSTALL_LIBREOFFICE="yes")
+    assert "the certificate expires within 30 days" in running.install("--reconfigure").stdout
+    assert (ssl / "fullchain.crt").read_bytes() == cert.read_bytes() and (ssl / "server.key").read_bytes() == key.read_bytes()
+    state = running.state_values()
+    assert state["CERTIFICATE"] == "provided" and state["HOSTNAME"] == HOST and running.env_values()["INSTALL_LIBREOFFICE"] == "true"
+
+
+@pytest.mark.parametrize("given,after", [(HOST, HOST), ("", "mindrouter.local")])
+def test_a_given_hostname_replaces_one_that_is_not_public(running, given, after):
+    """Also when it is the one in the state. A run that only renews a certificate changes no address."""
+    _shell(running, 'env_set "$ENV_FILE" APP_BASE_URL https://mindrouter.local AZURE_AD_REDIRECT_URI https://mindrouter.local/login')
+    running.write_answers(MR_INSTALL_HOSTNAME=given)
+    running.install("--reconfigure")
+    env = running.env_values()
+    assert env["APP_BASE_URL"] == f"https://{after}" and env["AZURE_AD_REDIRECT_URI"] == f"https://{after}/login"
+
+
+def test_a_checkout_that_is_ahead_is_not_built_by_reconfigure(running):
+    """Somebody pulled it, and the database is not ready for it. A certificate can be renewed all the same."""
+    running.state["app_version"] = "2.9.1"
+    running.save()
+    running.write_answers(MR_INSTALL_LIBREOFFICE="yes")
+    result = running.run("--reconfigure")
+    assert result.returncode == 4 and f"MindRouter runs 2.9.1, but this checkout is {VERSION}. Finish the update" in result.stderr
+    assert not any(c.startswith(("build", "up")) for c in running.compose_calls())
+    cert, key = _make_cert(running, "renewed")
+    running.write_answers(MR_INSTALL_TLS_CERT=str(cert), MR_INSTALL_TLS_KEY=str(key))
+    assert running.run("--reconfigure").returncode == 5   # the checks at the end name the version
+    assert running.state_values()["INSTALLED_VERSION"] == "2.9.1"
+    assert (running.repo / "nginx/ssl/fullchain.crt").read_bytes() == cert.read_bytes()
+
+
+def test_only_one_run_at_a_time(running):
+    other = subprocess.Popen([sys.executable, "-c", "input()", "install.sh"], stdin=subprocess.PIPE)
+    (running.repo / ".install-pid").write_text(f"{other.pid}\n")
+    for args in ((), ("--sso",)):
+        result = running.run(*args)
+        assert result.returncode == 4 and f"stop it with: kill {other.pid}" in result.stderr
+    assert running.run("--status").returncode == 0
+    other.communicate(b"\n")
+    running.install()
 
 
 def test_status_reports_versions_and_services(host):

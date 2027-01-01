@@ -1,9 +1,20 @@
 # MindRouter SSO Configuration (Administrator Guide)
 
-**Last updated: 2026-07-29**
+**Last updated: 2027-01-01**
 
-This guide covers configuring single sign-on for the MindRouter dashboard. It is
-grounded in the actual implementation:
+> **The installer does this for you.** On a host installed with it, run
+> `./install.sh` and choose 2, *Sign-in and groups*. It shows what to register at
+> your provider, asks for the values and checks them, writes `.env` and restarts
+> the app. If anything fails, the previous settings are put back. A new install
+> asks about sign-in as well, and `--sso --non-interactive` does it without questions. See
+> [installer.md](installer.md#sign-in-and-groups).
+>
+> This guide is for installs made by hand, and for everything the installer does
+> not ask about: default groups, button names, app roles, SAML keys and attribute
+> names, and switching a provider off.
+
+It covers single sign-on for the MindRouter dashboard, and is grounded in the
+actual implementation:
 
 - Settings: `backend/app/settings.py` (the `azure_ad_*`, `google_sso_*`,
   `oidc_sso_*`, `saml_*` fields and the `*_enabled` properties)
@@ -28,9 +39,8 @@ grounded in the actual implementation:
 - **Config is process-level.** `get_settings()` is `@lru_cache`d — each worker
   reads the environment once at startup. OIDC discovery documents and SAML IdP
   metadata are also cached in-process (1 hour TTL, per worker). After changing
-  any SSO env var, **restart the app** (`docker compose up -d`, or
-  `docker compose -f docker-compose.prod.yml up -d` on the production stack,
-  recreates the container); do not expect a live reload.
+  any SSO env var, **restart the app** (see
+  [Deployment reminder](#deployment-reminder)); do not expect a live reload.
 
 Enablement rules (from the `settings.py` properties):
 
@@ -60,14 +70,21 @@ password accounts) still link exactly as before.
 
 **Routes:** `GET /login/azure` (start), `GET /login/azure/authorized` (callback).
 
-**IdP-side setup (Azure portal → App registrations):**
+**IdP-side setup** at <https://entra.microsoft.com>, by somebody with the role
+*Cloud Application Administrator*:
 
-1. Register a web application in your tenant.
-2. Add a **Web redirect URI**: `https://<your-mindrouter-host>/login/azure/authorized`.
-3. Create a client secret.
-4. Grant delegated Microsoft Graph permission `User.Read` (the driver requests
-   scopes `openid profile email User.Read` and reads the profile from
-   `https://graph.microsoft.com/v1.0/me`).
+1. **Entra ID → App registrations → New registration.** Any name; supported
+   accounts: *Single tenant only*.
+2. **Authentication → Add Redirect URI → Web:**
+   `https://<your-mindrouter-host>/login/azure/authorized`, exactly.
+3. **API permissions → Grant admin consent.** A new registration already has the
+   one permission that is needed, delegated Microsoft Graph `User.Read`. Add no
+   other. (The driver requests the scopes `openid profile email User.Read` and
+   reads the profile from `https://graph.microsoft.com/v1.0/me`.)
+4. **Certificates & secrets → New client secret.** Copy the column **Value** at
+   once: it is shown only now. The *Secret ID* next to it is not the secret.
+   Write down when it expires.
+5. **Overview** has the two IDs.
 
 **MindRouter-side env vars:**
 
@@ -92,13 +109,33 @@ maps to the user's role (`students`→STUDENT, `faculty`→FACULTY, `staff`→ST
 department/college fields. Rules for Entra groups, if you switch them on, go
 before the job title.
 
+### When the client secret expires
+
+Nobody can sign in with Entra any more: after signing in at Microsoft, people
+come back to the login page with "Failed to exchange authorization code". The
+app's log has the reason as a number:
+
+```bash
+docker compose logs app | grep sso_code_refused
+# ... sso_code_refused provider=azure status=401 error=invalid_client error_codes=7000222
+```
+
+`7000222` means that the secret has expired, and `7000215` that it is wrong,
+usually because the *Secret ID* was entered instead of the *Value*. Other
+numbers: `https://login.microsoftonline.com/error?code=<number>`.
+
+Make a new secret (step 4 above). Then run `./install.sh`, choose 2 and then 1,
+and press Enter at the two IDs. By hand, change `AZURE_AD_CLIENT_SECRET` in `.env` and
+[restart the app](#deployment-reminder). People who are signed in stay signed in.
+
 ### Entra groups and MindRouter groups
 
 MindRouter's own groups always hold the limits and rights: token budget, RPM
 limit, priority, administrator. What you can choose is who decides which person
 is in which of them. That is set under **Admin → Groups → Change**, or with the
-admin API, and takes effect without a restart. Nothing in Entra and nothing in
-the `.env` file changes it.
+admin API, and takes effect without a restart. The installer can enter the first
+rules when it sets up Entra. Nothing in Entra and nothing in the `.env` file
+changes this setting.
 
 | Who decides | What happens |
 |---|---|
@@ -214,11 +251,20 @@ issuer), handled by the shared driver in `sso/oidc.py`.
 
 **Routes:** `GET /login/google`, `GET /login/google/authorized`.
 
-**IdP-side setup (Google Cloud console → APIs & Services → Credentials):**
+**IdP-side setup** at <https://console.cloud.google.com>, menu **Google Auth
+Platform**:
 
-1. Create an **OAuth client ID** of type *Web application*.
-2. Add authorized redirect URI: `https://<your-mindrouter-host>/login/google/authorized`.
-3. Configure the OAuth consent screen for your organization.
+1. **Audience:** *Internal* if everybody has an account in your Google Workspace,
+   otherwise *External*.
+2. **Clients → Create client → Web application.** Authorized redirect URI:
+   `https://<your-mindrouter-host>/login/google/authorized`. Google does not
+   accept an IP address there.
+3. Copy the client ID and the client secret at once. Google does not show the
+   secret in full again.
+
+> **Set `GOOGLE_SSO_HOSTED_DOMAIN` to your Google Workspace domain.** When it is
+> empty, everybody in the world who has a Google account can sign in and gets a
+> MindRouter account with the limits of the default group.
 
 **MindRouter-side env vars:**
 
@@ -227,7 +273,7 @@ GOOGLE_SSO_CLIENT_ID=<client id>.apps.googleusercontent.com
 GOOGLE_SSO_CLIENT_SECRET=<client secret>
 # Optional — defaults to <APP_BASE_URL>/login/google/authorized:
 GOOGLE_SSO_REDIRECT_URI=https://<your-mindrouter-host>/login/google/authorized
-# Optional — restrict sign-in to one Google Workspace domain:
+# Only this Google Workspace domain may sign in (empty: everybody with a Google account):
 GOOGLE_SSO_HOSTED_DOMAIN=example.edu
 GOOGLE_SSO_DEFAULT_GROUP=other
 ```
@@ -396,6 +442,17 @@ refuse the whole configuration and take SAML login down.
    whatever you map via `SAML_ATTR_*` below). An email-format NameID also works
    as a fallback for the email (common with ADFS).
 
+   **What counts is the `Name` of each attribute in the assertion, not its
+   `FriendlyName`.** Shibboleth sends long names by default, and sign-in then ends
+   with "SAML assertion is missing a usable email attribute". Either let the
+   identity provider send the short names, or set the long ones in `.env`:
+
+   ```bash
+   SAML_ATTR_EMAIL=urn:oid:0.9.2342.19200300.100.1.3
+   SAML_ATTR_NAME=urn:oid:2.16.840.1.113730.3.1.241
+   SAML_ATTR_USERNAME=urn:oid:1.3.6.1.4.1.5923.1.1.1.6
+   ```
+
 **MindRouter-side env vars — metadata-URL style (typical Shibboleth):**
 
 ```bash
@@ -534,7 +591,9 @@ All providers share the same semantics (`find_or_create_sso_user()` in
 > **then** either pre-create a local account whose email matches your SSO email
 > and put it in the `admin` group (your first SSO login links to it and keeps
 > the group — do this *before* logging in via SSO), or log in via SSO once and
-> promote that account from Admin → Users.
+> promote that account from Admin → Users. The installer creates `admin`, and
+> gives it your email address if you enter one, so that your first SSO login
+> gets it.
 >
 > Do **not** point a `*_DEFAULT_GROUP` at `admin` as a shortcut: it makes every
 > user from that provider an admin for as long as it is set, and the group is
@@ -551,7 +610,7 @@ Button labels come from `enabled_providers()` in `sso/registry.py` and tie into
 **Admin → Branding → "Institution / organization name"** (`branding.org_name`):
 
 - **Azure AD** is treated as the primary/institutional provider: its button is
-  labeled with the branding org name (e.g. "Sign in with University of Idaho");
+  labeled with the branding org name (e.g. "Sign in with Example University");
   falls back to "SSO" when no org name is set.
 - **SAML** uses the org name when Azure is not enabled and `SAML_DISPLAY_NAME`
   is left at its default `SSO`; otherwise it shows `SAML_DISPLAY_NAME`.
@@ -603,6 +662,17 @@ variable arrives in the container as an **empty string** — the placeholder
 default in `settings.py` never applies, and the Azure flow will fail with a
 redirect-URI mismatch.
 
+## Switching a provider off
+
+Empty the values that switch it on (see the table under [Overview](#overview)) in
+`.env`, for example `AZURE_AD_CLIENT_ID=` and `AZURE_AD_TENANT_ID=`, and
+[restart the app](#deployment-reminder). Its button disappears from the login page.
+
+- The accounts of its people stay, and their API keys go on working. But only
+  those who also have a local password can still sign in. Deactivate accounts that
+  should not be used any more under **Admin → Users**.
+- Whoever is signed in stays so for up to 7 days.
+
 ## Deployment reminder
 
 The app reads settings from the **container** environment. How values get there
@@ -627,9 +697,13 @@ repo do it differently — check which one you are on before editing anything:
   # docker-compose.yml stack
   docker compose up -d
 
-  # docker-compose.prod.yml stack
-  docker compose -f docker-compose.prod.yml up -d
+  # docker-compose.prod.yml stack: only the app, then nginx, which has to find it again
+  docker compose -f docker-compose.prod.yml up -d --no-deps app
+  docker compose -f docker-compose.prod.yml restart nginx
   ```
+
+  On the production stack both databases read the same `.env`. A plain `up -d`
+  therefore restarts them, too: now, if you use it here, or the next time you do.
 
   These are not interchangeable. The two files share a directory, so Compose
   gives them one project name and their services have the same names: on a host

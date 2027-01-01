@@ -42,7 +42,7 @@ the in-app [`/documentation`](#api-reference) page):
 
 ### Operator / admin guides
 
-- [Installer](installer.md): `./install.sh` installs the production stack, upgrades it to new releases, takes over an install made by hand, changes the hostname, certificate or LibreOffice later, and runs unattended; what it asks, the files it writes, exit codes and troubleshooting
+- [Installer](installer.md): `./install.sh` installs the production stack, sets up sign-in and groups, upgrades to new releases, takes over an install made by hand, changes the hostname, certificate or LibreOffice later, and runs unattended; what it asks, the files it writes, exit codes and troubleshooting
 - [UI branding & theming](branding.md) — rebrand a deployment for one institution: organization name, logos (navbar / footer / login), favicon, and accessible light/dark accent colors, from Admin → Branding
 - [Single sign-on configuration](sso-configuration.md) — step-by-step IdP setup for the four SSO providers (Azure AD / Entra ID, Google, generic OIDC including InCommon via CILogon, and native SAML 2.0), plus JIT provisioning and security notes
 - [Registered applications](registered-apps.md) — let a first-party app (e.g. VandalChat) exchange its users' Entra `id_token`s for their own MindRouter keys, so its users get per-user quota, telemetry and fair share without ever signing in here. No Entra administrator involvement required
@@ -122,7 +122,7 @@ For a deep dive into component interactions, data flow, and design decisions, se
 
 The production stack (`docker-compose.prod.yml`: nginx with TLS, the app, MariaDB, an archive MariaDB and Redis) can be installed two ways:
 
-- **With the installer (recommended):** `git clone https://github.com/ui-insight/MindRouter.git && cd MindRouter && ./install.sh`. It asks for the hostname, a certificate (or makes a self-signed one), the data directory, the admin password and whether to include LibreOffice, then writes `.env` with new secrets, builds, migrates, creates the first admin and checks the result. Running it again upgrades to a newer release; `--status`, `--reconfigure` and unattended installs (`--non-interactive --answers`) are described in the [installer guide](installer.md).
+- **With the installer (recommended):** `git clone https://github.com/ui-insight/MindRouter.git && cd MindRouter && ./install.sh`. It asks for everything it needs: the hostname, a certificate (or it makes a self-signed one), the data directory, the admin password, whether to include LibreOffice, and sign-in with your organization's accounts. After a summary and your yes it writes `.env` with new secrets, builds, migrates, creates the first admin and checks the result. Running it again shows a menu: upgrade, sign-in and groups, other settings, status. Unattended installs (`--non-interactive --answers`) are described in the [installer guide](installer.md) too.
 - **By hand:** [deploy/DEPLOYMENT.md](../deploy/DEPLOYMENT.md) does the same steps one command at a time, for operators who want to see or change each step, lay out data and secrets their own way, or use a host Apache instead of the stack's nginx. The installer can take over a hand-made install that uses the stack's own nginx, keeping its passwords, settings and directories; the Apache variant edits `docker-compose.prod.yml` and stays manual.
 
 Either way, installing Docker (DEPLOYMENT.md, Step 1) and registering GPU nodes and inference backends afterwards ([Backend Management](#backend-management), DEPLOYMENT.md Step 9) are done by hand. See [Deployment](#deployment) for more.
@@ -2234,7 +2234,7 @@ MindRouter supports four SSO providers: **Azure AD / Entra ID**, **Google**, **g
 - **SSO variables must actually reach the container**, and how that works differs between the two shipped stacks: `docker-compose.yml` forwards only the variables named in its `environment:` block (all SSO variables are already listed there), while `docker-compose.prod.yml` hands every key in `.env` to the container (and in `.env.prod`, on installs from before 2.9.124). See [Docker Compose env var passthrough](#docker-compose-env-var-passthrough). Secrets belong in the host `.env`, never in the repository.
 - **Database:** migration `068` adds `users.sso_provider` and `users.sso_subject`. Run `alembic upgrade head` after upgrading.
 
-For step-by-step IdP-side setup (Azure portal, Google Cloud console, Okta/Keycloak, Shibboleth, CILogon registration), see **[sso-configuration.md](sso-configuration.md)**.
+On an install made with the installer, run `./install.sh` and choose 2: it shows what to register at the provider, checks the values, and restarts the app ([installer guide](installer.md#sign-in-and-groups)). For the details and for installs made by hand (Entra admin center, Google Cloud console, Okta/Keycloak, Shibboleth, CILogon registration), see **[sso-configuration.md](sso-configuration.md)**.
 
 #### Azure AD / Entra ID
 
@@ -2725,13 +2725,14 @@ Consequences worth knowing:
 
 ### Install-time commands
 
-`python -m backend.app.bootstrap` (2.9.125) has three commands, run in a one-off app container. Each exits non-zero on a problem, and `--help` lists the exit statuses.
+`python -m backend.app.bootstrap` (2.9.125) has four commands, run in a one-off app container. Each exits non-zero on a problem, and `--help` lists the exit statuses.
 
 | Command | What it does |
 |---------|--------------|
-| `check` | Checks the configuration without a database (`run --rm --no-deps`): example secrets, a `SECRET_KEY` the app would refuse, the shape of `APP_BASE_URL`, database and Redis URLs that disagree with `MYSQL_*` / `REDIS_PASSWORD`, SSO redirect URIs on another origin, `SameSite=strict` with SSO, invalid values. Prints setting names, never values. `--json` for scripts |
+| `check` | Checks the configuration without a database (`run --rm --no-deps`): example secrets, a `SECRET_KEY` the app would refuse, the shape of `APP_BASE_URL`, database and Redis URLs that disagree with `MYSQL_*` / `REDIS_PASSWORD`, SSO redirect URIs on another origin, Microsoft Entra without a client secret, `SameSite=strict` with SSO, invalid values. Prints setting names, never values. `--json` for scripts |
 | `schema` | Says whether the database schema matches this release: `current` (exit 0), `behind` or `missing` (1, run `alembic upgrade head`), `ahead` (5, a newer release migrated it), unreachable (6). `--json` for scripts |
 | `admin` | Creates the first admin account (password read from the terminal or the first line of stdin, at least 12 characters), its quota and an API key, and prints only the key on stdout. Changes nothing and exits 3 if any admin exists. Replaces `scripts/seed_dev_data.py` for production |
+| `groups` (2.9.154) | Without options, prints who decides a person's group (MindRouter, Entra rules, or both), the number of rules and the groups a rule can lead into, as plain lines. With `--decided-by` and `--rule OBJECT-ID=GROUP` (repeatable), saves them, checked and recorded as on the admin page. Prints `saved` or `unchanged`; exits 2 with the reason when the page would refuse it. Rules that are there already are never replaced (exit 3): change those on the page or through the admin API. Also works in the running container (`exec app`) |
 
 The app runs the schema check at startup (`schema_current`, or `schema_behind` / `schema_missing` / `schema_ahead` with the revisions and the fix) and in `/readyz`.
 

@@ -2,7 +2,7 @@
 
 This guide installs the production stack, `docker-compose.prod.yml`, on one gateway host: nginx terminating TLS in front of the app, with MariaDB, an archive MariaDB and Redis on a private Docker network. The commands are for Rocky Linux 8. On another distribution, install Docker Engine and the Compose plugin from Docker's own repository and adapt the package and firewall commands.
 
-> **The installer does Steps 3, 5, 7, 8 and 10 for you.** Do Step 1 (Docker and Git) and, if they apply, Step 4 (the firewall) and Step 6 (SELinux) yourself; the installer reports on both and prints the SELinux commands. Then clone the repository (Step 2) and run `./install.sh`. It asks for the hostname, a certificate (or makes a self-signed one), the data directory, the admin password and whether to include LibreOffice, then writes `.env`, builds, migrates, creates the first admin and checks the result. Running it again upgrades to a newer release, and on a host installed by hand from this guide it offers to take the install over. See [docs/installer.md](../docs/installer.md). This guide remains the reference for what each step does, and the way to install if you want to do each step yourself. The Apache variant at the end of this guide is manual only.
+> **The installer does Steps 3, 5, 7, 8 and 10 for you.** Do Step 1 (Docker and Git) and, if they apply, Step 4 (the firewall) and Step 6 (SELinux) yourself; the installer reports on both and prints the SELinux commands. Then clone the repository (Step 2) and run `./install.sh`. It asks for everything it needs: the hostname, a certificate (or it makes a self-signed one), the data directory, the admin password, whether to include LibreOffice, and sign-in with your organization's accounts. After a summary and your yes it writes `.env`, builds, migrates, creates the first admin and checks the result. Run it again to upgrade, to set up sign-in, or to change the hostname or certificate; on a host installed by hand from this guide it offers to take the install over. See [docs/installer.md](../docs/installer.md). This guide remains the reference for what each step does, and the way to install if you want to do each step yourself. The Apache variant at the end of this guide is manual only.
 
 ## Prerequisites
 
@@ -292,7 +292,9 @@ land in a **non-admin** group chosen at provision time (the provider's
 `students`/`faculty`/`staff`, falling back to `AZURE_AD_DEFAULT_GROUP`).
 Nothing promotes a first user, and creating an API key to drive the admin API
 requires a principal that does not exist yet. Bootstrap the local `admin` above
-first, then use **one** of these:
+first, then use **one** of these. (When the installer sets up a provider during
+the first install, it asks for your email address and gives it to `admin`: your
+first SSO login then gets that account.)
 
 1. **Email pre-linking (cleanest: do it before your first SSO login).** As the
    local `admin`, create an account (Admin → Users → Create Local User) whose
@@ -316,6 +318,10 @@ SSO-provisioned account cannot be given a local password afterwards.
 
 ## Single sign-on (optional)
 
+On an install made with the installer, or taken over by it, run `./install.sh`
+and choose 2: it shows what to register, checks the values and restarts the app
+([docs/installer.md](../docs/installer.md#sign-in-and-groups)). By hand:
+
 SSO is **entirely environment-variable driven**: there is no admin-UI toggle. A
 provider is on when its required variables are present in `.env` and off
 when they are unset.
@@ -326,9 +332,10 @@ when they are unset.
 - **SAML requires HTTPS.** Its SP-initiated handshake relies on a `SameSite=None; Secure` cookie, which browsers drop over plain HTTP.
 - **Keep `SESSION_COOKIE_SAMESITE=lax`** (the example's value). With `strict`, browsers do not send the session cookie on the redirect back from the identity provider, and users land on `/login` again.
 - **Button labels come from Admin → Branding**, so complete Step 8 first.
-- **Restart after changing any SSO variable**: settings are cached per worker process at startup:
+- **Restart after changing any SSO variable**: settings are cached per worker process at startup. This restarts only the app, and nginx, which has to find it again:
   ```bash
-  docker compose -f docker-compose.prod.yml up -d
+  docker compose -f docker-compose.prod.yml up -d --no-deps app
+  docker compose -f docker-compose.prod.yml restart nginx
   ```
 
 Per-provider walkthroughs (app registration, claim/attribute mapping, IdP
@@ -664,7 +671,7 @@ docker compose -f docker-compose.prod.yml restart
 
 ### Update Application
 
-If the installer set up this host, `./install.sh` does all of this, including the database backups, and prints how to go back ([docs/installer.md, Upgrading](../docs/installer.md#upgrading)). By hand:
+If the installer set up this host, run `./install.sh` and choose 1: it does all of this, including the database backups, and prints how to go back ([docs/installer.md, Upgrading](../docs/installer.md#upgrading)). By hand:
 
 Build the new image while the old one keeps serving, back up, migrate the schema, and only then recreate the app:
 
@@ -697,7 +704,7 @@ docker compose -f docker-compose.prod.yml ps
 
 The schema command exits with status 0 when the database matches the new image, 1 when migrations are still pending (or there is no schema), 5 when a newer release migrated the database, and 6 when it cannot reach the database. The app runs the same check at startup and logs `schema_current`, or an error (`schema_behind`, `schema_missing`, `schema_ahead`) that names the revisions and the fix; `/readyz` reports it as `"schema": false`.
 
-Read the release notes before upgrading, and see [Upgrading an install from before 2.9.153](#upgrading-an-install-from-before-29153), [before 2.9.152](#upgrading-an-install-from-before-29152), [before 2.9.151](#upgrading-an-install-from-before-29151), [before 2.9.146](#upgrading-an-install-from-before-29146), [before 2.9.144](#upgrading-an-install-from-before-29144), [before 2.9.143](#upgrading-an-install-from-before-29143), [before 2.9.142](#upgrading-an-install-from-before-29142), [before 2.9.141](#upgrading-an-install-from-before-29141), [before 2.9.140](#upgrading-an-install-from-before-29140), [before 2.9.139](#upgrading-an-install-from-before-29139), [before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
+Read the release notes before upgrading, and see [Upgrading an install from before 2.9.154](#upgrading-an-install-from-before-29154), [before 2.9.153](#upgrading-an-install-from-before-29153), [before 2.9.152](#upgrading-an-install-from-before-29152), [before 2.9.151](#upgrading-an-install-from-before-29151), [before 2.9.146](#upgrading-an-install-from-before-29146), [before 2.9.144](#upgrading-an-install-from-before-29144), [before 2.9.143](#upgrading-an-install-from-before-29143), [before 2.9.142](#upgrading-an-install-from-before-29142), [before 2.9.141](#upgrading-an-install-from-before-29141), [before 2.9.140](#upgrading-an-install-from-before-29140), [before 2.9.139](#upgrading-an-install-from-before-29139), [before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
 
 Going back to a version before 2.9.146 needs a step first if a server asks for its server key or a sidecar uses it: see [Upgrading an install from before 2.9.146](#upgrading-an-install-from-before-29146). Going back to a version before 2.9.139 always needs one: see [Upgrading an install from before 2.9.139](#upgrading-an-install-from-before-29139), or [before 2.9.138](#upgrading-an-install-from-before-29138) when going back that far.
 
@@ -785,6 +792,18 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 ```
 
 **Going back.** MariaDB cannot run an upgraded data directory on an older version, so going back means restoring the backup from step 1 into an empty data directory. Leave the upgraded one where it is: set `MARIADB_IMAGE_TAG` to the old version and `MARIADB_HOST_PATH` (and `ARCHIVE_DB_HOST_PATH`) to new, empty directories in `.env`, start the databases, restore the dumps as in Backup and Restore, then start the app.
+
+## Upgrading an install from before 2.9.154
+
+[Update Application](#update-application) works unchanged; there is no schema change, and nothing has to be set. This release changes the installer.
+
+- **`./install.sh` on a running install now shows a menu** at a terminal: upgrade (Enter), sign-in and groups, other settings, status. This upgrade itself still starts at once, because the old version starts it.
+- **Scripts that run `./install.sh` at a terminal need `--non-interactive`**, for an upgrade and for a first install. With it they work as before.
+- **`./install.sh --sso` sets up sign-in and groups**, once this upgrade is done. What you have set up by hand stays, and appears there.
+- **A change that fails is put back.** That also holds for `--reconfigure`, which restarts only the app and nginx now.
+- **`MR_INSTALL_LIBREOFFICE` must be yes or no.** Anything else stops with status 2; it used to count as no.
+- **The configuration check warns** when Microsoft Entra is on without a client secret. It does not stop the upgrade.
+- **Going back:** the backup of the upgrade has the `.env` from before it. Sign-in settings you make afterwards are not in it, so keep a copy of the present `.env` and take the `AZURE_AD_`, `GOOGLE_SSO_`, `OIDC_SSO_` and `SAML_` lines from it.
 
 ## Upgrading an install from before 2.9.153
 

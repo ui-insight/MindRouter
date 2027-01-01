@@ -607,6 +607,34 @@ async def test_entra_is_not_asked_when_other_organisations_may_sign_in(db, entra
     assert noted.await_count == asked
 
 
+@pytest.mark.parametrize("answer, said", [
+    (httpx.Response(401, json={"error": "invalid_client", "error_codes": [7000222],
+                               "error_description": "AADSTS7000222: the-secret the-code"}),
+     "status=401 error=invalid_client error_codes=7000222"),
+    (httpx.Response(400, json={"error": "invalid_grant the-code", "error_codes": ["the-secret", 70008, 54005]}),
+     "status=400 error=None error_codes=70008,54005"),
+    (httpx.Response(400, json={"error": {"code": "the-code"}, "error_codes": "the-secret"}),
+     "status=400 error=None error_codes=None"),
+    (httpx.Response(502, text="<html>the-code</html>"), "status=502 error=None error_codes=None"),
+    (httpx.Response(500, json=["the-code"]), "status=500 error=None error_codes=None"),
+])
+async def test_the_log_says_why_entra_refused_the_code(db, monkeypatch, caplog, answer, said):
+    """An expired secret must be recognizable, and nothing that was sent may be in the log."""
+    monkeypatch.setattr(azure_auth.get_settings(), "azure_ad_client_secret", "the-secret")
+    client = httpx.AsyncClient
+    monkeypatch.setattr(azure_auth.httpx, "AsyncClient",
+                        lambda **kw: client(transport=httpx.MockTransport(lambda request: answer), **kw))
+    state = azure_auth._get_serializer().dumps("x")
+    with caplog.at_level("INFO"):
+        page = await azure_auth.azure_callback(
+            NS(cookies={"azure_oauth_state": state}), code="the-code", state=state, error=None,
+            error_description=None, db=db)
+    assert page.headers["location"] == "/login?error=Failed+to+exchange+authorization+code"
+    (line,) = [r.getMessage() for r in caplog.records if r.name == azure_auth.__name__]
+    assert line == f"sso_code_refused provider=azure {said}"
+    assert "the-code" not in caplog.text and "the-secret" not in caplog.text
+
+
 # --- groups with rules -----------------------------------------------------------------------
 
 

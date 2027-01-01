@@ -2,7 +2,7 @@
 #
 # mindrouter - LLM Inference Translator and Load Balancer
 #
-# __main__.py: python -m backend.app.bootstrap {check,schema,admin}
+# __main__.py: python -m backend.app.bootstrap {check,schema,admin,groups}
 #
 # Research Computing and Data Services (RCDS)
 # Institute for Interdisciplinary Data Sciences (IIDS)
@@ -23,25 +23,28 @@ from typing import TextIO
 
 # Exit codes, shared by the commands so scripts can tell outcomes apart.
 EXIT_OK = 0
-EXIT_FAILED = 1       # check: errors found; schema: behind or missing; admin: not created
+EXIT_FAILED = 1       # check: errors found; schema: behind or missing; admin: not created; groups: not read or saved
 EXIT_USAGE = 2        # bad arguments or input (argparse uses 2 as well)
-EXIT_EXISTS = 3       # admin: an admin (or that user) already exists, nothing changed
-EXIT_SCHEMA = 4       # admin: the schema is not at this release's revision
+EXIT_EXISTS = 3       # admin: an admin (or that user) already exists; groups: other rules do. Nothing changed
+EXIT_SCHEMA = 4       # admin, groups: the schema is not at this release's revision
 EXIT_AHEAD = 5        # schema: a newer release migrated the database
 EXIT_UNREADABLE = 6   # schema: the revision could not be read
 
 _EPILOG = """\
 exit codes:
-  0  success (check: no errors; schema: current; admin: created)
-  1  check: errors found; schema: behind or missing; admin: failed
-  2  bad arguments or input
-  3  admin: an admin or that user already exists, nothing was changed
-  4  admin: the database schema is not current (run alembic upgrade head)
+  0  success (check: no errors; schema: current; admin: created; groups: shown,
+     saved, or unchanged)
+  1  check: errors found; schema: behind or missing; admin, groups: failed
+  2  bad arguments or input; groups: refused, with the reason
+  3  admin: an admin or that user already exists; groups: there are other rules
+     already; nothing was changed
+  4  admin, groups: the database schema is not current (run alembic upgrade head)
   5  schema: a newer release migrated the database
   6  schema: the revision could not be read (database unreachable)
 
-Only `admin` writes to stdout: the new API key, on one line. Everything else
-goes to stderr, so `key=$(... admin)` captures the key alone.
+Only the result goes to stdout: for `admin` the new API key, on one line, so
+`key=$(... admin)` captures the key alone; for `groups` the setting, or the word
+"saved" or "unchanged". Everything else goes to stderr.
 """
 
 
@@ -52,7 +55,7 @@ def _parser() -> argparse.ArgumentParser:
         epilog=_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    sub = parser.add_subparsers(dest="command", metavar="{check,schema,admin}")
+    sub = parser.add_subparsers(dest="command", metavar="{check,schema,admin,groups}")
 
     check = sub.add_parser("check", help="check the configuration (needs no database)")
     check.add_argument("--json", action="store_true", help="print the findings as JSON")
@@ -73,6 +76,19 @@ def _parser() -> argparse.ArgumentParser:
     admin.add_argument("--email", default="admin@mindrouter.local", help="default: admin@mindrouter.local")
     admin.add_argument("--full-name", default="Administrator", help="default: Administrator")
     admin.add_argument("--key-name", default="Bootstrap key", help="name of the API key (default: Bootstrap key)")
+
+    groups = sub.add_parser(
+        "groups",
+        help="show or set who decides a person's group",
+        description=(
+            "Without options: print who decides a person's group, and the groups a rule can lead into. "
+            "With options: save them, checked as on the admin page. Rules that are there already are not replaced."
+        ),
+    )
+    groups.add_argument("--decided-by", choices=("mindrouter", "both", "entra"),
+                        help="MindRouter, Entra rules with exceptions, or Entra rules only")
+    groups.add_argument("--rule", action="append", default=[], metavar="OBJECT-ID=GROUP",
+                        help="people in this Entra group get this MindRouter group; repeatable, the first that fits counts")
     return parser
 
 
@@ -146,6 +162,21 @@ def cmd_schema(args, out: TextIO) -> int:
     return _SCHEMA_EXIT[status.state]
 
 
+def _schema_refusal(prefix: str) -> int | None:
+    """None when the database is ready for this release. Otherwise says why
+    not, and returns the exit status."""
+    from backend.app.db.schema_version import check_schema_sync
+
+    url = _database_url()
+    if url is None:
+        return EXIT_FAILED
+    status = check_schema_sync(url)
+    if status.ok:
+        return None
+    _say(f"{prefix}: {status.message()}")
+    return EXIT_FAILED if status.state == "unknown" else EXIT_SCHEMA
+
+
 # --- admin -------------------------------------------------------------------------
 
 
@@ -159,27 +190,32 @@ def read_password(stream: TextIO, prompt=getpass.getpass) -> str:
     return stream.readline().rstrip("\r\n")
 
 
-async def _create(args, password: str):
-    from backend.app.bootstrap.first_admin import create_first_admin
+async def _in_database(work, **options):
+    """Run one function with a database session, and commit what it did."""
     from backend.app.db.session import async_engine, get_async_db_context
 
     try:
         async with get_async_db_context() as db:
-            return await create_first_admin(
-                db,
-                username=args.username,
-                email=args.email,
-                password=password,
-                full_name=args.full_name,
-                key_name=args.key_name,
-            )
+            return await work(db, **options)
     finally:
         await async_engine.dispose()
 
 
+async def _create(args, password: str):
+    from backend.app.bootstrap.first_admin import create_first_admin
+
+    return await _in_database(
+        create_first_admin,
+        username=args.username,
+        email=args.email,
+        password=password,
+        full_name=args.full_name,
+        key_name=args.key_name,
+    )
+
+
 def cmd_admin(args, out: TextIO) -> int:
     from backend.app.bootstrap.first_admin import AdminExists, BootstrapError, validate_new_admin
-    from backend.app.db.schema_version import check_schema_sync
 
     try:
         password = read_password(sys.stdin)
@@ -188,16 +224,9 @@ def cmd_admin(args, out: TextIO) -> int:
         _say(f"Not created: {exc}.")
         return EXIT_USAGE
 
-    url = _database_url()
-    if url is None:
-        return EXIT_FAILED
-    status = check_schema_sync(url)
-    if status.state == "unknown":
-        _say(f"Not created: {status.message()}")
-        return EXIT_FAILED
-    if not status.ok:
-        _say(f"Not created: {status.message()}")
-        return EXIT_SCHEMA
+    refusal = _schema_refusal("Not created")
+    if refusal is not None:
+        return refusal
 
     try:
         created = asyncio.run(_create(args, password))
@@ -221,6 +250,41 @@ def cmd_admin(args, out: TextIO) -> int:
     return EXIT_OK
 
 
+# --- groups ------------------------------------------------------------------------
+
+
+def cmd_groups(args, out: TextIO) -> int:
+    showing = not (args.decided_by or args.rule)
+    prefix = "Not read" if showing else "Not saved"
+    refusal = _schema_refusal(prefix)
+    if refusal is not None:
+        return refusal
+
+    from backend.app.bootstrap.groups import OtherRules, change, show
+    from backend.app.core.group_assignment import AssignmentError, StaleRevision
+
+    try:
+        if showing:
+            lines = asyncio.run(_in_database(show))
+        else:
+            saved = asyncio.run(
+                _in_database(change, decided_by=args.decided_by, given=args.rule)
+            )
+            lines = ["saved" if saved else "unchanged"]
+    except OtherRules as exc:
+        _say(f"{prefix}: {exc}")
+        return EXIT_EXISTS
+    except AssignmentError as exc:
+        _say(f"{prefix}: {exc}")
+        return EXIT_FAILED if isinstance(exc, StaleRevision) else EXIT_USAGE
+    except Exception as exc:
+        _say(f"{prefix}: unexpected {type(exc).__name__}.")
+        return EXIT_FAILED
+
+    print("\n".join(lines), file=out, flush=True)
+    return EXIT_OK
+
+
 # --- entry point --------------------------------------------------------------------
 
 
@@ -238,6 +302,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_check(args, out)
         if args.command == "schema":
             return cmd_schema(args, out)
+        if args.command == "groups":
+            return cmd_groups(args, out)
         return cmd_admin(args, out)
 
 

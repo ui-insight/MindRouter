@@ -91,16 +91,18 @@ async def save(
     *,
     actor_id: Optional[int],
     ip_address: Optional[str] = None,
+    detail: Optional[str] = None,
 ) -> Assignment:
     """Check and store a setting; the caller commits.
 
     ``new`` may leave out what should stay. A ``revision`` in it must be the
     stored one, so that two administrators cannot overwrite each other.
+    ``detail`` is a note for the audit log, for a change without an actor.
     Raises AssignmentError (StaleRevision for the latter); then the caller
     rolls back.
     """
     try:
-        return await _save(db, new, actor_id, ip_address)
+        return await _save(db, new, actor_id, ip_address, detail)
     except IntegrityError:  # the very first save, twice at the same moment
         raise rules.StaleRevision(STALE) from None
     except OperationalError as exc:
@@ -109,7 +111,9 @@ async def save(
         raise
 
 
-async def _save(db: AsyncSession, new: Mapping[str, Any], actor_id: Optional[int], ip_address: Optional[str]) -> Assignment:
+async def _save(
+    db: AsyncSession, new: Mapping[str, Any], actor_id: Optional[int], ip_address: Optional[str], detail: Optional[str]
+) -> Assignment:
     # Locked, so that two changes at the same moment happen one after another.
     # The value must come from the locking read itself: a plain read afterwards
     # could still see this transaction's older snapshot.
@@ -132,7 +136,7 @@ async def _save(db: AsyncSession, new: Mapping[str, Any], actor_id: Optional[int
         await crud.set_config(db, STATUS_KEY, None)
     await crud.log_admin_action(
         db, user_id=actor_id, action="group_assignment.update", entity_type="config", entity_id=rules.CONFIG_KEY,
-        before_value=previous.as_dict(), after_value=updated.as_dict(), ip_address=ip_address,
+        before_value=previous.as_dict(), after_value=updated.as_dict(), ip_address=ip_address, detail=detail,
     )
     return updated
 
