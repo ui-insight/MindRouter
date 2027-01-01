@@ -597,6 +597,44 @@ def test_answers_are_read_not_executed(host):
     assert not marker.exists()
 
 
+@pytest.mark.parametrize("line, value", [
+    ("X=", ""),
+    ("X=   # blank or missing: generated", ""),
+    ("X=\t# a tab before the comment", ""),
+    ("X=yes    # take over", "yes"),
+    ("X= yes \r", "yes"),
+    ("X=a#b", "a#b"),
+    ("X=\"a #b\"", "a #b"),
+    ("X=' a '", " a "),
+    ("X=two words", "two words"),
+    ('X="/srv/data"   # a comment', "/srv/data"),
+    ('X=""   # blank means "generated"', ""),
+    ("X=''  # don't use ''", ""),
+    ('X="a #b"   # was "c"\r', "a #b"),
+    ('X="a #b" ', "a #b"),
+    ("X='say \"hi\"'", 'say "hi"'),
+    ('X="a"b"', 'a"b'),
+])
+def test_comments_and_spaces_in_the_answers_file(host, line, value):
+    """As in .env. A comment behind a blank password used to become the password."""
+    host.answers.write_text("MR_INSTALL_" + line + "\n")
+    result = _shell(host, f'ANSWERS_FILE="{host.answers}"; printf "[%s]" "$(answer X)"')
+    assert result.stdout == f"[{value}]"
+
+
+def test_the_sample_answers_of_the_guide_generate_a_password(host):
+    guide = (REPO / "docs" / "installer.md").read_text()
+    sample = re.search(r"```bash\n(MR_INSTALL_HOSTNAME=.*?)```", guide, re.S).group(1)
+    own = {"HOSTNAME": HOST, "DATA_DIR": str(host.data)}
+    lines = [f"MR_INSTALL_{k}={v}" for k, v in own.items()]
+    lines += [x for x in sample.splitlines() if not re.match(r"MR_INSTALL_(HOSTNAME|DATA_DIR|TLS_)", x)]
+    host.answers.write_text("\n".join(lines) + "\n")
+    result = host.install()
+    password = host.state["admin_password"]
+    assert re.fullmatch(r"[A-Za-z0-9._-]{16,}", password), "generated, not read from a comment"
+    assert password in result.stdout
+
+
 # --- a fresh install -------------------------------------------------------------------
 
 def test_fresh_install_writes_private_settings_with_new_secrets(host):
@@ -704,12 +742,38 @@ def test_a_key_that_does_not_match_the_certificate_is_refused(host):
     host.write_answers(MR_INSTALL_TLS_CERT=str(cert), MR_INSTALL_TLS_KEY=str(other_key))
     result = host.run()
     assert result.returncode == 2 and "does not belong" in result.stderr
+    # Corrected, the same command installs.
+    host.write_answers(MR_INSTALL_TLS_CERT=str(cert), MR_INSTALL_TLS_KEY=str(cert.with_suffix(".key")))
+    host.install()
+
+
+def test_an_upgrade_under_way_does_not_stop_for_a_missing_answers_file(host):
+    """An older release hands its --answers on to this one."""
+    result = _shell(host, "continue_upgrade() { echo went on; }; main --upgrade-continue --answers /nowhere/answers.env")
+    assert result.stdout.strip() == "went on", result.stderr
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory"])
+@pytest.mark.parametrize("args", [(), ("--reconfigure",)])
+def test_an_answers_file_that_cannot_be_read_stops_the_run(host, kind, args):
+    """Not: carry on with the defaults."""
+    host.answers.unlink(missing_ok=True)
+    if kind == "directory":
+        host.answers.mkdir()
+    result = host.run(*args)
+    assert result.returncode == 2 and "cannot read the answers file" in result.stderr
+    assert not (host.repo / ".env").exists()
 
 
 @pytest.mark.parametrize("answers,message", [
     ({"MR_INSTALL_HOSTNAME": "mindrouter.example.edu"}, "not a usable public hostname"),
     ({"MR_INSTALL_DATA_DIR": "relative/dir"}, "absolute path"),
     ({"MR_INSTALL_ADMIN_PASSWORD": "short"}, "at least 12 characters"),
+    # Neither cut off silently nor taken with the comment in it.
+    ({"MR_INSTALL_ADMIN_PASSWORD": "correct horse #1 battery"}, "put the value in quotes"),
+    ({"MR_INSTALL_ADMIN_PASSWORD": '"correct"horse #1 battery"'}, "put the value in quotes"),
+    ({"MR_INSTALL_DATA_DIR": '"/srv/data #2"'}, "must not contain ' #'"),
+    ({"MR_INSTALL_TLS_CERT": "/nowhere/site.crt", "MR_INSTALL_TLS_KEY": "/nowhere/site.key"}, "cannot read the certificate"),
 ])
 def test_bad_answers_stop_before_anything_is_written(host, answers, message):
     host.write_answers(**answers)
