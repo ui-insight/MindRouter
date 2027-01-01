@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 
 import pytest
 
@@ -23,7 +24,8 @@ pytestmark = pytest.mark.skipif(shutil.which("git") is None or shutil.which("ope
 needs_user = pytest.mark.skipif(os.getuid() == 0, reason="root needs no sudo")
 needs_names = pytest.mark.skipif(not KNOWS_NAMES, reason="this openssl cannot say which host a certificate names")
 OTHER = "ai.mindrouter-test.edu"
-CTRL_C, CTRL_D = "\x03", "\x04"
+CTRL_C, CTRL_D, LEFT = "\x03", "\x04", "\x1b[D"
+STRAY_KEY = "That contains a key such as an arrow or Tab, which does not work here."
 
 
 @pytest.fixture
@@ -108,6 +110,8 @@ def test_a_wrong_entry_is_explained_and_asked_again(untouched):
     dialog.answer("Certificate file")
     dialog.answer("Data directory [", "here")
     dialog.expect("absolute path")
+    dialog.answer("Data directory [", f"{untouched.data}x{LEFT}")
+    dialog.expect(STRAY_KEY)
     dialog.answer("Data directory [", str(untouched.data))
     dialog.answer("at the end): ", "short")
     dialog.expect("at least 12 characters")
@@ -125,9 +129,13 @@ def test_a_wrong_entry_is_explained_and_asked_again(untouched):
     dialog.expect(f"1  Address         https://{HOST}\r\n")
     dialog.expect("admin, with your password")
     dialog.expect("5  LibreOffice     no")
+    for number in ("0", "01", "7", "9" * 25):
+        dialog.answer(GO, number)
+        dialog.expect("Please type yes, no or a number from 1 to 6.")
     dialog.answer(GO, "no")
     assert dialog.end() == 4 and dialog.out.rstrip().endswith("Nothing was changed.")
     assert "correct horse" not in dialog.out and "short" not in dialog.out
+    assert "install.sh: line" not in dialog.out   # no complaint of Bash about the long number
 
 
 @needs_names
@@ -135,8 +143,6 @@ def test_a_number_changes_one_line_of_the_summary(host):
     cert, key = make_cert(host, "other", cn=OTHER)
     dialog = host.dialog()
     _first(dialog, host.data)
-    dialog.answer(GO, "7")
-    dialog.expect("yes, no or a number from 1 to 6")
     dialog.answer(GO, "3")
     dialog.answer(f"Data directory [{host.data}]: ", str(host.tmp / "elsewhere"))
     dialog.expect(f"3  Data            {host.tmp}/elsewhere")
@@ -174,17 +180,24 @@ def test_the_summary_says_that_sudo_may_ask_again(untouched):
 
 
 def test_answers_given_up_front_are_not_asked(untouched):
-    untouched.write_answers(MR_INSTALL_DATA_DIR=None, MR_INSTALL_TLS_CERT="", MR_INSTALL_SSO="none",
-                            MR_INSTALL_ADMIN_PASSWORD="correct horse battery")
+    untouched.write_answers(MR_INSTALL_DATA_DIR=None, MR_INSTALL_TLS_CERT="", MR_INSTALL_ADMIN_PASSWORD="correct horse battery",
+                            MR_INSTALL_SSO="oidc", MR_INSTALL_OIDC_ISSUER=ISSUER, MR_INSTALL_OIDC_CLIENT_ID="my-app",
+                            MR_INSTALL_OIDC_CLIENT_SECRET="abcd", MR_INSTALL_ADMIN_EMAIL="wrong@our-site.edu")
     dialog = untouched.dialog("--answers", str(untouched.answers))
     dialog.answer("Data directory [/srv/mindrouter]: ", str(untouched.data))
+    dialog.expect("7  Your email      wrong@our-site.edu")
+    for question in ("Certificate file", "Password (", "LibreOffice?", "Which one?", "Your email address"):
+        assert question not in dialog.out
     dialog.answer(GO, "1")  # a given answer can be changed here all the same
     dialog.answer(f"Public hostname [{HOST}]: ", OTHER)
     dialog.expect(f"https://{OTHER}")
+    dialog.answer(GO, "5")
+    dialog.answer("LibreOffice? (yes/no) [no]: ", "yes")
+    dialog.answer(GO, "7")  # OpenID Connect has no question for it, but a given address counts
+    dialog.answer("Your email address (or the word none) [wrong@our-site.edu]: ", "me@our-site.edu")
+    dialog.expect("7  Your email      me@our-site.edu")
     dialog.answer(GO, "no")
     assert dialog.end() == 4
-    for question in ("Certificate file", "Password (", "LibreOffice?", "Which one?"):
-        assert question not in dialog.out
 
 
 def test_nothing_is_asked_when_every_answer_was_given(host):
@@ -387,6 +400,8 @@ def test_only_the_value_that_microsoft_refuses_is_asked_again(untouched):
     assert not dialog.echo()  # off already when the prompt appears
     dialog.type(CLIENT + "\n")
     dialog.expect('That is the "Secret ID". Copy the column "Value" next to it.')
+    dialog.answer(ASK_SECRET + HIDDEN, f"{SECRET}\t{CLIENT}")   # both columns
+    dialog.expect(STRAY_KEY)
     dialog.answer(ASK_SECRET + HIDDEN, f"  {SECRET} \r")
     dialog.expect(f"ok  {len(SECRET)} characters")
     start = len(dialog.out)
@@ -527,8 +542,13 @@ def test_the_other_providers_and_who_gets_the_account_admin(untouched):
     dialog.answer("Client ID [1-x.apps.googleusercontent.com]: ")
     dialog.answer("Client secret" + KEEP)
     dialog.answer(domain + " [anyone]: ", "our-site.edu")
-    dialog.answer("Your email address (Enter = nobody for now): ")   # with a domain it is asked
-    dialog.expect("7  Your email      not given")
+    dialog.answer(EMAIL, "me@our-site.edu")   # with a domain it is asked
+    dialog.expect("7  Your email      me@our-site.edu")
+    dialog.answer(GO, "6")
+    for question, text in (("[google]: ", ""), ("Client ID [", ""), ("Client secret" + KEEP, ""),
+                           (domain + " [our-site.edu]: ", "anyone")):
+        dialog.answer(question, text)
+    dialog.expect('6  Sign-in         Google Workspace, and "admin" with the password\r\n\r\n')   # and line 7 goes again
     dialog.answer(GO, "1")
     dialog.answer("Public hostname [", "10.1.2.3")
     dialog.expect("Google does not accept an IP address, so this sign-in is left out.")
@@ -553,6 +573,9 @@ def test_the_other_providers_and_who_gets_the_account_admin(untouched):
     dialog.expect("That is not an email address.")
     dialog.answer(EMAIL, "me@our-site.edu")
     dialog.expect("7  Your email      me@our-site.edu")
+    dialog.answer(GO, "1")
+    dialog.answer("Public hostname [", OTHER)
+    dialog.expect(f"registered at SAML 2.0: https://{OTHER}/login/saml/acs (entity ID https://{OTHER}/saml/metadata)")
     dialog.expect(GO)
     dialog.type(CTRL_C)
     assert dialog.end() == 130
@@ -560,8 +583,12 @@ def test_the_other_providers_and_who_gets_the_account_admin(untouched):
 
 # --- stopped on the way ------------------------------------------------------------------
 
-def test_a_stop_at_the_certificate_leaves_a_fresh_start(host):
-    """.env comes after the certificate, and the state at once after .env."""
+def test_a_stop_before_env_leaves_a_fresh_start(host):
+    """.env comes after the data directories and the certificate, and the state at once after .env."""
+    host.write_answers(MR_INSTALL_DATA_DIR=f"{host.answers}/below-a-file")
+    assert "Creating the data directories" in host.run().stderr
+    assert not (host.repo / ".env").exists() and not (host.repo / ".install-state").exists()
+    host.write_answers()
     fake = host.bin / "openssl"
     fake.write_text(f'#!/bin/bash\n[ "$1" != req ] || [ -e "{host.tmp}/once" ] || {{ touch "{host.tmp}/once"; exit 1; }}\n'
                     f'exec "{OPENSSL}" "$@"\n')
@@ -770,12 +797,29 @@ def test_a_closed_terminal_puts_everything_back(running):
     assert running.compose_calls()[-2:] == RESTART
 
 
-def test_a_killed_change_is_undone_by_the_next_run(running):
+def test_a_closed_pipe_puts_everything_back(running):
+    """Nobody reads the output any more, as after Ctrl-C with "| tee", or when ssh breaks. Without a trap for
+    that, Bash 5.2 and later end without the EXIT trap."""
     before = _settings(running)
-    running.state["slow"] = {"up -d --no-deps app": [20]}
+    running.state["slow"] = {"up -d --no-deps app": [2]}
+    running.save()
+    running.write_answers(MR_INSTALL_HOSTNAME=OTHER)
+    argv = ["bash", running.repo / "install.sh", "--reconfigure", "--non-interactive", "--answers", running.answers]
+    with subprocess.Popen(argv, cwd=running.repo, env=running.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as process:
+        running.wait_until_slow("up -d --no-deps app")
+        process.stdout.close()
+    assert _settings(running) == before and running.compose_calls()[-2:] == RESTART
+    assert process.returncode == 130
+
+
+@pytest.mark.parametrize("step", ["run --rm --no-deps -T app python -m backend.app.bootstrap check", "up -d --no-deps app"])
+def test_a_killed_change_is_undone_by_the_next_run(running, step):
+    before = _settings(running)
+    running.state["slow"] = {step: [20]}
     running.save()
     dialog = _reconfigure(running, OTHER, "yes")
-    running.wait_until_slow("up -d --no-deps app")
+    running.wait_until_slow(step)
     # Another run does not disturb this one while it works.
     running.write_answers()
     result = running.run()
@@ -791,6 +835,8 @@ def test_a_killed_change_is_undone_by_the_next_run(running):
     assert f"APP_BASE_URL=https://{OTHER}" in kept.read_text()
     assert "No release newer than" in result.stdout  # and then it goes on
     assert _settings(running) == before
+    # Always restarted, since the host may have started again in between.
+    assert [c for c in running.compose_calls() if c.startswith(("up", "restart"))][-2:] == RESTART
 
 
 def test_an_undo_that_cannot_finish_is_tried_again(running):
@@ -801,14 +847,21 @@ def test_an_undo_that_cannot_finish_is_tried_again(running):
     result = running.run("--reconfigure")
     assert result.returncode == 1 and "The next ./install.sh tries it again." in result.stdout
     assert running.env_values()["APP_BASE_URL"] == f"https://{HOST}"  # the files are back all the same
+    _set_env(running, LOG_LEVEL="DEBUG")   # and what is written into .env now stays
+    before[0][0] = before[0][0].replace(b"\nLOG_LEVEL=INFO\n", b"\nLOG_LEVEL=DEBUG\n")
+    before[-1]["LOG_LEVEL"] = "DEBUG"
     running.write_answers()
     assert "Putting the previous settings back... done" in running.install().stdout
     assert _settings(running) == before
 
 
-def test_a_key_that_only_root_can_read_is_kept_and_put_back(running):
-    key = running.repo / "nginx/ssl/server.key"
-    content = key.read_bytes()
+def test_a_linked_key_that_only_root_can_read_is_kept_and_put_back(running):
+    ssl = running.repo / "nginx/ssl"
+    pair = _pair(ssl)
+    for name in ("fullchain.crt", "server.key"):
+        (ssl / name).rename(ssl / f"2026-{name}")
+        (ssl / name).symlink_to(f"2026-{name}")
+    key = ssl / "server.key"
     key.chmod(0)
     assert running.run("--reconfigure").returncode == 0
     cert, new_key = make_cert(running, "new")
@@ -819,7 +872,7 @@ def test_a_key_that_only_root_can_read_is_kept_and_put_back(running):
     assert result.returncode == 1 and "previous settings back... done" in result.stdout
     assert mode(key) == 0
     key.chmod(0o600)
-    assert key.read_bytes() == content
+    assert _pair(ssl) == pair
 
 
 def test_a_stopped_stack_is_started_before_it_is_changed(running):
@@ -894,16 +947,21 @@ def test_with_an_option_there_is_no_menu(running):
 
 
 def test_the_menu_leads_to_the_other_settings(running):
+    """It offers the name that MindRouter uses. In .install-state is another one after a change that
+    failed in an older installer."""
+    _set_env(running, APP_BASE_URL=f"https://{OTHER}")
     dialog = running.dialog()
     dialog.answer(CHOICE, "3")
-    dialog.expect(f"Public hostname [{HOST}]: ")
+    dialog.expect(f"Public hostname [{OTHER}]: ")
     dialog.type(CTRL_C)
     assert dialog.end() == 130 and "Stopped. Nothing was changed." in dialog.out
 
 
 def test_entra_is_switched_on_from_the_menu(running):
     """An address left over from the example is corrected; only the app and nginx restart."""
-    _set_env(running, AZURE_AD_REDIRECT_URI="https://mindrouter.example.edu/login/azure/authorized")
+    _set_env(running, AZURE_AD_REDIRECT_URI="https://mindrouter.example.edu/login/azure/authorized",
+             AZURE_AD_DEFAULT_GROUP="researchers")
+    (running.repo / ".env").chmod(0o400)   # mv would ask about that
     dialog = running.dialog()
     dialog.answer(CHOICE, "2")
     for number, name in enumerate(("Microsoft Entra", "Google Workspace", "OpenID Connect", "SAML 2.0"), start=1):
@@ -918,6 +976,7 @@ def test_entra_is_switched_on_from_the_menu(running):
     dialog.answer("Save and restart now? (yes/no) [yes]: ")
     assert dialog.end() == 0, dialog.out
     assert NOBODY not in dialog.out   # there is an administrator already
+    assert "all others into Researchers." in dialog.out and "Entra groups gets Researchers." in dialog.out
     env = running.env_values()
     assert env["AZURE_AD_CLIENT_SECRET"] == f"'{SECRET}'"
     assert env["AZURE_AD_REDIRECT_URI"] == f"https://{HOST}/login/azure/authorized"

@@ -26,7 +26,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[4]
 VERSION = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["version"]
 HOST = "gateway.mindrouter-test.edu"
-TENANT, CLIENT = "11111111-2222-3333-4444-555555555555", "aaaaaaaa-2222-3333-4444-555555555555"
+TENANT, CLIENT = "1111111e-2222-3333-4444-555555555555", "aaaaaaaa-2222-3333-4444-555555555555"
 FACULTY, STAFF = "9f1c2d3e-0000-1111-2222-333344445555", "9f1c2d3e-0000-1111-2222-333344446666"
 SECRET = "q~8Q$HOME #not-a-comment_x"   # all that .env could get wrong
 
@@ -773,16 +773,16 @@ def openssl(*args):
     subprocess.run(["openssl", *map(str, args)], check=True, capture_output=True)
 
 
-def make_cert(host, name, cn=HOST, issuer=None):
+def make_cert(host, name, cn=HOST, issuer=None, days=90):
     """A certificate and key for cn: self-signed, or signed by an authority of that name."""
     key, cert = host.tmp / f"{name}.key", host.tmp / f"{name}.crt"
-    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "90", "-subj", f"/CN={cn}",
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", days, "-subj", f"/CN={cn}",
             "-addext", f"subjectAltName=DNS:{cn}", "-keyout", key, "-out", cert)
     if issuer:
         ca_cert, ca_key = make_cert(host, f"{name}-ca", cn=issuer)
         request, names = host.tmp / f"{name}.csr", host.tmp / f"{name}.ext"
         names.write_text(f"subjectAltName=DNS:{cn}\n")
         openssl("req", "-new", "-key", key, "-subj", f"/CN={cn}", "-out", request)
-        openssl("x509", "-req", "-in", request, "-CA", ca_cert, "-CAkey", ca_key, "-CAcreateserial", "-days", "90",
+        openssl("x509", "-req", "-in", request, "-CA", ca_cert, "-CAkey", ca_key, "-CAcreateserial", "-days", days,
                 "-extfile", names, "-out", cert)
     return cert, key

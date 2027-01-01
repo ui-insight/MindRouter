@@ -34,8 +34,9 @@ SAML = {"MR_INSTALL_SSO": "saml", "MR_INSTALL_SAML_METADATA_URL": METADATA}
 PAGES = {
     ISSUER + "/.well-known/openid-configuration":
         '{"issuer":"x",\n "authorization_endpoint" : "https:\\/\\/Sign-in.other-site.edu/auth", "token_endpoint":"y"}',
+    # With a control character that would clear the screen.
     "https://elsewhere.other-site.edu/.well-known/openid-configuration":
-        '{"authorization_endpoint":"https://login.third-site.edu/auth"}',
+        '{"authorization_endpoint":"https://login.third-site.edu/\x1b[2Jauth"}',
     "https://no-provider.other-site.edu/.well-known/openid-configuration": 404,
     METADATA: '<?xml version="1.0"?>\n<md:EntityDescriptor\n  entityID="x"><md:IDPSSODescriptor/></md:EntityDescriptor>',
     "https://fed.other-site.edu/metadata": '<EntitiesDescriptor><EntityDescriptor entityID="a"><IDPSSODescriptor/></EntityDescriptor>'
@@ -170,8 +171,10 @@ def test_sign_in_survives_a_failed_build(host):
     host.save()
     host.write_answers(**ENTRA, **RULES, MR_INSTALL_ADMIN_EMAIL="me@our-site.edu")
     assert host.run("--sso").returncode == 1
+    shell(host, 'env_set "$ENV_FILE" GOOGLE_SSO_CLIENT_ID 1234-x GOOGLE_SSO_CLIENT_SECRET x')  # a second one by hand
     host.write_answers()
-    assert "Carrying on with the install" in host.install("--sso").stdout
+    result = host.install("--sso")
+    assert "Carrying on with the install" in result.stdout and "Microsoft Entra, Google Workspace" in result.stdout
     assert host.env_values()["AZURE_AD_CLIENT_SECRET"] == f"'{SECRET}'"
     assert host.state["groups"]["decided_by"] == "both"
     assert any("--email me@our-site.edu" in c for c in host.compose_calls())
@@ -194,7 +197,7 @@ def test_sign_in_survives_a_failed_build(host):
     ({**GOOGLE, "MR_INSTALL_HOSTNAME": "10.1.2.3"}, "SSO", "does not accept an IP address"),
     ({**OIDC, "MR_INSTALL_OIDC_ISSUER": "http://sign-in.other-site.edu"}, "OIDC_ISSUER", "start with https://"),
     ({**OIDC, "MR_INSTALL_OIDC_ISSUER": "https://no-provider.other-site.edu"}, "OIDC_ISSUER", "no OpenID Connect provider"),
-    ({**OIDC, "MR_INSTALL_OIDC_ISSUER": "https://elsewhere.other-site.edu/"}, "OIDC_ISSUER", "https://login.third-site.edu/auth"),
+    ({**OIDC, "MR_INSTALL_OIDC_ISSUER": "https://elsewhere.other-site.edu/"}, "OIDC_ISSUER", "login.third-site.edu/[2Jauth"),
     ({**OIDC, "MR_INSTALL_OIDC_CLIENT_ID": None}, "OIDC_CLIENT_ID", "is missing"),
     ({**SAML, "MR_INSTALL_SAML_METADATA_URL": None}, "SAML_METADATA_URL", "is missing"),
     ({**SAML, "MR_INSTALL_SAML_METADATA_URL": "https://fed.other-site.edu/metadata"}, "SAML_METADATA_URL", "is for 2 servers"),
@@ -235,25 +238,27 @@ def test_without_a_clear_answer_the_values_are_kept(host):
 
 
 def test_an_unknown_name_in_the_answers_file_is_named(host):
-    host.write_answers(MR_INSTALL_ENTRA_SECRET="x", MR_INSTALL_ADOPT="no")
+    """And one that is not read because of what stands around it."""
+    wrong = ["MR_INSTALL_ENTRA_SECRET", "MR_INSTALL_SSO ", " MR_INSTALL_SSO", "export MR_INSTALL_SSO"]
+    host.write_answers(MR_INSTALL_ADOPT="no", **dict.fromkeys(wrong + ["#MR_INSTALL_SSO", "  # MR_INSTALL_SSO "], "entra"))
     result = host.install()
-    assert "MR_INSTALL_ENTRA_SECRET in" in result.stdout and "not a name this installer knows" in result.stdout
-    assert result.stdout.count("not a name this installer knows") == 1
+    assert re.findall(r"!!  (.*) in /\S+ is not a name this installer knows", result.stdout) == wrong
 
 
 # --- the check of the sign-in page ------------------------------------------------------------
 
-@pytest.mark.parametrize("answers,provider,address", [
-    (ENTRA, "Microsoft Entra", f"https://{HOST}/login/azure/authorized"),
-    (GOOGLE, "Google Workspace", f"https://{HOST}/login/google/authorized")])
-@pytest.mark.parametrize("known", [True, False, None])
-def test_the_provider_is_asked_whether_it_knows_the_address(host, answers, provider, address, known):
+@pytest.mark.parametrize("answers,known", [
+    (ENTRA, True), (ENTRA, False), (ENTRA, None), (GOOGLE, True), (GOOGLE, False), (GOOGLE, None), (GOOGLE, "no app")])
+def test_the_provider_is_asked_whether_it_knows_the_address(host, answers, known):
+    provider, path = ("Microsoft Entra", "azure") if answers is ENTRA else ("Google Workspace", "google")
+    address = f"https://{HOST}/login/{path}/authorized"
     host.state["knows_address"] = {answers["MR_INSTALL_SSO"]: known}
     host.save()
     host.write_answers(**answers)
     result = host.install()   # an unknown address is a warning
     assert (f"ok  {provider} knows the address {address}" in result.stdout) == (known is True)
     assert (f"!!  {provider} does not seem to know this address yet. Add it there, exactly: {address}" in result.stdout) == (known is False)
+    assert ("!!  Google does not know this client ID" in result.stdout) == (known == "no app")
     again = f"Make sure that this address is registered at {provider}, exactly:\n     {address}"
     assert (again in result.stdout) == (known is not True)
 
@@ -287,11 +292,13 @@ def test_the_end_names_only_what_is_open(host):
 RESTART = ["run --rm --no-deps -T app python -m backend.app.bootstrap check", "up -d --no-deps app", "restart nginx"]
 
 
-def test_a_new_client_secret_needs_two_answers(running):
-    result = _sso(running, "--json", MR_INSTALL_SSO="entra", MR_INSTALL_ENTRA_CLIENT_SECRET="a~new.one")
+@pytest.mark.parametrize("ids", [{}, {name: value.upper() for name, value in ENTRA.items() if name.endswith("_ID")}])
+def test_a_new_client_secret_needs_two_answers(running, ids):
+    result = _sso(running, "--json", MR_INSTALL_SSO="entra", MR_INSTALL_ENTRA_CLIENT_SECRET="a~new.one", **ids)
     assert result.returncode == 0, result.stdout + result.stderr
     env = running.env_values()
-    assert env["AZURE_AD_CLIENT_SECRET"] == "a~new.one" and env["AZURE_AD_TENANT_ID"] == TENANT
+    assert env["AZURE_AD_CLIENT_SECRET"] == "a~new.one"
+    assert (env["AZURE_AD_TENANT_ID"], env["AZURE_AD_CLIENT_ID"]) == (TENANT, CLIENT)
     assert _changes(running) == RESTART  # the databases keep running
     summary = json.loads(result.stdout)
     assert summary["mode"] == "sso" and summary["sso"] == ["entra"] and summary["groups"] == "mindrouter"
@@ -381,6 +388,7 @@ def test_a_sign_in_change_that_fails_is_put_back(running, trouble):
     ({}, "SSO", "is missing"),
     ({"MR_INSTALL_SSO": "google"}, "GOOGLE_CLIENT_ID", "is missing"),
     ({"MR_INSTALL_GROUPS": "both"}, "GROUP_RULES", "needs at least one rule"),
+    ({"MR_INSTALL_GROUPS": "mindrouter", "MR_INSTALL_ENTRA_CLIENT_SECRET": "new"}, "ENTRA_CLIENT_SECRET", "needs MR_INSTALL_SSO"),
     ({"MR_INSTALL_SSO": "entra", "MR_INSTALL_ENTRA_CLIENT_SECRET": CLIENT}, "ENTRA_CLIENT_SECRET", "Secret ID"),
 ])
 def test_a_missing_answer_stops_before_the_running_install_is_touched(running, answers, name, said):

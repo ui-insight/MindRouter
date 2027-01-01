@@ -13,11 +13,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 
 import pytest
 import yaml
 
-from backend.app.tests.unit.installer_host import HOST, REPO, VERSION, Host
+from backend.app.tests.unit.installer_host import HOST, REPO, VERSION, Host, copy_back
 from backend.app.tests.unit.installer_host import make_cert as _make_cert
 from backend.app.tests.unit.installer_host import mode as _mode
 from backend.app.tests.unit.installer_host import next_version as _next_version
@@ -34,6 +35,21 @@ pytestmark = pytest.mark.skipif(shutil.which("git") is None or shutil.which("ope
 @pytest.fixture
 def host(tmp_path):
     return Host(tmp_path)
+
+
+@pytest.fixture(scope="module")
+def _installed(tmp_path_factory):
+    host = Host(tmp_path_factory.mktemp("running"))
+    host.install()
+    return host, copy_back(tmp_path_factory, host)
+
+
+@pytest.fixture
+def running(_installed):
+    """A running install, shared and put back after each test."""
+    host, back = _installed
+    back()
+    return host
 
 
 # --- the tables in install.sh agree with the stack ---------------------------------
@@ -180,6 +196,24 @@ def test_unusual_values_are_quoted_for_env(host, value, written):
     if written:
         (host.repo / ".env").write_text(f"KEY={written}\n")
         assert _shell(host, "env_value KEY").stdout == value
+
+
+def test_values_written_by_hand_are_read_as_compose_reads_them(host):
+    values = [("https://idp.edu/main   # no slash at the end", "https://idp.edu/main"), ("   # no value", "# no value"),
+              (" two words \r", "two words"), ("a#b", "a#b"), ("a\t#b", "a\t#b"), ("'a #b'  # it's new", "a #b"), ('" a "', " a "), ('""  # "x"', "")]
+    (host.repo / ".env").write_text("".join(f"KEY{n}={raw}\n" for n, (raw, _) in enumerate(values)))
+    result = _shell(host, "; ".join(f'echo "[$(env_value KEY{n})]"' for n in range(len(values))))
+    assert result.stdout.splitlines() == [f"[{value}]" for _, value in values]
+    (host.repo / ".env").write_text("INSTALL_LIBREOFFICE=true   # for Word files\nCOMPOSE_PROJECT_NAME=old   # as before\n")
+    assert _shell(host, 'load_state_answers; echo "$LIBREOFFICE $PROJECT"').stdout == "true old\n"
+
+
+def test_a_full_disk_does_not_empty_the_state(host):
+    """Here files can be made and moved, but nothing can be written into them."""
+    state = host.repo / ".install-state"
+    state.write_text("HOSTNAME=gateway\nUNDO_DIR=/saved\n")
+    result = _shell(host, "trap '' XFSZ; ulimit -f 0; state_set UNDO_DIR '' || echo refused")
+    assert result.stdout == "refused\n" and state.read_text() == "HOSTNAME=gateway\nUNDO_DIR=/saved\n"
 
 
 def test_version_comparison(host):
@@ -406,6 +440,22 @@ def test_an_unused_env_is_saved_before_a_fresh_install(host):
     assert re.fullmatch(r"[0-9a-f]{64}", host.env_values()["REDIS_PASSWORD"])
 
 
+def test_an_install_that_stopped_before_its_state_starts_afresh(host):
+    """A power cut, or a full disk. With a database, .env holds its passwords."""
+    host.state["fail"] = {"build": 1}
+    host.save()
+    assert host.run().returncode == 1
+    (host.repo / ".install-state").unlink()
+    old, database = (host.repo / ".env").read_bytes(), host.data / "mariadb/ibdata1"
+    database.write_text("a database")
+    result = host.run()
+    assert result.returncode == 4 and "not taken over" in result.stderr and (host.repo / ".env").read_bytes() == old
+    database.unlink()
+    host.install()
+    assert any(saved.read_bytes() == old for saved in (host.repo / ".install-backups").glob("*-install/env"))
+    assert host.state_values()["LAST_RUN"] == "install"
+
+
 def test_the_key_of_an_earlier_install_is_set_aside(host):
     """It does not belong to the new, empty database; taken for the new one, it
     would leave the install without an admin."""
@@ -418,8 +468,8 @@ def test_the_key_of_an_earlier_install_is_set_aside(host):
 
 def test_a_database_in_the_data_directory_is_refused(host):
     """It was made with other passwords, so the new install could not open it."""
-    (host.data / "archive-db").mkdir(parents=True)
-    (host.data / "mariadb").mkdir()
+    for name in ("archive-db", "mariadb"):   # each on a new disk of its own
+        (host.data / name / "lost+found").mkdir(parents=True)
     host.install()
     shutil.rmtree(host.repo / "nginx/ssl")
     for name in (".env", ".install-state"):
@@ -604,6 +654,7 @@ def test_no_pipeline_ends_in_grep_q():
     """The fix is has_line everywhere; a new `| grep -q` would bring the bug back."""
     code = [line for line in INSTALLER.read_text().splitlines() if not line.lstrip().startswith("#")]
     assert not [line for line in code if re.search(r"\|\s*grep\s+-[a-zA-Z]*q", line)]
+    assert not [line for line in code if re.search(r"\|\s*grep\b[^|]*>\s*/dev/null", line)]  # GNU grep stops early here, too
 
 
 def test_too_little_disk_for_images_is_refused(host):
@@ -618,6 +669,8 @@ def test_a_failed_build_stops_and_the_next_run_carries_on(host):
     host.save()
     first = host.run()
     assert first.returncode == 1 and "Building the app image" in first.stderr
+    carry_on = "start ./install.sh again: it carries on from here."
+    assert carry_on in first.stderr
     secrets = host.env_values()
     assert host.state_values()["RESUME"] == "install"
     second = host.install()
@@ -626,6 +679,12 @@ def test_a_failed_build_stops_and_the_next_run_carries_on(host):
     for key in ("SECRET_KEY", "MYSQL_ROOT_PASSWORD", "MYSQL_PASSWORD", "REDIS_PASSWORD"):
         assert after[key] == secrets[key]  # the databases may already have these
     assert host.state_values()["RESUME"] == ""
+    # A change that fails is undone, so there is nothing to carry on with.
+    host.state["fail"] = {"build": 1}
+    host.save()
+    host.write_answers(MR_INSTALL_LIBREOFFICE="yes")
+    change = host.run("--reconfigure")
+    assert change.returncode == 1 and carry_on not in change.stderr
 
 
 def test_a_failure_after_the_admin_exists_does_not_make_a_second(host):
@@ -637,6 +696,16 @@ def test_a_failure_after_the_admin_exists_does_not_make_a_second(host):
     host.install()
     admins = [c for c in host.compose_calls() if "bootstrap admin" in c]
     assert len(admins) == 1
+
+
+def test_the_password_is_shown_although_the_key_cannot_be_written(host):
+    key_file = host.repo / ".admin_api_key"
+    key_file.symlink_to(host.tmp / "nowhere/key")
+    first = host.run()
+    assert first.returncode == 1 and f"Admin login admin, password {host.state['admin_password']} " in first.stdout
+    key_file.unlink()
+    second = host.install()
+    assert "Administrator:  admin, with the password of the earlier run that created it" in second.stdout
 
 
 def test_a_failure_with_json_says_that_the_password_was_not_shown(host):
@@ -914,6 +983,33 @@ def test_an_interrupted_upgrade_carries_on_with_its_first_backup(host):
     assert host.state_values()["RESUME"] == ""
 
 
+def test_an_upgrade_whose_checkout_fails_leaves_nothing_unfinished(running):
+    new = _next_version(VERSION)
+    running.release(new, edit=lambda maint: (maint / "notes.txt").write_text("of the release\n"))
+    (running.repo / "notes.txt").write_text("the operator's own\n")
+    state = (running.repo / ".install-state").read_bytes()
+    result = running.run()
+    assert result.returncode == 1 and "notes.txt" in result.stderr
+    assert (running.repo / ".install-state").read_bytes() == state
+    (running.repo / "notes.txt").unlink()
+    running.install()
+    assert running.state_values()["INSTALLED_VERSION"] == new
+
+
+def test_ctrl_c_does_not_come_between_the_state_and_the_checkout(running):
+    """Git is stopped with the installer. Unless both ignore it, the next run cannot carry on."""
+    new = _next_version(VERSION)
+    running.release(new)
+    git = running.bin / "git"
+    git.write_text(f'''#!/bin/bash
+if [ "$3" = checkout ]; then kill -INT "$(cat "$2/.install-pid")" $$; fi
+exec "{shutil.which("git")}" "$@"
+''')
+    git.chmod(0o755)
+    running.install()
+    assert running.state_values()["INSTALLED_VERSION"] == new
+
+
 def test_a_moved_checkout_stops_an_unfinished_upgrade(host):
     host.install()
     host.release(_next_version(VERSION))
@@ -942,6 +1038,47 @@ def test_reconfigure_changes_the_hostname_and_libreoffice(host):
     assert f"DNS:{new_host}" in cert
     assert host.state_values()["HOSTNAME"] == new_host
     assert _mode(host.repo / ".env") == 0o600
+
+
+def test_a_certificate_copied_over_the_installers_own_stays(running):
+    """Also in its last days. Until now the state calls it self-signed. A name in
+    .env that is none for the public does not stop this."""
+    _shell(running, 'env_set "$ENV_FILE" APP_BASE_URL https://mindrouter.local')
+    cert, key = _make_cert(running, "theirs", issuer="a-real-authority", days=20)
+    ssl = running.repo / "nginx/ssl"
+    shutil.copy(cert, ssl / "fullchain.crt")
+    shutil.copy(key, ssl / "server.key")
+    running.write_answers(MR_INSTALL_HOSTNAME="", MR_INSTALL_LIBREOFFICE="yes")
+    assert "the certificate expires within 30 days" in running.install("--reconfigure").stdout
+    assert (ssl / "fullchain.crt").read_bytes() == cert.read_bytes() and (ssl / "server.key").read_bytes() == key.read_bytes()
+    state = running.state_values()
+    assert state["CERTIFICATE"] == "provided" and state["HOSTNAME"] == HOST and running.env_values()["INSTALL_LIBREOFFICE"] == "true"
+
+
+def test_a_checkout_that_is_ahead_is_not_built_by_reconfigure(running):
+    """Somebody pulled it, and the database is not ready for it. A certificate can be renewed all the same."""
+    running.state["app_version"] = "2.9.1"
+    running.save()
+    running.write_answers(MR_INSTALL_LIBREOFFICE="yes")
+    result = running.run("--reconfigure")
+    assert result.returncode == 4 and f"MindRouter runs 2.9.1, but this checkout is {VERSION}. Finish the update" in result.stderr
+    assert not any(c.startswith(("build", "up")) for c in running.compose_calls())
+    cert, key = _make_cert(running, "renewed")
+    running.write_answers(MR_INSTALL_TLS_CERT=str(cert), MR_INSTALL_TLS_KEY=str(key))
+    assert running.run("--reconfigure").returncode == 5   # the checks at the end name the version
+    assert running.state_values()["INSTALLED_VERSION"] == "2.9.1"
+    assert (running.repo / "nginx/ssl/fullchain.crt").read_bytes() == cert.read_bytes()
+
+
+def test_only_one_run_at_a_time(running):
+    other = subprocess.Popen([sys.executable, "-c", "input()", "install.sh"], stdin=subprocess.PIPE)
+    (running.repo / ".install-pid").write_text(f"{other.pid}\n")
+    for args in ((), ("--sso",)):
+        result = running.run(*args)
+        assert result.returncode == 4 and f"stop it with: kill {other.pid}" in result.stderr
+    assert running.run("--status").returncode == 0
+    other.communicate(b"\n")
+    running.install()
 
 
 def test_status_reports_versions_and_services(host):

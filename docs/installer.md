@@ -266,7 +266,7 @@ The file is read as text and never run, so `$(...)` is not expanded. A `#` after
 | 1 | A step failed (the message and `.install.log` say which). An install or upgrade: run it again to carry on. A change of settings: the previous ones are back |
 | 2 | A bad option, or an answer that is missing or wrong |
 | 3 | The host is not ready (Docker, Compose, ports, disk) |
-| 4 | Refused or not confirmed: a downgrade, local changes, data that would move, a "no" to the last question, `--sso` while MindRouter does not run |
+| 4 | Refused or not confirmed: a downgrade, local changes, data that would move, a "no" to the last question, another run at work, `--sso` while MindRouter does not run |
 | 5 | Installed or changed, but a check at the end failed, such as a sign-in page that does not lead to the provider, or rules for groups that could not be saved |
 | 130 | Stopped with Ctrl+C, by a closed terminal or by the end of the input |
 
@@ -278,7 +278,7 @@ The file is read as text and never run, so `$(...)` is not expanded. A `#` after
 4. Builds the app image, and checks the configuration with it before anything starts.
 5. Starts both databases and Redis, creates the schema and the first administrator, and saves the rules for groups.
 6. Starts the rest, and waits until the app is healthy.
-7. Checks the result: HTTPS answers, the admin API key works, the app runs this version, both databases are connected, and the sign-in page leads to the provider. Microsoft and Google are also asked whether they know MindRouter's address; only a clear no is reported.
+7. Checks the result: HTTPS answers, the admin API key works, the app runs this version, both databases are connected, and the sign-in page leads to the provider. Microsoft and Google are also asked whether they know MindRouter's address.
 
 At the end you see the login, where everything is, and a numbered list of what is left to do, such as [adding your first model server](../deploy/DEPLOYMENT.md#step-9-deploy-gpu-sidecar-agents).
 
@@ -322,6 +322,7 @@ The message names the step, and `.install.log` has its full output. Fix the caus
 - **The build fails**: usually no outbound access to Docker Hub, the Ubuntu archive or PyPI.
 - **A database does not become healthy**: `docker compose logs mariadb`.
 - **`/login/... does not lead to ...`**: the button for your provider does not work; the local sign-in does. Often this host cannot reach the provider. `docker compose logs app | grep -E 'sso|oidc|saml'` says more. To correct a value, run `./install.sh --sso`.
-- **`... does not know this address yet`**: add the address from the message at the provider, exactly as shown. Nothing has to be changed in MindRouter.
+- **`... does not seem to know this address yet`**: compare the address in the message with the one at the provider, and add it there if it is missing. Nothing has to be changed in MindRouter.
+- **`another ./install.sh runs here at this moment`**: often an earlier run that goes on after its connection froze. Wait for it, or stop it with the command in the message; then start `./install.sh` again.
 - **Nobody can sign in with Entra any more**: the client secret has probably expired. See [sso-configuration.md](sso-configuration.md#when-the-client-secret-expires).
 - **`nginx is published on 127.0.0.1 only`**: only this host reaches MindRouter. Look for `com.docker.network.bridge.host_binding_ipv4` in `docker network inspect mindrouter_mindrouter_network` (or your project's network) or in a Compose override file. Docker's `"ip"` setting in `/etc/docker/daemon.json` is not the cause: it covers only Docker's default `bridge` network, and the stack has its own.

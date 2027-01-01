@@ -247,13 +247,18 @@ env_get() {  # file key
   printf '%s' "$value"
 }
 
-env_value() {  # key -> its value in .env as Compose reads it (no comment after it), blank when not set
-  local raw v double='^"([^"]*)"([[:space:]]+#.*)?$' single="^'([^']*)'([[:space:]]+#.*)?\$"
-  raw=$(env_get "$ENV_FILE" "$1" || true)
-  v=$(trim "$raw")
-  if [[ $v =~ $double ]] || [[ $v =~ $single ]]; then printf '%s' "${BASH_REMATCH[1]}"; return; fi
-  trim "${raw%%[[:space:]]#*}"
+in_quotes() {  # text -> BASH_REMATCH[1]: what is in the quotes; a comment may follow them
+  local double='^"([^"]*)"([[:space:]]+#.*)?$' single="^'([^']*)'([[:space:]]+#.*)?\$"
+  [[ $1 =~ $double ]] || [[ $1 =~ $single ]]
 }
+
+as_compose() {  # a value as it stands in .env -> what Compose makes of it
+  local v
+  v=$(trim "$1")
+  if in_quotes "$v"; then printf '%s' "${BASH_REMATCH[1]}"; else trim "${v%% \#*}"; fi
+}
+
+env_value() { as_compose "$(env_get "$ENV_FILE" "$1" || true)"; }  # key -> its value in .env, blank when not set
 
 # A value as .env needs it: in single quotes when Compose would change it
 # otherwise. Status 1 for what .env cannot hold.
@@ -472,12 +477,11 @@ answer() {  # name [secret] -> value, status 1 when not given
   if eval "[ -n \"\${$name+x}\" ]"; then eval "printf '%s' \"\${$name}\""; return 0; fi
   [ -n "$ANSWERS_FILE" ] || return 1
   local raw v bare
-  local double='^"([^"]*)"([[:space:]]+#.*)?$' single="^'([^']*)'([[:space:]]+#.*)?\$"
   raw=$(env_get "$ANSWERS_FILE" "$name") || return 1
   # As in .env: spaces around the value do not belong to it, and a '#' after a
   # space starts a comment, except between quotes.
   v=$(trim "$raw")
-  if [[ $v =~ $double ]] || [[ $v =~ $single ]]; then printf '%s' "${BASH_REMATCH[1]}"; return 0; fi
+  if in_quotes "$v"; then printf '%s' "${BASH_REMATCH[1]}"; return 0; fi
   bare=$(trim "${raw%%[[:space:]]#*}")
   if [ "${2:-}" = secret ] && [ -n "$bare" ] && [ "$bare" != "$v" ]; then
     die "$EXIT_USAGE" "$name in $ANSWERS_FILE contains ' #'. If that belongs to the value, put the value in quotes of the kind it does not contain; if it is a comment, move it to a line of its own."
@@ -597,7 +601,7 @@ chk_key() {  # of the certificate $CERT
 }
 
 no_files() {  # directory: missing or empty (a disk of its own has lost+found)
-  [ ! -d "$1" ] || ! { ls -A "$1" 2>/dev/null || as_root_quiet ls -A "$1" 2>/dev/null || echo unreadable; } | grep -vx 'lost+found' >/dev/null
+  [ ! -d "$1" ] || [ -z "$({ ls -A "$1" 2>/dev/null || as_root_quiet ls -A "$1" 2>/dev/null || echo unreadable; } | sed '/^lost+found$/d')" ]
 }
 
 chk_data_dir() {
@@ -976,7 +980,7 @@ detect_existing() {
       EXISTING_WHY="$EXISTING_WHY .env with settings;"
     fi
   fi
-  p=$(unquote "$(env_get "$ENV_FILE" COMPOSE_PROJECT_NAME 2>/dev/null || true)")
+  p=$(env_value COMPOSE_PROJECT_NAME)
   if [ -z "$p" ]; then
     p=$($DOCKER ps -a --filter "label=com.docker.compose.project.working_dir=$REPO_DIR" \
       --format '{{.Label "com.docker.compose.project"}}' 2>/dev/null | head -n 1 || true)
@@ -1338,7 +1342,8 @@ create_admin() {
   say "failed"
   sed 's/^/    /' "$err" >&2
   rm -f "$err"
-  if [ "$code" -eq 3 ]; then warn "an earlier run created admin already: the password of that run counts, not the one of this run"; ADMIN_PASSWORD=; ADMIN_UNSHOWN=0; return 0; fi
+  if [ "$code" -eq 3 ]; then warn "an earlier run created admin already. The password of that run counts; the one of this run was not used"; ADMIN_PASSWORD=; ADMIN_UNSHOWN=0; return 0; fi
+  ADMIN_UNSHOWN=0
   die "$EXIT_FAILED" "the first admin was not created"
 }
 
@@ -2319,13 +2324,13 @@ $COMPOSE_NAME, so it leaves this install alone. Nothing was changed." ;;
   hasv MRO MYSQL_PASSWORD || die "$EXIT_REFUSED" "no MYSQL_PASSWORD in .env or .env.prod; the databases already have one, so it cannot be generated"
   hasv MRO REDIS_PASSWORD || die "$EXIT_REFUSED" "no REDIS_PASSWORD in .env; add the one the stack uses"
   local url art
-  url=$(unquote "$(getv MRO APP_BASE_URL)")
+  url=$(as_compose "$(getv MRO APP_BASE_URL)")
   HOST=${url#https://}; HOST=${HOST#http://}; HOST=${HOST%%/*}; HOST=${HOST%%:*}
   valid_hostname "$HOST" || { HOST=; q_hostname; }
-  if ! hasv MRO INSTALL_LIBREOFFICE || is_yes "$(unquote "$(getv MRO INSTALL_LIBREOFFICE)")"; then LIBREOFFICE=true; else LIBREOFFICE=false; fi
+  if ! hasv MRO INSTALL_LIBREOFFICE || is_yes "$(as_compose "$(getv MRO INSTALL_LIBREOFFICE)")"; then LIBREOFFICE=true; else LIBREOFFICE=false; fi
   [ -s "$SSL_DIR/fullchain.crt" ] && [ -s "$SSL_DIR/server.key" ] || die "$EXIT_REFUSED" "no certificate in nginx/ssl/ (fullchain.crt and server.key)"
   CERT_KIND=$(cert_kind "$CERT_FILE")
-  art=$(unquote "$(getv MRO ARTIFACT_HOST_PATH)")
+  art=$(as_compose "$(getv MRO ARTIFACT_HOST_PATH)")
   DATA_DIR=$(dirname "${art:-/opt/mindrouter/artifacts}")
 
   preflight "$DATA_DIR" "$HOST" 0
@@ -2336,7 +2341,7 @@ $COMPOSE_NAME, so it leaves this install alone. Nothing was changed." ;;
   app_cid=$(compose ps -a -q app 2>/dev/null | head -n 1)
   while read -r svc target var def; do
     cur=$(mount_source "$svc" "$target" || true)
-    if hasv MRO "$var"; then expected=$(unquote "$(getv MRO "$var")"); else expected=$def; fi
+    if hasv MRO "$var"; then expected=$(as_compose "$(getv MRO "$var")"); else expected=$def; fi
     [ "${expected#volume:}" = "$expected" ] || expected="volume:${PROJECT}_${expected#volume:}"
     if [ -z "$cur" ]; then
       if [ "$svc" = app ]; then
@@ -2416,9 +2421,9 @@ load_state_answers() {
   CERT_KIND=$(state_get CERTIFICATE)
   # A real certificate may have been copied over the installer's own.
   [ "$CERT_KIND" != self-signed ] || [ ! -s "$CERT_FILE" ] || CERT_KIND=$(cert_kind "$CERT_FILE")
-  LIBREOFFICE=$(unquote "$(env_get "$ENV_FILE" INSTALL_LIBREOFFICE 2>/dev/null || state_get LIBREOFFICE)")
+  LIBREOFFICE=$(env_value INSTALL_LIBREOFFICE) LIBREOFFICE=${LIBREOFFICE:-$(state_get LIBREOFFICE)}
   if is_yes "$LIBREOFFICE"; then LIBREOFFICE=true; else LIBREOFFICE=false; fi
-  PROJECT=$(unquote "$(env_get "$ENV_FILE" COMPOSE_PROJECT_NAME 2>/dev/null || state_get COMPOSE_PROJECT_NAME)")
+  PROJECT=$(env_value COMPOSE_PROJECT_NAME) PROJECT=${PROJECT:-$(state_get COMPOSE_PROJECT_NAME)}
   [ -n "$PROJECT" ] || PROJECT=$(default_project)
   ADOPTED=$(state_get ADOPTED)
   [ -f "$ENV_FILE" ] || die "$EXIT_REFUSED" ".install-state exists but .env does not; restore .env from your backup"
@@ -2478,10 +2483,14 @@ do_upgrade() {
   printf '%s\n' "$old_commit" >"$BACKUP_DIR/commit"
   keep_image "$current-rollback"
   RESUME=upgrade FROM_VERSION=$current RESUME_COMMIT=$new_commit
+  # The state and the checkout change together: no stop between them, and when
+  # git fails, nothing is left to carry on with.
+  trap '' INT TERM HUP PIPE
   write_state upgrade "$current"
-  # Nothing has changed when this fails, so nothing is left to carry on with.
   ( run_step "Checking out $ref" git -C "$REPO_DIR" checkout --quiet "$new_commit" ) \
+    || [ "$(git -C "$REPO_DIR" rev-parse HEAD)" = "$new_commit" ] \
     || { cp -p "$BACKUP_DIR/install-state" "$STATE_FILE"; exit "$EXIT_FAILED"; }
+  trap stopped INT TERM HUP PIPE
 
   # The new release finishes with its own installer, which knows the
   # settings that release added.
@@ -2567,7 +2576,7 @@ will_set() {  # key value: for the next change_settings, unless .env has it alre
 # (REBUILD) of a running install, and restarts only the app and nginx. Whatever
 # fails or is stopped on the way, all of it is put back: see undo_change.
 change_settings() {  # label
-  local svc down=0
+  local svc version down=0
   for svc in mariadb mariadb-archive redis; do [ "$(health "$svc")" = healthy ] || down=1; done
   [ "$down" -eq 0 ] || run_step "Starting MindRouter as it is, since it does not run" compose up -d --no-recreate
   new_config_backup "$1"
@@ -2590,9 +2599,10 @@ change_settings() {  # label
   wait_healthy app
   run_step "Restarting nginx" compose restart nginx
   wait_https
+  version=$(running_version)
   trap '' INT TERM HUP
   RESUME=
-  write_state "$1" "$(repo_version)"
+  write_state "$1" "${version:-$(repo_version)}"
   UNDO_DIR=
   trap stopped INT TERM HUP
   [ "$REBUILD" -eq 0 ] || $DOCKER image rm "$PROJECT-app:undo" >>"$LOG_FILE_PATH" 2>&1 || true
@@ -2657,6 +2667,7 @@ undo_unfinished() {  # at the start of a run
   say "The last change of settings stopped before it finished."
   load_state_answers
   UNDO_DIR=$dir
+  : >"$dir/restarted"   # the containers may have started again since
   [ -e "$dir/put-back" ] || say "What is in .env now is kept as $dir/env.replaced"
   undo_change || true
   UNDO_DIR=
@@ -2915,7 +2926,8 @@ do_reconfigure() {
   load_state_answers
   local url version provider note
   url=$(env_value APP_BASE_URL) url=${url#*://}
-  HOST=${url%%[:/]*} HOST=${HOST:-$(state_get HOSTNAME)}   # what MindRouter uses now
+  HOST=${url%%[:/]*}   # what MindRouter uses now
+  valid_hostname "$HOST" || HOST=$(state_get HOSTNAME)
   local old_host=$HOST old_lo=$LIBREOFFICE
   say "This changes the hostname, the certificate or LibreOffice."
   preflight "$DATA_DIR" "" 0
