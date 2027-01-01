@@ -1,0 +1,312 @@
+{% extends "base.html" %}
+
+{% block title %}Who decides a person's group - Admin - MindRouter{% endblock %}
+
+{% set default_label = default_group.display_name if default_group else default_name %}
+{% set choice_names = {
+    "mindrouter": "MindRouter",
+    "both": "Entra rules, with exceptions",
+    "entra": "Entra rules only",
+} %}
+
+{% block content %}
+<div class="container-fluid py-4">
+    <div class="row">
+        {% set active = "groups" %}
+        {% include "admin/_sidebar.html" %}
+
+        <div class="col-md-10 py-3">
+            <div class="d-flex justify-content-between align-items-center mb-2">
+                <h1><i class="bi bi-diagram-3"></i> Who decides a person's group</h1>
+                <a href="/admin/groups" class="btn btn-outline-secondary"><i class="bi bi-arrow-left"></i> Back to Groups</a>
+            </div>
+            <p class="text-muted">
+                MindRouter's groups hold the limits and rights. Who belongs to which group can be decided here, in Microsoft Entra, or both.
+            </p>
+
+            {% if success %}
+            <div class="alert alert-success alert-dismissible fade show" role="alert">
+                {{ success }}
+                <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+            </div>
+            {% endif %}
+            {% if error %}
+            <div class="alert alert-danger alert-dismissible fade show" role="alert">
+                {{ error }}
+                <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+            </div>
+            {% endif %}
+
+            {% if entra_problem %}
+            <div class="alert {{ 'alert-danger' if assignment.mode != 'mindrouter' else 'alert-info' }}">
+                {% if assignment.mode != 'mindrouter' %}<strong>Entra rules are switched on, but Entra is not asked, so nobody is moved.</strong>{% endif %}
+                {{ entra_problem }}{% if assignment.mode == 'mindrouter' %} You can prepare rules now, but not try them.{% endif %}
+            </div>
+            {% endif %}
+            {% if default_group and default_group.has_admin_read %}
+            <div class="alert alert-danger">
+                The default group {{ default_label }} has administrator or auditor rights. {% if assignment.mode == 'mindrouter' %}New people without a fitting job title get them.{% else %}New people who would be put into it cannot sign in.{% endif %}
+                Take the rights away under <a href="/admin/groups">Groups</a>, or change <code>AZURE_AD_DEFAULT_GROUP</code>.
+            </div>
+            {% endif %}
+            {% if not default_group %}
+            <div class="alert alert-danger">
+                The default group <code>{{ default_name }}</code> does not exist, so new people cannot sign in with Entra.
+                Create it under <a href="/admin/groups">Groups</a>, or change <code>AZURE_AD_DEFAULT_GROUP</code>.
+            </div>
+            {% endif %}
+            {% if lookup_failure %}
+            <div class="alert alert-warning">
+                <strong>Entra did not fully answer at the last {{ lookup_failure.count }} sign-in{{ 's' if lookup_failure.count != 1 }}.</strong>
+                {{ lookup_failure.reason }}
+                First time: {{ lookup_failure.since[:16]|replace('T', ' ') }} UTC.
+            </div>
+            {% endif %}
+
+            <div class="card mb-4">
+                <div class="card-header"><h2 class="h5 mb-0">Who decides</h2></div>
+                <div class="card-body">
+                    <form method="POST" action="/admin/group-rules/choice" id="choiceForm">
+                        <input type="hidden" name="revision" value="{{ assignment.revision }}">
+                        <fieldset {% if is_read_only %}disabled{% endif %}>
+                            <legend class="sr-only">Who decides a person's group</legend>
+                            {% for mode, help in [
+                                ("mindrouter", "Entra groups are not used. A new person gets a group from the job title, or the default group (" ~ default_label ~ "). After that only an administrator changes it."),
+                                ("both", "People who fit a rule get its group each time they sign in. A group chosen by an administrator stays. If no rule fits, MindRouter decides as above."),
+                                ("entra", "Everyone who signs in with Entra gets the group of the first fitting rule, or the default group (" ~ default_label ~ "). Administrators cannot make exceptions, except for administrators and auditors."),
+                            ] %}
+                            <div class="form-check mb-3">
+                                <input class="form-check-input" type="radio" name="decided_by" id="choice_{{ mode }}" value="{{ mode }}"
+                                       aria-describedby="choice_help_{{ mode }}"
+                                       {% if mode == assignment.decided_by %}checked{% elif mode != 'mindrouter' and (entra_problem or not assignment.rules) %}disabled{% endif %}
+                                       {% if mode == 'mindrouter' %}
+                                       data-confirm="Entra is no longer asked. Everybody keeps the group they have now, except that a group an administrator had chosen comes back at the next sign-in."
+                                       {% elif counts %}
+                                       data-confirm="Entra rules start to decide. Of {{ people.checked }} people checked, {{ counts[mode].move }} move to another group when they next sign in. {{ counts[mode].unknown }} have not been checked yet.{% if mode == 'entra' and people.chosen %} {{ people.chosen }} groups chosen by an administrator no longer count.{% endif %}"
+                                       {% endif %}>
+                                <label class="form-check-label" for="choice_{{ mode }}"><strong>{{ choice_names[mode] }}</strong></label>
+                                <div class="form-text mt-0" id="choice_help_{{ mode }}">{{ help }}</div>
+                            </div>
+                            {% if mode == 'mindrouter' and assignment.rules and assignment.decided_by == 'mindrouter' %}
+                            <div class="form-check mb-3 ms-4">
+                                <input class="form-check-input" type="checkbox" id="trial" name="trial" aria-describedby="trial_help" {% if assignment.trial %}checked{% elif entra_problem %}disabled{% endif %}>
+                                <label class="form-check-label" for="trial">Try the rules</label>
+                                <div class="form-text mt-0" id="trial_help">Ask Entra at each sign-in and note the answer. Nobody is moved. The table below then shows what a switch would do.</div>
+                            </div>
+                            {% endif %}
+                            {% endfor %}
+                            {% if not is_read_only %}<button type="submit" class="btn btn-primary">Save</button>{% endif %}
+                            {% if not assignment.rules and not entra_problem %}<span class="form-text ms-2">Add a rule below before Entra can decide.</span>{% endif %}
+                        </fieldset>
+                    </form>
+                    <hr>
+                    <p class="small text-muted mb-0">
+                        Entra is asked when a person signs in to this website, which is needed at least every 7 days. Until then the person keeps the
+                        present group and the API keys work as before; people who use only a connected application or a local password are not asked about.
+                        A new group changes the token budget, RPM limit and priority at once. Limits set for one person stay.
+                        Administrator and auditor rights are given and removed only in MindRouter.
+                    </p>
+                </div>
+            </div>
+
+            <div class="card mb-4">
+                <div class="card-header"><h2 class="h5 mb-0">Rules</h2></div>
+                <div class="card-body">
+                    <p>The first rule that fits decides. Put the group with the highest limits at the top.</p>
+                    <div class="table-responsive">
+                        <table class="table table-sm align-middle">
+                            <caption class="sr-only">Rules from Entra groups and app roles to MindRouter groups, in order</caption>
+                            <thead>
+                                <tr>
+                                    <th scope="col">Order</th>
+                                    <th scope="col">Name</th>
+                                    <th scope="col">In Entra</th>
+                                    <th scope="col">MindRouter group</th>
+                                    <th scope="col">People</th>
+                                    {% if not is_read_only %}<th scope="col" class="text-end">Actions</th>{% endif %}
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {% for rule in assignment.rules %}
+                                {% set n = loop.index %}
+                                {% set name = rule.label or rule.value %}
+                                <tr>
+                                    <td>{{ n }}</td>
+                                    <td>{{ rule.label or '-' }}</td>
+                                    <td>{{ 'Group' if rule.kind == 'group' else 'App role' }} <code>{{ rule.value }}</code></td>
+                                    <td>
+                                        {% if rule.group not in groups %}<span class="text-danger">{{ rule.group }} (does not exist, so people who fit this rule are not moved, not even by a rule below; correct or delete it)</span>
+                                        {% elif groups[rule.group].has_admin_read %}<span class="text-danger">{{ groups[rule.group].display_name }} (has administrator or auditor rights, so people who fit this rule are not moved, not even by a rule below; correct or delete it)</span>
+                                        {% else %}{{ groups[rule.group].display_name }}{% endif %}
+                                    </td>
+                                    <td>
+                                        {% if fitted[rule.key] %}{{ fitted[rule.key] }}{% else %}<span class="text-muted">Nobody yet{% if people.checked %} &ndash; check the {{ 'ID' if rule.kind == 'group' else 'value' }}{% endif %}</span>{% endif %}
+                                    </td>
+                                    {% if not is_read_only %}
+                                    <td class="text-end text-nowrap">
+                                        <form method="POST" action="/admin/group-rules/change" class="d-inline">
+                                            <input type="hidden" name="revision" value="{{ assignment.revision }}">
+                                            <input type="hidden" name="key" value="{{ rule.key }}">
+                                            <button type="submit" name="action" value="up" class="btn btn-sm btn-outline-secondary" aria-label="Move {{ name }} up" {% if loop.first %}disabled{% endif %}><i class="bi bi-arrow-up"></i></button>
+                                            <button type="submit" name="action" value="down" class="btn btn-sm btn-outline-secondary" aria-label="Move {{ name }} down" {% if loop.last %}disabled{% endif %}><i class="bi bi-arrow-down"></i></button>
+                                            <button type="button" class="btn btn-sm btn-outline-primary" aria-label="Edit {{ name }}" data-bs-toggle="collapse" data-bs-target="#editRule{{ n }}" aria-expanded="false" aria-controls="editRule{{ n }}"><i class="bi bi-pencil"></i></button>
+                                            <button type="submit" name="action" value="delete" class="btn btn-sm btn-outline-danger" aria-label="Delete {{ name }}" data-name="{{ name }}"
+                                                    onclick="return confirm('Delete the rule ' + this.dataset.name + '?{% if assignment.mode != 'mindrouter' %} The people it placed are decided again at their next sign-in.{% endif %}')"><i class="bi bi-trash"></i></button>
+                                        </form>
+                                    </td>
+                                    {% endif %}
+                                </tr>
+                                {% if not is_read_only %}
+                                <tr class="collapse" id="editRule{{ n }}">
+                                    <td colspan="6">
+                                        <form method="POST" action="/admin/group-rules/change" class="row g-2 align-items-end">
+                                            <input type="hidden" name="revision" value="{{ assignment.revision }}">
+                                            <input type="hidden" name="key" value="{{ rule.key }}">
+                                            <div class="col-md-4">
+                                                <label class="form-label small" for="edit_label_{{ n }}">Name (only for you)</label>
+                                                <input type="text" class="form-control form-control-sm" id="edit_label_{{ n }}" name="label" maxlength="100" value="{{ rule.label }}">
+                                            </div>
+                                            <div class="col-md-4">
+                                                <label class="form-label small" for="edit_group_{{ n }}">MindRouter group</label>
+                                                <select class="form-select form-select-sm" id="edit_group_{{ n }}" name="group">
+                                                    {% if rule.group not in ordinary_groups|map(attribute='name') %}<option value="{{ rule.group }}" selected>{{ rule.group }} (not usable)</option>{% endif %}
+                                                    {% for g in ordinary_groups %}<option value="{{ g.name }}" {% if g.name == rule.group %}selected{% endif %}>{{ g.display_name }}</option>{% endfor %}
+                                                </select>
+                                            </div>
+                                            <div class="col-auto"><button type="submit" name="action" value="edit" class="btn btn-sm btn-primary">Save rule</button></div>
+                                        </form>
+                                    </td>
+                                </tr>
+                                {% endif %}
+                                {% endfor %}
+                                <tr class="table-light">
+                                    <td></td>
+                                    <td><em>No rule fits</em></td>
+                                    <td></td>
+                                    <td colspan="{{ 2 if is_read_only else 3 }}">
+                                        {% if assignment.decided_by == 'entra' %}{{ default_label }} (default group)
+                                        {% else %}MindRouter decides: people keep their group; a new person{% if assignment.decided_by == 'both' %}, or one a rule had placed,{% endif %} gets one from the job title, or {{ default_label }}{% endif %}
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+
+                    {% if not is_read_only %}
+                    <h3 class="h6 mt-4">Add a rule</h3>
+                    <form method="POST" action="/admin/group-rules/add" class="row g-3">
+                        <input type="hidden" name="revision" value="{{ assignment.revision }}">
+                        <div class="col-md-2">
+                            <label for="rule_kind" class="form-label">Kind</label>
+                            <select class="form-select" id="rule_kind" name="kind">
+                                <option value="group">Entra group</option>
+                                <option value="role">App role</option>
+                            </select>
+                        </div>
+                        <div class="col-md-4">
+                            <label for="rule_value" class="form-label">Object ID, or the app role's value</label>
+                            <input type="text" class="form-control" id="rule_value" name="value" required maxlength="120" aria-describedby="rule_value_help"
+                                   placeholder="1a2b3c4d-0000-0000-0000-000000000000">
+                        </div>
+                        <div class="col-md-3">
+                            <label for="rule_label" class="form-label">Name (only for you)</label>
+                            <input type="text" class="form-control" id="rule_label" name="label" maxlength="100" placeholder="e.g., AI Faculty">
+                        </div>
+                        <div class="col-md-3">
+                            <label for="rule_group" class="form-label">MindRouter group</label>
+                            <select class="form-select" id="rule_group" name="group">
+                                {% for g in ordinary_groups %}<option value="{{ g.name }}">{{ g.display_name }}</option>{% endfor %}
+                            </select>
+                        </div>
+                        <div class="col-12 form-text mt-1" id="rule_value_help">
+                            <strong>Entra group:</strong> the object ID from the group's overview in the Entra admin center, not its name. Members of nested groups count.
+                            <strong>App role:</strong> the value from MindRouter's app registration; assigning a whole group to a role needs Entra ID P1 or P2, and nested groups do not count.<br>
+                            <i class="bi bi-exclamation-triangle"></i> Use only Entra groups whose members are controlled by administrators. Anyone who can join the group, and every owner of it, can give this MindRouter group away.
+                        </div>
+                        <div class="col-12"><button type="submit" class="btn btn-primary"><i class="bi bi-plus"></i> Add rule</button></div>
+                    </form>
+                    {% endif %}
+                </div>
+            </div>
+
+            {% if counts %}
+            <div class="card mb-4" id="preview">
+                <div class="card-header"><h2 class="h5 mb-0">What each choice would do</h2></div>
+                <div class="card-body">
+                    <p>
+                        {{ people.all }} account{{ 's' if people.all != 1 }} sign{{ 's' if people.all == 1 }} in with Entra.
+                        {{ people.checked }} checked against all rules{% if people.app_only %}; {{ people.app_only }} used only through an application so far{% endif %}.
+                    </p>
+                    <div class="table-responsive">
+                        <table class="table table-sm align-middle">
+                            <caption class="sr-only">How many people would stay or move under each choice</caption>
+                            <thead>
+                                <tr>
+                                    <th scope="col">Choice</th>
+                                    <th scope="col" class="text-end">Stay</th>
+                                    <th scope="col" class="text-end">Move</th>
+                                    <th scope="col" class="text-end">Not known yet</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {% for mode, c in counts.items() %}
+                                <tr>
+                                    <th scope="row" class="fw-normal">{{ choice_names[mode] }}{% if mode == assignment.mode %} <span class="badge bg-secondary">now</span>{% endif %}</th>
+                                    <td class="text-end">{{ "{:,}".format(c.stay) }}</td>
+                                    <td class="text-end">{% if c.move %}<a href="/admin/group-rules?show={{ mode }}#moves">{{ "{:,}".format(c.move) }}</a>{% else %}0{% endif %}</td>
+                                    <td class="text-end">{{ "{:,}".format(c.unknown) }}</td>
+                                </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                    <p class="form-text mb-0">
+                        Not known yet: these people have not signed in to this website since the newest rule was added{% if entra_problem %}, or Entra cannot be asked at present{% elif not assignment.asks_entra %}, or Entra is not being asked. Switch on &ldquo;Try the rules&rdquo; above to find out without moving anybody{% endif %}.
+                    </p>
+
+                    {% if show %}
+                    <h3 class="h6 mt-4" id="moves">{{ choice_names[show] }}: {{ moving_total }} {{ 'person moves' if moving_total == 1 else 'people move' }} at the next sign-in</h3>
+                    {% if moving %}
+                    <div class="table-responsive">
+                        <table class="table table-sm align-middle">
+                            <caption class="sr-only">People who would move to another group</caption>
+                            <thead>
+                                <tr><th scope="col">Person</th><th scope="col">Group now</th><th scope="col">Group then</th><th scope="col">Why</th></tr>
+                            </thead>
+                            <tbody>
+                                {% for r in moving %}
+                                <tr>
+                                    <td><a href="/admin/users/{{ r.user.id }}">{{ r.user.username }}</a></td>
+                                    <td>{{ r.now.display_name if r.now else '-' }}{% if r.user.pinned_group_id == r.user.group_id %} <span class="text-muted small">(chosen by an administrator)</span>{% endif %}</td>
+                                    <td>{% if r.reason == 'own_rule' %}By the job title, or {{ r.then.display_name }}{% else %}{{ r.then.display_name }}{% endif %}</td>
+                                    <td>{{ {"rule": "A rule fits", "no_rule_fits": "No rule fits: default group", "own_rule": "No rule fits any more", "chosen_by_admin": "An administrator chose it earlier"}.get(r.reason, r.reason) }}</td>
+                                </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                    {% if moving_total > moving|length %}<p class="form-text">The first {{ moving|length }} of {{ moving_total }}. The admin API lists all of them.</p>{% endif %}
+                    {% endif %}
+                    {% endif %}
+                </div>
+            </div>
+            {% endif %}
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+(function() {
+    var form = document.getElementById('choiceForm');
+    var start = form.querySelector('input[name="decided_by"]:checked');
+    form.addEventListener('submit', function(event) {
+        var chosen = form.querySelector('input[name="decided_by"]:checked');
+        if (chosen && chosen !== start && chosen.dataset.confirm && !confirm(chosen.dataset.confirm)) {
+            event.preventDefault();
+        }
+    });
+})();
+</script>
+{% endblock %}

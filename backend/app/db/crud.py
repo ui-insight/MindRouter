@@ -159,11 +159,19 @@ async def get_all_groups_with_counts(db: AsyncSession) -> List[Tuple[Group, int]
 
 
 async def update_group(db: AsyncSession, group_id: int, **kwargs) -> Optional[Group]:
-    """Update a group's fields."""
+    """Update a group's fields.
+
+    Raises AssignmentError when this would hand administrator or auditor
+    rights to everybody in an Entra group.
+    """
     result = await db.execute(select(Group).where(Group.id == group_id))
     group = result.scalar_one_or_none()
     if not group:
         return None
+    if (kwargs.get("is_admin") or kwargs.get("is_auditor")) and not group.has_admin_read:
+        from backend.app.services.group_assignment import check_group_may_get_rights
+
+        await check_group_may_get_rights(db, group)
     for key, value in kwargs.items():
         if hasattr(group, key):
             setattr(group, key, value)
@@ -172,7 +180,12 @@ async def update_group(db: AsyncSession, group_id: int, **kwargs) -> Optional[Gr
 
 
 async def delete_group(db: AsyncSession, group_id: int) -> bool:
-    """Delete a group. Fails if users are assigned to it."""
+    """Delete a group. False if users are assigned to it (or it is gone).
+
+    Raises AssignmentError while Entra rules point to it.
+    """
+    from backend.app.services.group_assignment import check_group_may_go
+
     # Check for users in this group
     result = await db.execute(
         select(User).where(and_(User.group_id == group_id, User.deleted_at.is_(None))).limit(1)
@@ -183,6 +196,10 @@ async def delete_group(db: AsyncSession, group_id: int) -> bool:
     result = await db.execute(select(Group).where(Group.id == group_id))
     group = result.scalar_one_or_none()
     if group:
+        await check_group_may_go(db, group)
+        # Somebody Entra placed elsewhere may still have this group as the
+        # one an administrator chose for them.
+        await db.execute(update(User).where(User.pinned_group_id == group_id).values(pinned_group_id=None))
         await db.delete(group)
         await db.flush()
         return True
@@ -3826,14 +3843,19 @@ async def get_all_api_keys(
     return list(result.scalars().all()), total
 
 
-async def update_user(db: AsyncSession, user_id: int, **kwargs) -> Optional[User]:
+async def update_user(db: AsyncSession, user_id: int, pin_group: bool = False, **kwargs) -> Optional[User]:
     """Update user fields.
 
-    Setting group_id here settles the account's classification: an
-    administrator choosing a group is a deliberate decision, and it must not be
-    overwritten later by the group inferred from the directory's jobTitle when
-    that user next signs in (see azure_auth.find_or_create_azure_user).
+    A new group_id is an administrator's choice for this person: it is
+    remembered as one, and neither the directory's jobTitle nor an Entra rule
+    overrides it at the next sign-in (core/group_assignment.py). The group the
+    person is in already is no such choice, because a form sends it along
+    whatever else was edited, unless ``pin_group`` says that it is meant. It
+    only settles an account an app created, as it always did.
     """
+    from backend.app.services.group_assignment import choose
+
+    group_id = kwargs.pop("group_id", None)
     result = await db.execute(
         select(User).options(selectinload(User.group)).where(User.id == user_id)
     )
@@ -3843,7 +3865,9 @@ async def update_user(db: AsyncSession, user_id: int, **kwargs) -> Optional[User
     for key, value in kwargs.items():
         if hasattr(user, key):
             setattr(user, key, value)
-    if kwargs.get("group_id") is not None:
+    if group_id is not None and (pin_group or group_id != user.group_id):
+        choose(user, group_id)
+    elif group_id is not None:
         user.group_classified = True
     await db.flush()
     return user

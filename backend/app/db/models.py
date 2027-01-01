@@ -321,6 +321,15 @@ class User(Base, TimestampMixin, SoftDeleteMixin):
     # NOT NULL in the database since migration 009 — the model must match,
     # or code that assigns None looks safe and fails at INSERT time.
     group_id: Mapped[int] = mapped_column(Integer, ForeignKey("groups.id"), nullable=False)
+    # Who chose that group, and what Entra last answered (migration 101). Only
+    # core/group_assignment.py decides with these. pinned_group_id is the group
+    # an administrator chose for this person, kept even while only Entra
+    # decides. It has no foreign key: a missing group means "no choice".
+    pinned_group_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    group_set_by: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    group_set_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    directory_matches: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
+    directory_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # Profile fields
     college: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)

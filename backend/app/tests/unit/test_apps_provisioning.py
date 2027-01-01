@@ -266,7 +266,8 @@ class TestReusesTheSsoSecurityRules:
 class TestGroupClassificationFix:
     """The trap: group is chosen once at provisioning and never revisited, and
     an id_token carries no jobTitle — so an app-provisioned faculty member
-    would sit in the default group forever."""
+    would sit in the default group forever. Who ends up where, signing in for
+    real, is in test_group_assignment.py."""
 
     def _azure_src(self):
         return (_APP / "dashboard" / "azure_auth.py").read_text()
@@ -275,39 +276,6 @@ class TestGroupClassificationFix:
         src = self._azure_src()
         assert "not getattr(user, \"group_classified\", True)" in src
         assert "user.group_classified = True" in src
-
-    def test_requires_job_title_to_reclassify(self):
-        src = self._azure_src()
-        i = src.index('group_classified", True)')
-        assert "and job_title" in src[i:i + 200]
-
-    def test_uses_stdlib_log_formatting(self):
-        """azure_auth binds a STDLIB logger; structlog kwargs raise TypeError
-        at call time (the 2.9.6 regression)."""
-        src = self._azure_src()
-        i = src.index("user_group_classified")
-        call = src[i - 40:i + 400]
-        assert "%s" in call
-        assert "user_id=user.id" not in call
-
-    def test_a_privileged_group_is_never_overwritten(self):
-        """jobTitle maps to exactly four group names and `admin` is not among
-        them, so an administrator who reached MindRouter through an app first
-        would be demoted on their first direct sign-in — silently, because
-        losing admin produces no error, only 403s later."""
-        src = self._azure_src()
-        assert "current_group.is_admin or current_group.has_admin_read" in src
-        i = src.index('group_classified", True)')
-        assert "not privileged" in src[i:i + 200]
-
-    def test_an_admin_choosing_a_group_settles_the_classification(self):
-        """Otherwise an account an administrator deliberately placed keeps the
-        flag and is re-grouped from jobTitle on the next sign-in."""
-        crud_src = (_APP / "db" / "crud.py").read_text()
-        i = crud_src.index("async def update_user")
-        block = crud_src[i:i + 1400]
-        assert 'kwargs.get("group_id")' in block
-        assert "user.group_classified = True" in block
 
     def test_reclassification_needs_no_rate_limit_resync(self):
         """The RPM limit is read from the group at request time, like the token
@@ -340,3 +308,12 @@ class TestAuditTrail:
         assert "reason=str(e)" in block
         assert "was not accepted" in block
         assert "detail=str(e)" not in block
+
+
+def test_reading_roles_in_the_callback_does_not_relax_the_app_token_verifier():
+    """security/entra_tokens.py refuses tokens carrying `roles`: that refusal
+    tells an id_token from an access token when an app presents one. The web
+    sign-in reads `roles` from its own id_token and must not touch it."""
+    sec = (_APP / "security" / "entra_tokens.py").read_text()
+    i = sec.index("for access_only in")
+    assert '"roles"' in sec[i:i + 200]

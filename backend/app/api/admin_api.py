@@ -31,6 +31,7 @@ from starlette.requests import Request
 from backend.app.api.auth import require_admin, require_admin_or_session, require_admin_read, require_admin_read_or_session
 from backend.app.core.scheduler.policy import get_scheduler
 from backend.app.core.telemetry.registry import get_registry
+from backend.app.core.group_assignment import MODES, AssignmentError, StaleRevision
 from backend.app.core.quota_budget import effective_token_budget
 from backend.app.core.rpm_limits import MAX_RPM, aggregate_rpm, load_rpm_settings
 from backend.app.core.server_answers import (
@@ -50,7 +51,7 @@ from backend.app.db.session import get_async_db, get_async_db_context
 from backend.app.logging_config import get_logger
 from backend.app.security.api_keys import generate_api_key
 from backend.app.security.password_hash import hash_password
-from backend.app.services import server_key_check
+from backend.app.services import group_assignment, server_key_check
 from backend.app.settings import get_settings
 
 logger = get_logger(__name__)
@@ -1368,6 +1369,15 @@ async def get_audit_detail(
     }
 
 
+def _group_origin(user: User) -> dict:
+    """Who chose the person's group. group_set_by: admin, rule, job_title, default, or null (not recorded)."""
+    return {
+        "group_set_by": user.group_set_by,
+        "group_set_at": user.group_set_at.isoformat() if user.group_set_at else None,
+        "pinned_group_id": user.pinned_group_id,
+    }
+
+
 # User Management
 @router.get("/users")
 async def list_users(
@@ -1395,6 +1405,7 @@ async def list_users(
                 "role": u.role.value,
                 "group_id": u.group_id,
                 "group_name": u.group.display_name if u.group else None,
+                **_group_origin(u),
                 "is_active": u.is_active,
                 "created_at": u.created_at.isoformat(),
                 "last_login_at": u.last_login_at.isoformat() if u.last_login_at else None,
@@ -1597,6 +1608,8 @@ async def create_user(
     # Created in MindRouter by an administrator: a MindRouter account, not one
     # that exists only through an app (bulk-email audiences, migration 088).
     user.last_direct_login_at = datetime.now(timezone.utc)
+    # The administrator named the group, which counts if the person later signs in with Entra.
+    group_assignment.choose(user, group.id)
 
     await crud.create_quota(db, user_id=user.id)
 
@@ -1956,6 +1969,9 @@ async def get_user_detail(
             "role": user.role.value,
             "group_id": user.group_id,
             "group_name": user.group.display_name if user.group else None,
+            **_group_origin(user),
+            "entra_rules_fitting": user.directory_matches,
+            "entra_checked_at": user.directory_checked_at.isoformat() if user.directory_checked_at else None,
             "college": user.college,
             "department": user.department,
             "intended_use": user.intended_use,
@@ -1998,7 +2014,15 @@ async def get_user_detail(
 
 class UpdateUserRequest(BaseModel):
     """Request to update a user's profile."""
-    group_id: Optional[int] = None
+    group_id: Optional[int] = Field(
+        None, description="Choose the group. The choice wins over Entra rules, unless only Entra decides (then 409)"
+    )
+    pinned_group_id: Optional[int] = Field(
+        None, description="Only null: forget the chosen group, so that the rules decide at the next sign-in"
+    )
+    group_set_at: Optional[datetime] = Field(
+        None, description="As read. With a group_id, 409 when the group was decided anew since then"
+    )
     full_name: Optional[str] = None
     college: Optional[str] = None
     department: Optional[str] = None
@@ -2028,9 +2052,34 @@ async def update_user(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No fields to update",
         )
+    await group_assignment.lock(db, user)
+
+    # null counts too: nobody has a time yet right after the upgrade.
+    as_read = "group_set_at" in updates
+    read_at = updates.pop("group_set_at", None)
+    if (
+        as_read and updates.get("group_id") is not None
+        and (
+            updates["group_id"] != user.group_id
+            or updates.get("pinned_group_id", user.pinned_group_id) != user.pinned_group_id
+        )
+        and group_assignment.changed_since(user, read_at)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This person's group changed since you read it. Read the person again, or leave out group_set_at.",
+        )
+
+    # Somebody who reads a person, changes a name and sends everything back
+    # chooses nothing. group_id alone is a choice, also of the present group.
+    sent_back = False
+    if updates.get("group_id") is not None and "pinned_group_id" in updates:
+        if updates["pinned_group_id"] == user.pinned_group_id:
+            del updates["pinned_group_id"]
+            sent_back = updates["group_id"] == user.group_id
 
     # Validate group if changing
-    if "group_id" in updates and updates["group_id"] is not None:
+    if "group_id" in updates and updates["group_id"] is not None and not sent_back:
         group = await crud.get_group_by_id(db, updates["group_id"])
         if not group:
             raise HTTPException(
@@ -2038,8 +2087,30 @@ async def update_user(
                 detail=f"Group with id {updates['group_id']} not found",
             )
 
-    before_value = {"group_id": user.group_id} if "group_id" in updates else None
-    updated = await crud.update_user(db, user_id, **updates)
+        problem = group_assignment.manual_choice_problem(await group_assignment.load(db), user, group)
+        if problem:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=problem)
+
+    # null gives the decision back; choosing a group is what group_id is for.
+    release = "pinned_group_id" in updates
+    if release and (updates["pinned_group_id"] is not None or updates.get("group_id") is not None):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="pinned_group_id can only be set to null. Send group_id to choose a group for this person.",
+        )
+
+    before_value = (
+        {"group_id": user.group_id, "pinned_group_id": user.pinned_group_id}
+        if release or "group_id" in updates else None
+    )
+    if release:
+        try:
+            await group_assignment.release(db, user)
+        except AssignmentError as e:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    await crud.update_user(
+        db, user_id, pin_group=not sent_back, **{k: v for k, v in updates.items() if k != "pinned_group_id"}
+    )
 
     await crud.log_admin_action(
         db,
@@ -2100,6 +2171,7 @@ async def list_groups(
 ):
     """List all groups with user counts."""
     groups_with_counts = await crud.get_all_groups_with_counts(db)
+    assignment = await group_assignment.load(db)
     return {
         # What a group whose rpm_limit is null gets.
         "default_rpm_limit": (await load_rpm_settings(db)).default,
@@ -2115,10 +2187,96 @@ async def list_groups(
                 "is_admin": g.is_admin,
                 "is_auditor": g.is_auditor,
                 "user_count": count,
+                "entra_rule_count": len(assignment.rules_for(g.name)),
             }
             for g, count in groups_with_counts
         ],
     }
+
+
+# Who decides a person's group: MindRouter, Entra rules, or both
+class GroupRuleBody(BaseModel):
+    """One rule: people in this Entra group, or with this app role, get that MindRouter group."""
+    kind: str = Field(..., description="'group' (an Entra group) or 'role' (an app role of MindRouter's app registration)")
+    value: str = Field(..., description="The Entra group's object ID, or the app role's value")
+    group: str = Field(..., description="Slug of the MindRouter group; not an administrator or auditor group")
+    label: Optional[str] = Field(None, description="A note for administrators, such as the Entra group's name")
+
+
+class GroupAssignmentBody(BaseModel):
+    """What is left out stays as it is. `rules` replaces the whole list, in order: the first rule that fits decides."""
+    decided_by: Optional[str] = Field(None, description="'mindrouter', 'both' or 'entra'")
+    trial: Optional[bool] = Field(None, description="While MindRouter decides: ask Entra at each sign-in, but move nobody")
+    rules: Optional[List[GroupRuleBody]] = None
+    revision: Optional[int] = Field(None, description="As last read. Refused with 409 if somebody saved a change since")
+
+
+async def _group_assignment_answer(db: AsyncSession, assignment) -> dict:
+    people = await group_assignment.people_per_rule(db)
+    return {
+        **assignment.as_dict(),
+        "rules": [{**r.as_dict(), "people": people.get(r.key, 0)} for r in assignment.rules],
+        "entra_available": group_assignment.current_entra_problem() is None,
+        "entra_problem": group_assignment.current_entra_problem(),
+        "last_lookup_failure": await group_assignment.lookup_status(db) if assignment.asks_entra else None,
+    }
+
+
+@router.get("/group-assignment")
+async def get_group_assignment(
+    admin: User = Depends(require_admin_read()),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Who decides a person's group, and the rules. `people` counts who fitted a rule when Entra was last asked."""
+    return await _group_assignment_answer(db, await group_assignment.load(db))
+
+
+@router.put("/group-assignment")
+async def put_group_assignment(
+    http_request: Request,
+    request: GroupAssignmentBody,
+    admin: User = Depends(require_admin()),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Change who decides, the rules, or both. Nobody moves before their next sign-in."""
+    new = {k: v for k, v in request.model_dump(exclude_unset=True).items() if v is not None}
+    if not new.keys() - {"revision"}:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No fields to update")
+    try:
+        assignment = await group_assignment.save(db, new, actor_id=admin.id, ip_address=_get_client_ip(http_request))
+        await db.commit()
+    except StaleRevision as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except AssignmentError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    return await _group_assignment_answer(db, assignment)
+
+
+@router.get("/group-assignment/preview")
+async def preview_group_assignment(
+    decided_by: Optional[str] = Query(None, description="Also list who would move under this choice"),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=1000),
+    admin: User = Depends(require_admin_read()),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """What each choice would do with the present rules, from what Entra answered at each person's last sign-in."""
+    if decided_by is not None and decided_by not in MODES:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="decided_by must be 'mindrouter', 'both' or 'entra'")
+    rows = await group_assignment.preview(db, await group_assignment.load(db))
+    answer: dict = {"choices": {mode: group_assignment.preview_counts(r) for mode, r in rows.items()}}
+    if decided_by is not None:
+        moving = [r for r in rows[decided_by] if r.moves]
+        answer["moves"] = {
+            "decided_by": decided_by, "total": len(moving), "skip": skip, "limit": limit,
+            "users": [
+                {"id": r.user.id, "username": r.user.username, "group_now": r.now.name if r.now else None,
+                 # By the job title, which MindRouter does not store.
+                 "group_then": None if r.reason == "own_rule" else r.then.name, "reason": r.reason}
+                for r in moving[skip:skip + limit]
+            ],
+        }
+    return answer
 
 
 @router.post("/groups")
@@ -2187,7 +2345,10 @@ async def update_group(
 
     previous = await crud.get_group_by_id(db, group_id)
     before = {name: getattr(previous, name) for name in updates} if previous else None
-    group = await crud.update_group(db, group_id, **updates)
+    try:
+        group = await crud.update_group(db, group_id, **updates)
+    except AssignmentError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     if not group:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -2219,8 +2380,11 @@ async def delete_group(
     admin: User = Depends(require_admin()),
     db: AsyncSession = Depends(get_async_db),
 ):
-    """Delete a group (fails if users are assigned)."""
-    deleted = await crud.delete_group(db, group_id)
+    """Delete a group (fails if users are assigned or Entra rules point to it)."""
+    try:
+        deleted = await crud.delete_group(db, group_id)
+    except AssignmentError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

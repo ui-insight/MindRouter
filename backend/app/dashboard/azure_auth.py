@@ -14,6 +14,9 @@
 
 """Azure AD OAuth2 SSO authentication for MindRouter."""
 
+import asyncio
+import base64
+import json
 import logging
 import secrets
 from datetime import datetime, timezone
@@ -28,9 +31,19 @@ from fastapi.responses import RedirectResponse
 from itsdangerous import URLSafeTimedSerializer
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.core.group_assignment import (
+    ENTRA,
+    KIND_GROUP,
+    KIND_ROLE,
+    SET_BY_DEFAULT,
+    SET_BY_JOB_TITLE,
+    Assignment,
+    Decision,
+)
 from backend.app.db import crud
 from backend.app.db.models import UserRole
 from backend.app.db.session import get_async_db
+from backend.app.services import group_assignment
 from backend.app.settings import get_settings
 
 azure_router = APIRouter(tags=["azure-auth"])
@@ -42,6 +55,121 @@ GRAPH_ME_URL = "https://graph.microsoft.com/v1.0/me"
 
 # Scopes for Azure AD
 AZURE_SCOPES = "openid profile email User.Read"
+
+
+# Which of these groups is the signed-in person a member of, nested groups
+# included? The delegated permission User.Read, which the sign-in has anyway, is
+# enough, and only the groups that have a rule are asked about.
+GRAPH_MEMBER_URL = "https://graph.microsoft.com/v1.0/me/checkMemberGroups"
+GROUP_LOOKUP_SECONDS = 5  # for everything together; a sign-in does not wait longer
+
+
+class _LookupFailed(Exception):
+    """Entra's answer about groups is unknown; the text is for administrators."""
+
+
+def _roles_from_id_token(id_token: Optional[str]) -> Optional[list[str]]:
+    """The Entra app roles of the person who signs in: the `roles` claim.
+
+    An empty list means "has no role"; None means the token is missing or
+    unreadable, which must not be taken for the same thing.
+
+    The signature is not checked, because the token comes straight from the
+    token endpoint over TLS in answer to MindRouter's own authenticated
+    request, as in sso/oidc.py's _decode_id_token_claims. That does not hold
+    for tokens a registered app forwards: security/entra_tokens.py verifies
+    those and refuses any with a `roles` claim. Do not relax it because of this.
+    """
+    try:
+        payload = id_token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        roles = claims.get("roles", [])
+    except Exception:
+        return None
+    if isinstance(roles, str):
+        roles = [roles]
+    if not isinstance(roles, list):
+        return None
+    return [r for r in roles if isinstance(r, str)]
+
+
+async def _member_groups(client: httpx.AsyncClient, access_token: str, ids: list[str]) -> tuple[set[str], list[str]]:
+    """Which of ``ids`` the person belongs to, and which ids Entra refuses.
+
+    One id Entra does not accept can make it refuse the whole question, which
+    would stop every rule. So after a 400 or 404 each id is asked about alone.
+    """
+    async def ask(some: list[str]) -> Optional[set[str]]:
+        response = await client.post(
+            GRAPH_MEMBER_URL, json={"groupIds": some}, headers={"Authorization": f"Bearer {access_token}"}
+        )
+        if response.status_code in (400, 404):
+            return None
+        if response.status_code in (401, 403):
+            raise _LookupFailed(
+                f"Entra refused the question (HTTP {response.status_code}). An Entra administrator must allow "
+                "the permission User.Read for MindRouter."
+            )
+        if response.status_code != 200:
+            raise _LookupFailed(f"Entra answered with HTTP {response.status_code}.")
+        try:
+            return {str(v).lower() for v in response.json()["value"]}
+        except (ValueError, KeyError, TypeError):
+            raise _LookupFailed("Entra's answer could not be read.") from None
+
+    answer = await ask(ids)
+    if answer is not None:
+        return answer, []
+    answers = await asyncio.gather(*(ask([i]) for i in ids)) if len(ids) > 1 else [None]
+    refused = [i for i, a in zip(ids, answers) if a is None]
+    if len(refused) == len(ids):
+        raise _LookupFailed("Entra accepted none of the group IDs in the rules. Check them.")
+    return set().union(*(a for a in answers if a)), refused
+
+
+async def _fitting_rules(
+    client: httpx.AsyncClient, access_token: str, id_token: Optional[str], assignment: Assignment
+) -> tuple[Optional[set[str]], list[str], Optional[str]]:
+    """Keys of the rules that fit the person who signs in, keys of the rules
+    whose group id Entra refuses, and what went wrong.
+
+    The fitting keys are None when any other part of the answer is missing:
+    with the first fitting rule deciding, half an answer could pick the wrong
+    group. Never raises: trouble with groups must not keep anybody from
+    signing in.
+    """
+    fitting: set[str] = set()
+    refused: list[str] = []
+    problem = None
+    try:
+        wanted_roles = {r.value: r.key for r in assignment.rules if r.kind == KIND_ROLE}
+        if wanted_roles:
+            roles = _roles_from_id_token(id_token)
+            if roles is None:
+                raise _LookupFailed("The sign-in token from Entra could not be read.")
+            fitting.update(wanted_roles[role] for role in roles if role in wanted_roles)
+        wanted_groups = {r.value: r for r in assignment.rules if r.kind == KIND_GROUP}
+        if wanted_groups:
+            member_of, refused_ids = await asyncio.wait_for(
+                _member_groups(client, access_token, list(wanted_groups)), GROUP_LOOKUP_SECONDS
+            )
+            fitting.update(wanted_groups[i].key for i in member_of if i in wanted_groups)
+            if refused_ids:
+                refused = [wanted_groups[i].key for i in refused_ids]
+                names = ", ".join(wanted_groups[i].label or i for i in refused_ids)
+                problem = (
+                    f"Entra does not accept the group ID of: {names}. Correct or delete the rule. Until then it "
+                    "counts for each person as it did the last time. The other rules work."
+                )
+        return fitting, refused, problem
+    except _LookupFailed as exc:
+        problem = str(exc)
+    except (asyncio.TimeoutError, httpx.TimeoutException):
+        problem = f"Entra did not answer within {GROUP_LOOKUP_SECONDS} seconds."
+    except Exception as exc:
+        problem = f"Entra could not be asked ({type(exc).__name__})."
+    logger.warning("group_lookup_failed provider=azure reason=%s", problem)
+    return None, [], f"{problem} Nobody is moved without an answer."
 
 
 def _get_serializer() -> URLSafeTimedSerializer:
@@ -75,6 +203,13 @@ def _map_group_to_role(group_name: str) -> UserRole:
         "admin": UserRole.ADMIN,
     }
     return mapping.get(group_name, UserRole.STUDENT)
+
+
+def _role_for(decision: Decision, assignment: Assignment, own_group: str) -> UserRole:
+    """The role that goes with a decision. When MindRouter's own rule decided,
+    it follows the job title, even if the job title's group does not exist."""
+    own_rule = decision.set_by in (SET_BY_JOB_TITLE, SET_BY_DEFAULT) and assignment.mode != ENTRA
+    return _map_group_to_role(own_group if own_rule else decision.group.name)
 
 
 @azure_router.get("/login/azure")
@@ -159,6 +294,11 @@ async def azure_callback(
         "scope": AZURE_SCOPES,
     }
 
+    # Read who decides about groups now and give the connection back: the
+    # calls below wait for Microsoft, and inference uses the same pool.
+    assignment = await group_assignment.load(db)
+    await db.commit()
+
     async with httpx.AsyncClient() as client:
         token_response = await client.post(token_url, data=token_data)
         if token_response.status_code != 200:
@@ -186,6 +326,17 @@ async def azure_callback(
 
         profile = graph_response.json()
 
+        # Not asked when the registration is open to other organisations: one
+        # of their administrators could hand out an app role of ours. The
+        # answer is then unknown, which moves nobody.
+        lookup_problem = None
+        ask_entra = assignment.asks_entra and group_assignment.current_entra_problem() is None
+        if ask_entra:
+            profile["directoryMatches"], profile["directoryRefused"], lookup_problem = await _fitting_rules(
+                client, access_token, tokens.get("id_token"), assignment
+            )
+            profile["directoryAsked"] = [r.key for r in assignment.rules]
+
     # Log only the minimal claims the login flow uses — never the full Graph
     # /me object, which carries phone, job title, office location and other
     # PII. INFO-level SSO logs are long-lived, so keep them to identifier +
@@ -209,6 +360,8 @@ async def azure_callback(
         )
 
     await db.commit()
+    if ask_entra:
+        await group_assignment.note_lookup(lookup_problem)
 
     # Set signed session cookie and redirect to dashboard (or agreement)
     from backend.app.dashboard.routes import set_session_cookie, _needs_agreement
@@ -232,7 +385,13 @@ async def find_or_create_azure_user(db: AsyncSession, profile: dict, direct: boo
     - jobTitle: Job title (used to map to group)
     - department: Department name
     - officeLocation: Office/college location
-    
+
+    Three more are added by the callback, when Entra was asked about groups:
+    - directoryMatches: keys of the group rules that fit this person
+      (core/group_assignment.py), or None when Entra's answer is unknown
+    - directoryRefused: keys of the rules whose group id Entra refuses
+    - directoryAsked: keys of all rules there were when Entra was asked
+
     ``direct`` says whether a person is signing in to MindRouter itself (the
     web sign-in, the default) or a registered app is provisioning the account
     on their behalf (``direct=False``). Only a direct sign-in stamps
@@ -271,7 +430,24 @@ async def find_or_create_azure_user(db: AsyncSession, profile: dict, direct: boo
                 return None
             user = candidate
 
+    # Who decides about the group. A registered app creating or refreshing an
+    # account is not the person signing in: Entra is not asked, and a new
+    # account gets its group as if Entra had not answered.
+    assignment = await group_assignment.load(db)
+    matches = profile.get("directoryMatches") if direct and assignment.asks_entra else None
+    asked = profile.get("directoryAsked")
+    if asked is not None and not {r.key for r in assignment.rules} <= set(asked):
+        matches = None  # a rule was added while Entra was being asked
+    own_group = _map_job_title_to_group(job_title)
+    own_group_by = SET_BY_DEFAULT if own_group == get_settings().azure_ad_default_group else SET_BY_JOB_TITLE
+
     if user:
+        # Lock the row and read it again: an administrator may have chosen a
+        # group while Entra was being asked, and that choice must be seen.
+        if direct:
+            await group_assignment.lock(db, user)
+            matches = group_assignment.with_refused(user, matches, profile.get("directoryRefused") or ())
+
         # Update existing user with latest Azure AD info
         if not user.azure_oid:
             user.azure_oid = azure_oid
@@ -282,59 +458,43 @@ async def find_or_create_azure_user(db: AsyncSession, profile: dict, direct: boo
         if college:
             user.college = college
 
-        # Settle the group for accounts provisioned WITHOUT jobTitle — a
-        # registered app provisions from an id_token, which does not carry it,
-        # so those users land in the default group. This sign-in is the first
-        # point where Graph data is available. Groups are otherwise never
-        # re-evaluated, and deliberately so: this runs only for accounts
-        # explicitly marked unclassified, never for anyone else.
+        # The group. Who decides it is set under Admin > Groups, and
+        # core/group_assignment.py holds the rules; nobody is ever moved out
+        # of an administrator or auditor group.
         #
-        # NEVER out of a privileged group. jobTitle maps to exactly four names
-        # and "admin" is not among them, so an administrator who reached
-        # MindRouter through an app first would be demoted here on their first
-        # direct sign-in — silently, since losing admin produces no error, only
-        # 403s later. A deliberate placement outranks an inferred one.
-        current_group = user.group
-        privileged = bool(
-            current_group
-            and (current_group.is_admin or current_group.has_admin_read)
-        )
-        if not getattr(user, "group_classified", True) and job_title and not privileged:
-            mapped_name = _map_job_title_to_group(job_title)
-            mapped = await crud.get_group_by_name(db, mapped_name)
-            if mapped:
-                previous = user.group_id
-                user.group_id = mapped.id
-                user.role = _map_group_to_role(mapped_name)
-                user.group_classified = True
-                logger.info(
-                    "user_group_classified user_id=%s from_group=%s to_group=%s"
-                    " job_title=%s",
-                    user.id, previous, mapped_name, job_title,
-                )
-        elif not getattr(user, "group_classified", True) and privileged:
-            # Settle the flag so this never fires later, and record why.
-            user.group_classified = True
-            logger.info(
-                "user_group_classification_skipped user_id=%s group_id=%s"
-                " reason=%s",
-                user.id, user.group_id, "privileged group set deliberately",
+        # While MindRouter decides (the default), only one kind of account can
+        # move here: one a registered app created. It was made from an
+        # id_token, which carries no jobTitle, so it is marked unclassified,
+        # and this sign-in is the first point where Graph data is available.
+        unclassified = not getattr(user, "group_classified", True)
+        decision = Decision(reason="not_signing_in")
+        if direct:
+            decision = await group_assignment.decide_for(
+                db, assignment, user, matches,
+                own_group=own_group, own_group_by=own_group_by,
+                may_settle=unclassified and bool(job_title),
             )
+        await group_assignment.apply(db, user, decision)
+        if decision.group is not None:
+            user.role = _role_for(decision, assignment, own_group)
+        if unclassified and decision.reason == "privileged":
+            user.group_classified = True  # placed deliberately; apply() settles the others
+        if direct:
+            group_assignment.remember_answer(user, matches)
 
         user.last_login_at = datetime.now(timezone.utc)
         if direct:
             user.last_direct_login_at = user.last_login_at
         await db.flush()
+        if direct:
+            await db.refresh(user, ["group"])  # the one they are in now
         return user
 
     # 3. Create new user via JIT provisioning
-    group_name = _map_job_title_to_group(job_title)
-    group = await crud.get_group_by_name(db, group_name)
-
-    # Fallback to "other" group if mapped group doesn't exist
-    if not group:
-        settings = get_settings()
-        group = await crud.get_group_by_name(db, settings.azure_ad_default_group)
+    decision = await group_assignment.decide_for(
+        db, assignment, None, matches, own_group=own_group, own_group_by=own_group_by
+    )
+    group = decision.group
     if group is None:
         # users.group_id is NOT NULL (migration 009): provisioning without
         # a group would raise IntegrityError and surface as a bare 500 at
@@ -348,7 +508,7 @@ async def find_or_create_azure_user(db: AsyncSession, profile: dict, direct: boo
         )
         return None
 
-    role = _map_group_to_role(group_name)
+    role = _role_for(decision, assignment, own_group)
 
     # Use email prefix as username
     username = email.split("@")[0]
@@ -369,9 +529,11 @@ async def find_or_create_azure_user(db: AsyncSession, profile: dict, direct: boo
         department=department,
     )
     user.azure_oid = azure_oid
+    group_assignment.mark(user, group.id, decision.set_by)
     user.last_login_at = datetime.now(timezone.utc)
     if direct:
         user.last_direct_login_at = user.last_login_at
+        group_assignment.remember_answer(user, matches)
     await db.flush()
 
     await crud.create_quota(db=db, user_id=user.id)

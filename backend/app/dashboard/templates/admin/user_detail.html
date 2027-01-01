@@ -64,6 +64,28 @@
                                     {% else %}
                                     <span class="badge bg-secondary">None</span>
                                     {% endif %}
+                                    {% if group_rules_exist and detail_user.azure_oid %}
+                                    <small class="text-muted d-block">
+                                        {% if detail_user.group_set_by == 'admin' %}Chosen by an administrator
+                                        {% elif detail_user.group_set_by == 'rule' %}Set by an Entra rule
+                                        {% elif detail_user.group_set_by == 'job_title' %}Set from the job title
+                                        {% elif detail_user.group_set_by == 'default' %}Default group, or kept from before
+                                        {% else %}Not recorded who chose it{% endif -%}
+                                        {% if detail_user.group_set_at %} on {{ detail_user.group_set_at|localtime }}{% endif %}.
+                                        {% if detail_user.directory_checked_at %}
+                                        Entra was last asked on {{ detail_user.directory_checked_at|localtime }};
+                                        {% if fitting_rules %}fitting rules, in order:
+                                        {% for r in fitting_rules %}{{ r.label or r.value }} &rarr; {{ group_names.get(r.group, r.group) }}{% if not loop.last %}, {% endif %}{% endfor %}.{% if rules_count %} The first one counts.{% endif %}
+                                        {% else %}no rule fits.{% endif %}
+                                        {% else %}Entra has not been asked about this person yet.{% endif %}
+                                    </small>
+                                    {% endif %}
+                                    {% if group_choice_returns %}
+                                    <small class="text-muted d-block">
+                                        An administrator chose {{ group_choice.display_name }} earlier.
+                                        {% if group_mode == 'entra' %}That does not count while only Entra rules decide.{% elif group_waits %}Nobody is moved while Entra cannot be asked.{% else %}It comes back at the next sign-in.{% endif %}
+                                    </small>
+                                    {% endif %}
                                 </dd>
                                 <dt class="col-sm-4">Account Type</dt>
                                 <dd class="col-sm-8">
@@ -100,11 +122,23 @@
                                 <form method="POST" action="/admin/users/{{ detail_user.id }}/edit">
                                     <div class="mb-3">
                                         <label for="group_id" class="form-label">Group</label>
-                                        <select class="form-select" id="group_id" name="group_id">
+                                        <input type="hidden" name="group_was" value="{{ group_shown }}">
+                                        <select class="form-select" id="group_id" name="group_id" {% if group_mode != 'mindrouter' %}aria-describedby="group_id_help"{% endif %}>
+                                            {% for value, text in group_extra %}
+                                            <option value="{{ value }}" {% if group_shown == value %}selected{% endif %}>{{ text }}</option>
+                                            {% endfor %}
                                             {% for g in groups %}
-                                            <option value="{{ g.id }}" {% if detail_user.group_id == g.id %}selected{% endif %}>{{ g.display_name }}</option>
+                                            {% if group_mode != 'entra' or g.has_admin_read %}
+                                            <option value="{{ g.id }}" {% if group_shown == g.id|string %}selected{% endif %}>{{ 'Always: ' if group_mode == 'both' }}{{ g.display_name }}</option>
+                                            {% endif %}
                                             {% endfor %}
                                         </select>
+                                        {% if group_mode != 'mindrouter' %}
+                                        <div class="form-text" id="group_id_help">
+                                            {% if group_mode == 'both' %}A group chosen here stays: <a href="/admin/group-rules">the rules</a> will not move this person.
+                                            {% else %}Entra decides this person's group. Here you can only make someone an administrator or auditor. For another group, change the person's groups in Entra, or <a href="/admin/group-rules">the rules</a>.{% endif %}
+                                        </div>
+                                        {% endif %}
                                     </div>
                                     <div class="mb-3">
                                         <label for="full_name" class="form-label">Full Name</label>

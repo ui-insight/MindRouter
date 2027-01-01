@@ -24,7 +24,7 @@ import time
 import zoneinfo
 from urllib.parse import quote_plus
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
@@ -40,6 +40,7 @@ from backend.app.core.telemetry.registry import get_registry
 from backend.app.dashboard import guide
 from backend.app.dashboard.azure_auth import azure_router
 from backend.app.dashboard.sso import enabled_providers, sso_router
+from backend.app.core.group_assignment import AssignmentError, choice_returns
 from backend.app.core.quota_budget import (
     budget_source,
     effective_token_budget,
@@ -60,7 +61,7 @@ from backend.app.db.models import (
     ENGINE_LABELS, ApiKeyStatus, BackendEngine, QuotaRequestStatus, ServiceKeyRequestStatus, UserRole,
 )
 from backend.app.db.session import get_async_db, get_async_db_context
-from backend.app.services import server_key_check
+from backend.app.services import group_assignment, server_key_check
 from backend.app.services.inference import InferenceService
 from backend.app.logging_config import get_logger
 from backend.app.security import generate_api_key, hash_password, verify_password
@@ -3985,6 +3986,7 @@ async def admin_groups(
         return RedirectResponse(url="/dashboard", status_code=302)
 
     groups_with_counts = await crud.get_all_groups_with_counts(db)
+    assignment = await group_assignment.load(db)
 
     masq = await _admin_masquerade_context(request, user, db)
     return templates.TemplateResponse(
@@ -3994,6 +3996,10 @@ async def admin_groups(
             "user": user,
             **masq,
             "groups": groups_with_counts,
+            "assignment": assignment,
+            "rule_counts": {g.name: len(assignment.rules_for(g.name)) for g, _ in groups_with_counts},
+            "default_group_name": getattr(
+                group_assignment.default_group({g.name: g for g, _ in groups_with_counts}), "name", None),
             "default_rpm": (await load_rpm_settings(db)).default,
             "success": success,
             "error": error,
@@ -4145,6 +4151,8 @@ async def edit_group(
         )
         await db.commit()
         return RedirectResponse(url="/admin/groups?success=updated", status_code=302)
+    except AssignmentError as e:
+        return RedirectResponse(url="/admin/groups?error=" + quote_plus(str(e)), status_code=302)
     except Exception as e:
         error_msg = str(e).replace(" ", "+")
         return RedirectResponse(url=f"/admin/groups?error={error_msg}", status_code=302)
@@ -4165,7 +4173,10 @@ async def delete_group(
     if not user or (not user.group or not user.group.is_admin):
         return RedirectResponse(url="/dashboard", status_code=302)
 
-    deleted = await crud.delete_group(db, group_id)
+    try:
+        deleted = await crud.delete_group(db, group_id)
+    except AssignmentError as e:
+        return RedirectResponse(url="/admin/groups?error=" + quote_plus(str(e)), status_code=302)
     if deleted:
         await crud.log_admin_action(
             db, user_id=user_id, action="group.delete",
@@ -4375,6 +4386,8 @@ async def admin_user_detail(
     rpm_settings = await load_rpm_settings(db)
     effective_rpm, rpm_source = aggregate_rpm(stats["user"], stats.get("quota"), rpm_settings)
     inherited_rpm, _ = aggregate_rpm(stats["user"], None, rpm_settings)
+    person = stats["user"]
+    assignment = await group_assignment.load(db)
 
     masq = await _admin_masquerade_context(request, admin_user, db)
     return templates.TemplateResponse(
@@ -4384,6 +4397,10 @@ async def admin_user_detail(
             "user": admin_user,
             **masq,
             "detail_user": stats["user"],
+            **_group_field(person, groups, assignment),
+            "group_names": {g.name: g.display_name for g in groups},
+            "group_rules_exist": bool(assignment.rules),
+            "fitting_rules": [r for r in assignment.rules if r.key in (person.directory_matches or ())],
             "stats": stats,
             # The budget the user actually gets (override, else group) and
             # where it comes from — the card used to read the group budget
@@ -4403,11 +4420,81 @@ async def admin_user_detail(
     )
 
 
+def _group_field(person, groups, assignment) -> dict:
+    """What the group field of the user page offers and shows.
+
+    Besides the groups there can be "rules" (the rules decide), "forget" (the
+    same, and an earlier choice is dropped) and "waiting" (an earlier choice
+    comes back at the next sign-in).
+    """
+    mode = group_assignment.mode_for(assignment, person)
+    privileged = bool(person.group and person.group.has_admin_read)
+    chosen = next((g for g in groups if g.id == person.pinned_group_id and not g.has_admin_read), None)
+    returns = bool(person.group) and choice_returns(person.group, chosen, person.group_set_by)
+    now = person.group.display_name if person.group else "none"
+    # Entra should be asked and cannot be: then a sign-in moves nobody.
+    waits = assignment.mode != "mindrouter" and group_assignment.current_entra_problem() is not None
+    extra = []
+    if mode == "entra":
+        extra.append(("rules", f"Entra decides (now: {now})"))
+        if chosen and not privileged:
+            extra.append(("forget", f"Entra decides; forget the earlier choice of {chosen.display_name}"))
+    else:
+        if returns:
+            extra.append(("waiting", f"{now} (chosen earlier: {chosen.display_name})" if waits
+                          else f"{now} now, {chosen.display_name} from the next sign-in"))
+        if mode == "both":
+            extra.append(("rules", f"Let the rules decide (now: {now})"))
+        elif assignment.rules and person.azure_oid and chosen and not privileged:
+            extra.append(("rules", "No fixed choice: the Entra rules may decide once they are in use"))
+    if privileged or mode == "mindrouter":
+        shown = "waiting" if returns else str(person.group_id)
+    elif mode == "entra":
+        shown = "rules"
+    else:
+        shown = "waiting" if returns else str(person.group_id) if chosen else "rules"
+    return {
+        "group_mode": mode, "group_extra": extra, "group_shown": shown,
+        "group_choice": chosen, "group_choice_returns": returns, "group_waits": waits,
+        # Do the rules decide about this person at the next sign-in?
+        "rules_count": not privileged and (mode == "entra" or (mode == "both" and chosen is None)),
+    }
+
+
+async def _apply_group_choice(db: AsyncSession, target, sent: str, shown: Optional[str]) -> tuple[Optional[int], bool]:
+    """What the group field of the user page means: a group's id, or a word
+    from :func:`_group_field`.
+
+    Returns the group id to save (None = leave the group alone) and whether it
+    is an administrator's choice. The form always sends the field, so only a
+    difference from what the page showed is a choice; saving a name is none.
+    Checks before it changes anything, since a redirect after an error still
+    commits what was changed.
+    """
+    assignment = await group_assignment.load(db)
+    if sent == (shown or str(target.group_id)):
+        # While MindRouter decides, saving the page settles an account an app
+        # created: the job title no longer changes the group.
+        settles = group_assignment.mode_for(assignment, target) == "mindrouter"
+        return (target.group_id if settles else None), False
+    if sent in ("rules", "forget"):
+        await group_assignment.release(db, target)
+        return None, False
+    group = await crud.get_group_by_id(db, int(sent)) if sent.isdigit() else None
+    if group is None:
+        raise ValueError("Selected group not found")
+    problem = group_assignment.manual_choice_problem(assignment, target, group)
+    if problem:
+        raise AssignmentError(problem)
+    return group.id, True
+
+
 @dashboard_router.post("/admin/users/{user_id}/edit")
 async def edit_user(
     request: Request,
     user_id: int,
-    group_id: int = Form(...),
+    group_id: str = Form(...),
+    group_was: Annotated[Optional[str], Form()] = None,
     full_name: Optional[str] = Form(None),
     college: Optional[str] = Form(None),
     department: Optional[str] = Form(None),
@@ -4417,7 +4504,11 @@ async def edit_user(
     token_budget_override: Optional[str] = Form(None),
     db: AsyncSession = Depends(get_async_db),
 ):
-    """Edit user profile and quota."""
+    """Edit user profile and quota.
+
+    ``group_was`` is the group field as the page showed it; see
+    :func:`_apply_group_choice`.
+    """
     session_user_id = get_session_user_id(request)
     if not session_user_id:
         return RedirectResponse(url="/login", status_code=302)
@@ -4430,13 +4521,20 @@ async def edit_user(
         # Blank inherits the group's limit, whichever group that is. Parsed
         # before anything is changed: a redirect still commits what was.
         rpm_override = parse_rpm_field(rpm_limit_override)
+        token_override = parse_budget_override(token_budget_override)
+        weight = int(weight_override) if weight_override and weight_override.strip() else None
         target = await crud.get_user_by_id(db, user_id)
-        previous_group_id = target.group_id if target else None
+        if not target:
+            return RedirectResponse(url="/admin/users?error=User+not+found", status_code=302)
+        await group_assignment.lock(db, target)
+        previous_group_id = target.group_id
+        new_group_id, chosen = await _apply_group_choice(db, target, str(group_id), group_was)
 
         # Update user fields
         await crud.update_user(
             db, user_id,
-            group_id=group_id,
+            group_id=new_group_id,
+            pin_group=chosen,
             full_name=full_name if full_name else None,
             college=college if college else None,
             department=department if department else None,
@@ -4449,11 +4547,11 @@ async def edit_user(
         previous_rpm = quota.rpm_limit_override if quota else None
         if quota:
             quota.rpm_limit_override = rpm_override
-            quota.weight_override = int(weight_override) if weight_override and weight_override.strip() else None
+            quota.weight_override = weight
             # Blank inherits the group budget (NULL), 0 is unlimited, else the
             # budget in tokens. Validated loudly: a bad value redirects with
             # the message rather than saving something else.
-            quota.token_budget_override = parse_budget_override(token_budget_override)
+            quota.token_budget_override = token_override
             await db.flush()
 
         await crud.log_admin_action(
@@ -4465,7 +4563,7 @@ async def edit_user(
                 "token_budget_override": previous_override,
             },
             after_value={
-                "group_id": group_id, "full_name": full_name,
+                "group_id": target.group_id, "group_set_by": target.group_set_by, "full_name": full_name,
                 "rpm_limit_override": quota.rpm_limit_override if quota else None,
                 "token_budget_override": quota.token_budget_override if quota else None,
             },
@@ -4473,6 +4571,8 @@ async def edit_user(
         )
         await db.commit()
         return RedirectResponse(url=f"/admin/users/{user_id}?success=updated", status_code=302)
+    except AssignmentError as e:
+        return RedirectResponse(url=f"/admin/users/{user_id}?error=" + quote_plus(str(e)), status_code=302)
     except Exception as e:
         error_msg = str(e).replace(" ", "+")
         return RedirectResponse(url=f"/admin/users/{user_id}?error={error_msg}", status_code=302)
@@ -4535,6 +4635,9 @@ async def create_local_user(
         # Created in MindRouter by an administrator: a MindRouter account, not
         # one that exists only through an app (bulk-email audiences, migration 088).
         new_user.last_direct_login_at = datetime.now(timezone.utc)
+        # The administrator named the group, which counts if the person later
+        # signs in with Entra.
+        group_assignment.choose(new_user, group.id)
         await crud.create_quota(db, user_id=new_user.id)
         await crud.log_admin_action(
             db, user_id=session_user_id, action="user.create",
