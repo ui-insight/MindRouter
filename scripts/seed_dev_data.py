@@ -29,6 +29,7 @@ from backend.app.db import crud
 from backend.app.db.models import UserRole
 from backend.app.security import hash_password, generate_api_key
 from backend.app.security.api_keys import API_KEY_PREFIX, hash_api_key
+from backend.app.services import group_assignment
 from backend.app.settings import get_settings
 
 
@@ -125,6 +126,7 @@ async def seed_users():
                     full_name=user_data["full_name"],
                     group_id=group.id,
                 )
+                group_assignment.choose(user, group.id)
                 print(f"Created user: {user.username} (group: {group.display_name})")
                 await crud.create_quota(db=db, user_id=user.id)
                 print(f"  Created quota: {group.token_budget} tokens")

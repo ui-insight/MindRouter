@@ -102,6 +102,7 @@ async def create_first_admin(
     from backend.app.db import crud
     from backend.app.db.models import UserRole
     from backend.app.security import generate_api_key, hash_password
+    from backend.app.services import group_assignment
 
     admins = await _count_admins(db)
     if admins:
@@ -129,6 +130,7 @@ async def create_first_admin(
     )
     # A MindRouter account, not one that exists only through an app (migration 088).
     user.last_direct_login_at = datetime.now(UTC)
+    group_assignment.choose(user, group.id)
     await crud.create_quota(db, user_id=user.id)
 
     full_key, key_hash, key_prefix, key_sha256 = generate_api_key()

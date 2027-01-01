@@ -89,21 +89,106 @@ matched case-insensitively — contains "student" → group `students`, contains
 (or no title) → `AZURE_AD_DEFAULT_GROUP` (default `other`). The group name also
 maps to the user's role (`students`→STUDENT, `faculty`→FACULTY, `staff`→STAFF,
 `admin`→ADMIN). Graph `department` and `officeLocation` populate the user's
-department/college fields.
+department/college fields. Rules for Entra groups, if you switch them on, go
+before the job title.
 
-**Group mapping via application roles** (Azure-only, optional): set
-`AZURE_AD_APP_ROLE_GROUP_MAP` to `"role1=group1;role2=group2"` (pairs separated
-by `;`, role and group by `=`; both sides trimmed and lowercased). When
-MindRouter's own app registration defines **App Roles** and the user is
-assigned one, Entra emits a `roles` claim on the id_token; MindRouter matches
-it against the configured keys — **exactly**, case-insensitively, first match
-wins — and the mapped group beats `jobTitle`. When the variable is unset, or no
-role matches, classification falls back to the `jobTitle` rules above and then
-the default group, so this is strictly additive. Role names are arbitrary
-strings the operator defines in Entra, unlike `jobTitle` text, so exact
-matching (not substring guessing) is the safe default. The same precedence
-applies when reclassifying an unclassified account (e.g. one provisioned by a
-registered app) on the user's first direct sign-in.
+### Entra groups and MindRouter groups
+
+MindRouter's own groups always hold the limits and rights: token budget, RPM
+limit, priority, administrator. What you can choose is who decides which person
+is in which of them. That is set under **Admin → Groups → Change**, or with the
+admin API, and takes effect without a restart. Nothing in Entra and nothing in
+the `.env` file changes it.
+
+| Who decides | What happens |
+|---|---|
+| **MindRouter** (the default) | Entra groups are not used, and Entra is not asked about them. A new person gets a group from the job title, or the default group. After that only an administrator changes it. |
+| **Entra rules, with exceptions** | People who fit a rule get its group each time they sign in. A group chosen by an administrator stays. If no rule fits, MindRouter decides as above. |
+| **Entra rules only** | Everyone who signs in with Entra gets the group of the first fitting rule, or the default group. Administrators cannot make exceptions, except for administrators and auditors. |
+
+You can switch back at any time. A group an administrator chose for a person is
+remembered while only Entra rules decide, and comes back at the next sign-in
+after you switch back. Otherwise everybody keeps the group they have.
+
+**A rule** says: people in this Entra group, or with this app role, get that
+MindRouter group. The first rule in the list that fits decides, so put the group
+with the highest limits at the top.
+
+- **Entra group:** enter its *Object ID* from the group's overview in the Entra
+  admin center, not its name. Members of nested groups count. No new permission
+  is needed: `User.Read`, from the setup above, lets MindRouter ask whether the
+  person who is signing in is in a given group. Do not add `Group.Read.All`. At
+  most 20 rules can name a group.
+- **App role:** create the role in MindRouter's app registration (*App roles*),
+  assign people to it under *Enterprise applications → your app → Users and
+  groups*, and enter the role's *Value*. Assigning a whole group to a role needs
+  Entra ID P1 or P2, and nested groups do not count.
+
+Administrator and auditor rights are never given or taken away by a rule. A rule
+cannot point to such a group, a group with rules cannot get these rights, and
+nobody is moved out of one.
+
+> **Use only Entra groups whose members are controlled by administrators.**
+> Whoever can join the group, or owns it, can give out the limits of the
+> MindRouter group. Self-service groups and groups that anyone may join are not
+> suitable.
+
+**Switching over without surprises:**
+
+1. Add the rules. They do nothing yet.
+2. Switch on **Try the rules**. Entra is now asked at each sign-in and the
+   answer is noted, but nobody is moved.
+3. After some days, look at **What each choice would do**. It counts who would
+   stay and who would move under each choice, and lists the people who would.
+   "Not known yet" are people who have not signed in since the newest rule.
+   "Nobody yet" next to a rule usually means a wrong ID.
+4. Choose who decides. Nobody moves before their next sign-in.
+
+**When does a change in Entra arrive?** At the person's next sign-in to the
+MindRouter website; a session lasts up to 7 days. Until then the person keeps the
+present group, and API keys keep working with its limits. Someone who only uses
+API keys or a [registered application](registered-apps.md) is not asked about. To
+take access away at once, deactivate the account under **Admin → Users**.
+
+**When Entra does not answer** within 5 seconds, or only in part, the person is
+signed in as usual and keeps the present group; a new person gets the group
+MindRouter would give, or the default group under *Entra rules only*. The page
+then shows how many sign-ins were affected and why.
+
+Each move is in the admin audit log (`user.group_at_sign_in`) with the rule that
+decided it, and each change of the setting too (`group_assignment.update`).
+MindRouter stores only which of its rules fit a person. It does not read or store
+a person's other Entra groups.
+
+The rules need a registration for one organization: `AZURE_AD_TENANT_ID` must be
+your tenant, not `common`, `organizations` or `consumers`. They apply only to
+people who sign in with Entra, not to local accounts or other providers.
+
+**Admin API:**
+
+```bash
+# The setting, its rules, and how many people fitted each
+curl https://<your-mindrouter-host>/api/admin/group-assignment -H "Authorization: Bearer $ADMIN_KEY"
+
+# Add rules and try them. "rules" replaces the whole list.
+curl -X PUT https://<your-mindrouter-host>/api/admin/group-assignment \
+  -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
+  -d '{"trial": true, "rules": [
+        {"kind": "group", "value": "1a2b3c4d-0000-0000-0000-000000000000", "group": "faculty", "label": "AI Faculty"},
+        {"kind": "role", "value": "ai.staff", "group": "staff"}]}'
+
+# What would each choice do, and who would move?
+curl "https://<your-mindrouter-host>/api/admin/group-assignment/preview?decided_by=both" -H "Authorization: Bearer $ADMIN_KEY"
+
+# Switch: "mindrouter", "both" or "entra"
+curl -X PUT https://<your-mindrouter-host>/api/admin/group-assignment \
+  -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" -d '{"decided_by": "both"}'
+```
+
+Send the `revision` you read along with a change, and it is refused with 409 if
+somebody else changed the setting since. For one person, `PATCH
+/api/admin/users/{id}` with `group_id` chooses a group, and with
+`"pinned_group_id": null` gives the decision back to the rules.
 
 ---
 
@@ -425,8 +510,9 @@ All providers share the same semantics (`find_or_create_sso_user()` in
 
 > **SSO cannot create your first admin.** Every SSO account is provisioned into
 > a non-admin group chosen at provision time — `*_DEFAULT_GROUP` (default
-> `other`), or for Azure the `jobTitle` mapping falling back to
-> `AZURE_AD_DEFAULT_GROUP` — nothing promotes a first user, and creating the
+> `other`), or for Azure the
+> [Entra rules](#entra-groups-and-mindrouter-groups) or the `jobTitle` mapping
+> falling back to `AZURE_AD_DEFAULT_GROUP` — nothing promotes a first user, and creating the
 > API key needed to drive the admin API requires a principal that does not
 > exist yet. Bootstrap the local `admin` account first
 > ([DEPLOYMENT.md → Bootstrap the First Admin Account](../deploy/DEPLOYMENT.md)),
@@ -563,16 +649,7 @@ Behavior enforced by the shared framework (see `sso/base.py`, `sso/oidc.py`,
   trusted. The claim is normalized, so string forms (`"false"`, `"0"`) do not
   pass.
 - **CSRF state** is a signed, timed token (10 min) round-tripped through an
-  HttpOnly cookie, checked on every OIDC callback. The state cookie is always
-  `SameSite=None; Secure` (regardless of `SESSION_COOKIE_SAMESITE`), because
-  the IdP's return hop to the callback is cross-site: a `Lax` state cookie is
-  withheld when the IdP returns via a non-GET (form_post / SAML HTTP-POST
-  binding) or sits behind an SSO intermediary (ADFS, CAS), which fails state
-  validation and bounces the user back to `/login`. Consequence: SSO requires
-  HTTPS (a `Secure` cookie is never stored over plain http). Keep
-  `SESSION_COOKIE_SAMESITE=Lax` on the session cookie too — `Strict` breaks
-  SSO because the IdP's 302 redirect to the dashboard is a cross-site hop that
-  browsers do not send `Strict` cookies on.
+  HttpOnly cookie, checked on every OIDC callback.
 - **SAML is SP-initiated only.** The ACS requires a signed `saml_request_id`
   cookie from `/login/saml` and requires the response's `InResponseTo` to echo
   that AuthnRequest ID, so unsolicited IdP-initiated POSTs to the ACS are

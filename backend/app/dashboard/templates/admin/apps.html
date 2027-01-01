@@ -258,9 +258,10 @@
                 <div class="card-body">
                     <p class="text-muted small">
                         An <code>id_token</code> carries no job title, so an account first created by an
-                        application lands in the default group. Their group is settled automatically the
-                        first time they sign in to MindRouter directly, where the full directory profile
-                        is available. Until then they hold default limits.
+                        application lands in the default group. Their group is settled the first time they
+                        sign in to MindRouter directly, where the full directory profile is available: by
+                        the <a href="/admin/group-rules">Entra rules</a> if those are switched on, otherwise
+                        by the job title. Until then they hold default limits.
                     </p>
                     {% if not unclassified %}
                     <p class="text-muted mb-0">Nobody is waiting.</p>

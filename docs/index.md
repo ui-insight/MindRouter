@@ -1141,8 +1141,8 @@ These endpoints are mounted under `/api/admin/`. Authorization is not uniform:
 |--------|------|-------------|
 | GET | `/api/admin/users` | List all users (filterable by group) |
 | POST | `/api/admin/users` | Create a new user with group-based quota defaults |
-| GET | `/api/admin/users/{id}` | Get user detail including quotas, API keys, and group. `quota.rpm_limit` is the person's aggregate RPM limit in effect; `quota.rpm_limit_source` says where it comes from (`user`, `group` or `default`) |
-| PATCH | `/api/admin/users/{id}` | Update a user's profile, group or active status. Quota overrides are set on the user's admin page |
+| GET | `/api/admin/users/{id}` | Get user detail including quotas, API keys, and group. `quota.rpm_limit` is the person's aggregate RPM limit in effect; `quota.rpm_limit_source` says where it comes from (`user`, `group` or `default`). `group_set_by` says who chose the group: `admin`, `rule` (an Entra rule), `job_title`, `default`, or null (not recorded) |
+| PATCH | `/api/admin/users/{id}` | Update a user's profile, group or active status. `group_id` chooses the person's group; the choice wins over Entra rules, and is refused with 409 while only Entra rules decide, except for administrator and auditor groups. `"pinned_group_id": null` forgets the choice, so that the rules decide at the next sign-in (administrator and auditor rights end at once). Quota overrides are set on the user's admin page |
 | DELETE | `/api/admin/users/{id}` | Hard-delete a user: removes their keys, requests/responses, chats, images, videos, and stored responses (including files on disk); blog posts, the email log, and admin-audit entries are kept with the user reference detached. Returns 409 (never deletes partially) if a dependent record cannot be removed. Self-deletion is blocked |
 | POST | `/api/admin/users/{id}/reset-password` | Set a new password on a **local** account (`{"new_password": "..."}`, min 8 chars; SSO accounts are rejected — they have no local password) |
 | POST | `/api/admin/users/{id}/api-keys` | Create an API key for a user |
@@ -1157,7 +1157,10 @@ These endpoints are mounted under `/api/admin/`. Authorization is not uniform:
 | GET | `/api/admin/groups` | List all groups with user counts. A group whose `rpm_limit` is null uses the response's top-level `default_rpm_limit` |
 | POST | `/api/admin/groups` | Create a new group. `rpm_limit` is the aggregate RPM limit and may be left out or null: the group then uses the MindRouter-wide default |
 | PATCH | `/api/admin/groups/{id}` | Update group defaults (token budget, aggregate RPM limit, etc.). Changes apply to current members at once. `"rpm_limit": null` puts the group back on the MindRouter-wide default; `0` means no limit |
-| DELETE | `/api/admin/groups/{id}` | Delete a group. Returns 409 `Cannot delete group with active users. Reassign users first.` while any user is still assigned — reassign every member to another group (Admin → Users, filter by the group, edit each user), then delete |
+| DELETE | `/api/admin/groups/{id}` | Delete a group. Returns 409 `Cannot delete group with active users. Reassign users first.` while any user is still assigned — reassign every member to another group (Admin → Users, filter by the group, edit each user), then delete. Also 409 while Entra rules point to the group |
+| GET | `/api/admin/group-assignment` | Who decides a person's group (`decided_by`: `mindrouter`, `both` or `entra`), the trial switch, the rules in order with how many people fitted each, and whether Entra can be asked. See [Entra groups](sso-configuration.md#entra-groups-and-mindrouter-groups) |
+| PUT | `/api/admin/group-assignment` | Change it. What is left out stays; `rules` replaces the whole list. 400 says what is wrong; 409 when `revision` is not the current one |
+| GET | `/api/admin/group-assignment/preview` | How many people would stay or move under each choice; with `?decided_by=both` or `entra` also who |
 
 #### API Key Management
 
@@ -1397,6 +1400,8 @@ Each group has the following fields:
 > There is no `max_concurrent` field on a group. The column existed until migration `056`, which dropped `max_concurrent` from `groups`, `quotas`, and `api_keys`; per-user concurrency limits are not part of the data model any more. The unrelated per-**backend** `max_concurrent` (how many in-flight requests a single inference endpoint accepts) is still real -- see [Registration](#registration).
 
 Groups are managed via the admin dashboard (`/admin/groups`) or the admin API (`/api/admin/groups`).
+
+Who decides which person is in which group is a setting of its own: MindRouter (the default), rules for Microsoft Entra groups and app roles, or both. See [Entra groups and MindRouter groups](sso-configuration.md#entra-groups-and-mindrouter-groups).
 
 ### Default Quotas by Group
 
@@ -2214,7 +2219,7 @@ Per-model and per-feature runtime tunables (chat defaults, voice, video presets 
 | `SESSION_COOKIE_NAME` | str | `mindrouter_session` | Not used: nothing reads it |
 | `SESSION_COOKIE_SECURE` | bool | `false` | HTTPS-only cookies |
 | `SESSION_COOKIE_HTTPONLY` | bool | `true` | JavaScript-inaccessible cookies |
-| `SESSION_COOKIE_SAMESITE` | str | `lax` | SameSite cookie policy. Keep `lax` — `strict` breaks SSO (the IdP's 302 redirect to the dashboard is cross-site and browsers withhold `Strict` cookies on it). The SSO CSRF state cookies are always `SameSite=None; Secure` regardless. |
+| `SESSION_COOKIE_SAMESITE` | str | `lax` | SameSite cookie policy |
 | `API_KEY_HASH_ALGORITHM` | str | `argon2` | API key hashing algorithm |
 
 ### Single Sign-On (SSO)
@@ -2246,6 +2251,8 @@ Enabled when `AZURE_AD_CLIENT_ID` **and** `AZURE_AD_TENANT_ID` are set. Routes: 
 Azure AD keeps its own legacy identity column (`users.azure_oid`) and its own driver; the other three providers share `users.sso_provider` / `users.sso_subject`. The driver is separate, but its **account-linking behavior is not** -- it applies the same unclaimed-account-only email guard as the shared SSO path (see [JIT Provisioning and Account Linking](#jit-provisioning-and-account-linking)). Genuinely unclaimed accounts (no `azure_oid`, no `sso_provider` -- a local password account, for instance) still link exactly as before; the one operator-visible change is that an Azure login whose email matches an account carrying a *different* `azure_oid` now fails instead of silently rebinding. Entra object IDs are stable, so this is rare.
 
 **Group mapping via job title** is unique to Azure AD. For a brand-new user, the Microsoft Graph `jobTitle` claim is matched case-insensitively: if `jobTitle` contains "student", the user is assigned to the `students` group; if it contains "faculty" or "professor", the user is assigned to the `faculty` group; if it contains "staff", the user is assigned to the `staff` group. If `jobTitle` is missing or does not match any of these substrings, the user falls back to the group specified by `AZURE_AD_DEFAULT_GROUP`.
+
+**Entra groups and app roles** can decide instead of, or together with, MindRouter (Admin → Groups → Change; off by default). Ordered rules say which Entra group or app role gives which MindRouter group, and are applied at each sign-in. No further Microsoft permission is needed. See [Entra groups and MindRouter groups](sso-configuration.md#entra-groups-and-mindrouter-groups).
 
 #### Google
 
@@ -2347,7 +2354,7 @@ All providers share the same semantics. On login, MindRouter looks up `(provider
 
 - One IdP per provider type -- a single generic-OIDC issuer and a single SAML IdP.
 - SAML: SP-initiated only, and no Single Logout (SLO). Encrypted assertions and signed AuthnRequests require an **SP key pair** — set `SAML_SP_X509_CERT` / `SAML_SP_PRIVATE_KEY` (a self-signed, long-lived pair; *not* your TLS certificate) plus `SAML_WANT_ASSERTIONS_ENCRYPTED` / `SAML_AUTHN_REQUESTS_SIGNED`. With a cert configured, `/saml/metadata` publishes a `<KeyDescriptor>`. Without one, assertion encryption must be disabled for this SP at the IdP — stock Shibboleth encrypts by default, and a mismatch fails *at the IdP* with nothing in MindRouter's logs. **At an InCommon member institution, CILogon (OIDC) is the simpler path** — same campus IdP, no metadata exchange or key material. See [SSO configuration](sso-configuration.md).
-- No SCIM / directory sync and no group-claim-driven authorization. Group assignment comes from the provider's `*_DEFAULT_GROUP` (except Azure's `jobTitle` mapping); ongoing group and role changes are managed in MindRouter, not pushed from the IdP.
+- No SCIM / directory sync: nothing is pushed from the IdP, and changes there arrive at the person's next web sign-in. Only for Entra ID can the IdP's groups decide about MindRouter groups, by rules that are off by default ([Entra groups](sso-configuration.md#entra-groups-and-mindrouter-groups)). Google, OIDC and SAML sign-ins get the provider's `*_DEFAULT_GROUP`, and changes after that are made in MindRouter. Administrator and auditor rights are always given in MindRouter.
 
 ### Artifact Storage
 

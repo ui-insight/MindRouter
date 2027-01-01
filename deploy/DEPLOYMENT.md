@@ -697,7 +697,7 @@ docker compose -f docker-compose.prod.yml ps
 
 The schema command exits with status 0 when the database matches the new image, 1 when migrations are still pending (or there is no schema), 5 when a newer release migrated the database, and 6 when it cannot reach the database. The app runs the same check at startup and logs `schema_current`, or an error (`schema_behind`, `schema_missing`, `schema_ahead`) that names the revisions and the fix; `/readyz` reports it as `"schema": false`.
 
-Read the release notes before upgrading, and see [Upgrading an install from before 2.9.151](#upgrading-an-install-from-before-29151), [before 2.9.146](#upgrading-an-install-from-before-29146), [before 2.9.144](#upgrading-an-install-from-before-29144), [before 2.9.143](#upgrading-an-install-from-before-29143), [before 2.9.142](#upgrading-an-install-from-before-29142), [before 2.9.141](#upgrading-an-install-from-before-29141), [before 2.9.140](#upgrading-an-install-from-before-29140), [before 2.9.139](#upgrading-an-install-from-before-29139), [before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
+Read the release notes before upgrading, and see [Upgrading an install from before 2.9.152](#upgrading-an-install-from-before-29152), [before 2.9.151](#upgrading-an-install-from-before-29151), [before 2.9.146](#upgrading-an-install-from-before-29146), [before 2.9.144](#upgrading-an-install-from-before-29144), [before 2.9.143](#upgrading-an-install-from-before-29143), [before 2.9.142](#upgrading-an-install-from-before-29142), [before 2.9.141](#upgrading-an-install-from-before-29141), [before 2.9.140](#upgrading-an-install-from-before-29140), [before 2.9.139](#upgrading-an-install-from-before-29139), [before 2.9.138](#upgrading-an-install-from-before-29138), [before 2.9.127](#upgrading-an-install-from-before-29127) and [before 2.9.124](#upgrading-an-install-from-before-29124) when crossing those versions. When a release changes the MariaDB version, step 6 also upgrades both databases: follow [Upgrading MariaDB](#upgrading-mariadb) for that step.
 
 Going back to a version before 2.9.146 needs a step first if a server asks for its server key or a sidecar uses it: see [Upgrading an install from before 2.9.146](#upgrading-an-install-from-before-29146). Going back to a version before 2.9.139 always needs one: see [Upgrading an install from before 2.9.139](#upgrading-an-install-from-before-29139), or [before 2.9.138](#upgrading-an-install-from-before-29138) when going back that far.
 
@@ -785,6 +785,14 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 ```
 
 **Going back.** MariaDB cannot run an upgraded data directory on an older version, so going back means restoring the backup from step 1 into an empty data directory. Leave the upgraded one where it is: set `MARIADB_IMAGE_TAG` to the old version and `MARIADB_HOST_PATH` (and `ARCHIVE_DB_HOST_PATH`) to new, empty directories in `.env`, start the databases, restore the dumps as in Backup and Restore, then start the app.
+
+## Upgrading an install from before 2.9.152
+
+[Update Application](#update-application) works unchanged. The migration (101) adds five columns to `users` and takes a moment. Nobody changes groups, and nothing has to be set.
+
+- **New and off:** Microsoft Entra groups and app roles can decide which MindRouter group a person is in, under **Admin → Groups → Change**. See [Entra groups and MindRouter groups](../docs/sso-configuration.md#entra-groups-and-mindrouter-groups).
+- **Groups chosen by an administrator are marked,** so that rules you may add later do not move these people. For choices made before this version the migration looks in the admin audit log, and counts everybody in a group that sign-in never gives by itself. A few people can be marked too many; their page under **Admin → Users** shows it, and "Let the rules decide" undoes it once rules are in use.
+- **Going back:** set **Who decides** to MindRouter first. An older version ignores the new columns and they can stay. Groups you choose with the older version are not marked: when you return, run `alembic downgrade 100` and `alembic upgrade head` once, and they are found in the audit log.
 
 ## Upgrading an install from before 2.9.151
 
@@ -1049,8 +1057,6 @@ The shipped `nginx/nginx.conf` already sends `Strict-Transport-Security`, `X-Fra
 ### Session Cookies
 
 Keep `SESSION_COOKIE_SECURE=true` in `.env` for HTTPS deployments, so session cookies are only transmitted over TLS, and `SESSION_COOKIE_SAMESITE=lax` (see [Single sign-on](#single-sign-on-optional)).
-
-Keep `SESSION_COOKIE_SAMESITE=Lax` (the default). Do **not** set it to `Strict`: SSO sign-in completes on a 302 redirect from the identity provider to `/dashboard` or `/dashboard/agreement`, and browsers do not attach `SameSite=Strict` cookies to that cross-site redirect hop — every SSO login would bounce back to the login page until the user navigated to another page (the Status page) for the session cookie to be sent. `Lax` sends the cookie on top-level redirects (including the IdP callback hop) while still blocking it on cross-site subrequests, so it provides most of Strict's CSRF protection without breaking SSO. The SSO CSRF state cookies are always `SameSite=None; Secure` regardless of this setting, so they survive the IdP round trip on every provider.
 
 ---
 

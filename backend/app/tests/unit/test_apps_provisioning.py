@@ -266,7 +266,8 @@ class TestReusesTheSsoSecurityRules:
 class TestGroupClassificationFix:
     """The trap: group is chosen once at provisioning and never revisited, and
     an id_token carries no jobTitle — so an app-provisioned faculty member
-    would sit in the default group forever."""
+    would sit in the default group forever. Who ends up where, signing in for
+    real, is in test_group_assignment.py."""
 
     def _azure_src(self):
         return (_APP / "dashboard" / "azure_auth.py").read_text()
@@ -275,44 +276,6 @@ class TestGroupClassificationFix:
         src = self._azure_src()
         assert "not getattr(user, \"group_classified\", True)" in src
         assert "user.group_classified = True" in src
-
-    def test_requires_a_directory_signal_to_reclassify(self):
-        """Reclassification needs SOME directory attribute — an app role or a
-        jobTitle. With neither, the account stays unclassified rather than
-        being moved to the default group on a guess."""
-        src = self._azure_src()
-        i = src.index('group_classified", True)')
-        assert "directory_signal" in src[i:i + 200]
-        # The signal is the union of the two directory sources.
-        assert "bool(app_roles) or bool(job_title)" in src
-
-    def test_uses_stdlib_log_formatting(self):
-        """azure_auth binds a STDLIB logger; structlog kwargs raise TypeError
-        at call time (the 2.9.6 regression)."""
-        src = self._azure_src()
-        i = src.index("user_group_classified")
-        call = src[i - 40:i + 400]
-        assert "%s" in call
-        assert "user_id=user.id" not in call
-
-    def test_a_privileged_group_is_never_overwritten(self):
-        """jobTitle maps to exactly four group names and `admin` is not among
-        them, so an administrator who reached MindRouter through an app first
-        would be demoted on their first direct sign-in — silently, because
-        losing admin produces no error, only 403s later."""
-        src = self._azure_src()
-        assert "current_group.is_admin or current_group.has_admin_read" in src
-        i = src.index('group_classified", True)')
-        assert "not privileged" in src[i:i + 200]
-
-    def test_an_admin_choosing_a_group_settles_the_classification(self):
-        """Otherwise an account an administrator deliberately placed keeps the
-        flag and is re-grouped from jobTitle on the next sign-in."""
-        crud_src = (_APP / "db" / "crud.py").read_text()
-        i = crud_src.index("async def update_user")
-        block = crud_src[i:i + 1400]
-        assert 'kwargs.get("group_id")' in block
-        assert "user.group_classified = True" in block
 
     def test_reclassification_needs_no_rate_limit_resync(self):
         """The RPM limit is read from the group at request time, like the token
@@ -347,64 +310,10 @@ class TestAuditTrail:
         assert "detail=str(e)" not in block
 
 
-class TestAppRoleGroupMapping:
-    """Entra application roles feed the same group classification as jobTitle.
-
-    Roles are an explicit assignment in Entra and outrank an inferred
-    jobTitle; the mapping is configured by env var because role names are
-    arbitrary strings. The privileged-group protection must hold for
-    role-based reclassification too.
-    """
-
-    def _azure_src(self):
-        return (_APP / "dashboard" / "azure_auth.py").read_text()
-
-    def test_roles_beat_job_title(self):
-        src = self._azure_src()
-        assert "_resolve_group_from_directory" in src
-        i = src.index("def _resolve_group_from_directory")
-        block = src[i:i + 900]
-        # Roles are checked first; jobTitle is the fallback.
-        assert "_map_app_roles_to_group(app_roles)" in block
-        assert "_map_job_title_to_group(job_title)" in block
-
-    def test_role_mapping_is_exact_not_substring(self):
-        """Role names are arbitrary strings set in Entra, unlike jobTitle
-        text — substring guessing would silently mis-map them."""
-        src = self._azure_src()
-        i = src.index("def _map_app_roles_to_group")
-        block = src[i:i + 1200]
-        assert "mapping.get(role.strip().lower())" in block
-        assert "in title_lower" not in block  # no substring rules here
-
-    def test_callback_reads_roles_from_the_id_token(self):
-        src = self._azure_src()
-        assert "_roles_from_id_token" in src
-        i = src.index("def _roles_from_id_token")
-        block = src[i:i + 1500]
-        assert 'decoded.get("roles")' in block
-
-    def test_callback_does_not_relax_the_app_token_verifier(self):
-        """security/entra_tokens.py refuses tokens carrying `roles` — that
-        refusal is the id_token-vs-access-token discriminator for the
-        id_token flow. The callback's local decode must not touch it."""
-        sec = (_APP / "security" / "entra_tokens.py").read_text()
-        assert "roles" in sec  # the refusal is still there
-        i = sec.index("for access_only in")
-        assert '"roles"' in sec[i:i + 200]
-
-    def test_reclassification_uses_the_roles_first_resolver(self):
-        src = self._azure_src()
-        i = src.index("user_group_classified")
-        block = src[i - 1000:i]
-        assert "_resolve_group_from_directory(app_roles, job_title)" in block
-
-    def test_jit_creation_uses_the_roles_first_resolver(self):
-        src = self._azure_src()
-        i = src.index("# 3. Create new user via JIT provisioning")
-        block = src[i:i + 400]
-        assert "_resolve_group_from_directory(app_roles, job_title)" in block
-
-    def test_settings_define_the_role_map(self):
-        settings = (_APP / "settings.py").read_text()
-        assert "azure_ad_app_role_group_map" in settings
+def test_reading_roles_in_the_callback_does_not_relax_the_app_token_verifier():
+    """security/entra_tokens.py refuses tokens carrying `roles`: that refusal
+    tells an id_token from an access token when an app presents one. The web
+    sign-in reads `roles` from its own id_token and must not touch it."""
+    sec = (_APP / "security" / "entra_tokens.py").read_text()
+    i = sec.index("for access_only in")
+    assert '"roles"' in sec[i:i + 200]

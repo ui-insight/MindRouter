@@ -38,6 +38,7 @@ from backend.app.core.redis_client import (
 from backend.app.core.scheduler.policy import init_scheduler, shutdown_scheduler
 from backend.app.core.telemetry.registry import init_registry, shutdown_registry
 from backend.app.dashboard.apps_routes import apps_admin_router
+from backend.app.dashboard.group_assignment_routes import group_rules_router
 from backend.app.dashboard.blog import blog_router
 from backend.app.dashboard.dlp_routes import dlp_router
 from backend.app.dashboard.email_routes import email_router
@@ -830,6 +831,7 @@ def create_app() -> FastAPI:
     app.include_router(email_router)
     app.include_router(dlp_router)
     app.include_router(apps_admin_router)
+    app.include_router(group_rules_router)
     # MCP: the Streamable HTTP transport at POST /mcp. It is stateless, so it
     # is served here by every worker of the main app; any worker can answer
     # any request, with no session affinity and no separate MCP service.

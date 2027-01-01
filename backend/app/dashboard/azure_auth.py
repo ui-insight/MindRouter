@@ -14,6 +14,9 @@
 
 """Azure AD OAuth2 SSO authentication for MindRouter."""
 
+import asyncio
+import base64
+import json
 import logging
 import secrets
 from datetime import datetime, timezone
@@ -28,9 +31,19 @@ from fastapi.responses import RedirectResponse
 from itsdangerous import URLSafeTimedSerializer
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.core.group_assignment import (
+    KIND_GROUP,
+    KIND_ROLE,
+    MINDROUTER,
+    SET_BY_DEFAULT,
+    SET_BY_JOB_TITLE,
+    Assignment,
+    Decision,
+)
 from backend.app.db import crud
 from backend.app.db.models import UserRole
 from backend.app.db.session import get_async_db
+from backend.app.services import group_assignment
 from backend.app.settings import get_settings
 
 azure_router = APIRouter(tags=["azure-auth"])
@@ -42,6 +55,114 @@ GRAPH_ME_URL = "https://graph.microsoft.com/v1.0/me"
 
 # Scopes for Azure AD
 AZURE_SCOPES = "openid profile email User.Read"
+
+
+# Which of these groups is the signed-in person a member of, nested groups
+# included? The delegated permission User.Read, which the sign-in has anyway, is
+# enough, and only the groups that have a rule are asked about.
+GRAPH_MEMBER_URL = "https://graph.microsoft.com/v1.0/me/checkMemberGroups"
+GROUP_LOOKUP_SECONDS = 5  # for everything together; a sign-in does not wait longer
+
+
+class _LookupFailed(Exception):
+    """Entra's answer about groups is unknown; the text is for administrators."""
+
+
+def _roles_from_id_token(id_token: Optional[str]) -> Optional[list[str]]:
+    """The Entra app roles of the person who signs in: the `roles` claim.
+
+    An empty list means "has no role"; None means the token is missing or
+    unreadable, which must not be taken for the same thing.
+
+    The signature is not checked, because the token comes straight from the
+    token endpoint over TLS in answer to MindRouter's own authenticated
+    request, as in sso/oidc.py's _decode_id_token_claims. That does not hold
+    for tokens a registered app forwards: security/entra_tokens.py verifies
+    those and refuses any with a `roles` claim. Do not relax it because of this.
+    """
+    try:
+        payload = id_token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        roles = claims.get("roles", [])
+    except Exception:
+        return None
+    if isinstance(roles, str):
+        roles = [roles]
+    if not isinstance(roles, list):
+        return None
+    return [r for r in roles if isinstance(r, str)]
+
+
+async def _member_groups(client: httpx.AsyncClient, access_token: str, ids: list[str]) -> tuple[set[str], list[str]]:
+    """Which of ``ids`` the person belongs to, and which ids Entra refuses.
+
+    One id Entra does not accept can make it refuse the whole question, which
+    would stop every rule. So after a 400 or 404 each id is asked about alone.
+    """
+    async def ask(some: list[str]) -> Optional[set[str]]:
+        response = await client.post(
+            GRAPH_MEMBER_URL, json={"groupIds": some}, headers={"Authorization": f"Bearer {access_token}"}
+        )
+        if response.status_code in (400, 404):
+            return None
+        if response.status_code in (401, 403):
+            raise _LookupFailed(
+                f"Entra refused the question (HTTP {response.status_code}). An Entra administrator must allow "
+                "the permission User.Read for MindRouter."
+            )
+        if response.status_code != 200:
+            raise _LookupFailed(f"Entra answered with HTTP {response.status_code}.")
+        try:
+            return {str(v).lower() for v in response.json()["value"]}
+        except (ValueError, KeyError, TypeError):
+            raise _LookupFailed("Entra's answer could not be read.") from None
+
+    answer = await ask(ids)
+    if answer is not None:
+        return answer, []
+    answers = await asyncio.gather(*(ask([i]) for i in ids)) if len(ids) > 1 else [None]
+    refused = [i for i, a in zip(ids, answers) if a is None]
+    if len(refused) == len(ids):
+        raise _LookupFailed("Entra accepted none of the group IDs in the rules. Check them.")
+    return set().union(*(a for a in answers if a)), refused
+
+
+async def _fitting_rules(
+    client: httpx.AsyncClient, access_token: str, id_token: Optional[str], assignment: Assignment
+) -> tuple[Optional[set[str]], Optional[str]]:
+    """Keys of the rules that fit the person who signs in, and what went wrong.
+
+    The keys are None when any part of the answer is missing: with the first
+    fitting rule deciding, half an answer could pick the wrong group. Never
+    raises: trouble with groups must not keep anybody from signing in.
+    """
+    fitting: set[str] = set()
+    problem = None
+    try:
+        wanted_roles = {r.value: r.key for r in assignment.rules if r.kind == KIND_ROLE}
+        if wanted_roles:
+            roles = _roles_from_id_token(id_token)
+            if roles is None:
+                raise _LookupFailed("The sign-in token from Entra could not be read.")
+            fitting.update(wanted_roles[role] for role in roles if role in wanted_roles)
+        wanted_groups = {r.value: r for r in assignment.rules if r.kind == KIND_GROUP}
+        if wanted_groups:
+            member_of, refused = await asyncio.wait_for(
+                _member_groups(client, access_token, list(wanted_groups)), GROUP_LOOKUP_SECONDS
+            )
+            fitting.update(wanted_groups[i].key for i in member_of if i in wanted_groups)
+            if refused:
+                names = ", ".join(wanted_groups[i].label or i for i in refused)
+                problem = f"Entra does not accept the group ID of: {names}. The other rules work."
+        return fitting, problem
+    except _LookupFailed as exc:
+        problem = str(exc)
+    except (asyncio.TimeoutError, httpx.TimeoutException):
+        problem = f"Entra did not answer within {GROUP_LOOKUP_SECONDS} seconds."
+    except Exception as exc:
+        problem = f"Entra could not be asked ({type(exc).__name__})."
+    logger.warning("group_lookup_failed provider=azure reason=%s", problem)
+    return None, problem
 
 
 def _get_serializer() -> URLSafeTimedSerializer:
@@ -64,111 +185,6 @@ def _map_job_title_to_group(job_title: Optional[str]) -> str:
     elif "staff" in title_lower:
         return "staff"
     return settings.azure_ad_default_group
-
-
-def _roles_from_id_token(id_token: Optional[str]) -> Optional[list]:
-    """Read the `roles` claim (Entra application roles) from an id_token.
-
-    The token arrives straight from the token endpoint over TLS in response to
-    MindRouter's own client-authenticated request — the same trust basis as
-    sso/oidc.py's _decode_id_token_claims, which is documented safe there.
-    Only the group-classification mapping is decided from these values; if the
-    registration defines no App Roles the claim is absent and classification
-    falls back to jobTitle exactly as before. Never relax
-    security/entra_tokens.py's roles-refusal on the strength of this: that
-    module verifies tokens a THIRD PARTY forwards, where a `roles` claim marks
-    an access token, not a sign-in assertion.
-    """
-    if not id_token:
-        return None
-    import base64
-    import json as _json
-
-    try:
-        payload = id_token.split(".")[1]
-        payload += "=" * (-len(payload) % 4)  # restore base64url padding
-        decoded = _json.loads(base64.urlsafe_b64decode(payload))
-    except Exception:
-        return None
-    if not isinstance(decoded, dict):
-        return None
-    roles = decoded.get("roles")
-    if isinstance(roles, str):
-        roles = [roles]
-    if not isinstance(roles, list):
-        return None
-    return [r for r in roles if isinstance(r, str) and r]
-
-
-def _parse_app_role_group_map(raw: Optional[str]) -> dict:
-    """Parse AZURE_AD_APP_ROLE_GROUP_MAP into {role: group}.
-
-    Format: "role1=group1;role2=group2" — pairs separated by ';', role and
-    group separated by '='. Both sides are trimmed and lowercased. Malformed
-    pairs are skipped (logged once at debug) rather than failing the login:
-    a typo in one mapping must not take down sign-in for everyone.
-    """
-    if not raw:
-        return {}
-    mapping: dict = {}
-    for pair in raw.split(";"):
-        pair = pair.strip()
-        if not pair:
-            continue
-        if "=" not in pair:
-            logger.debug("azure_app_role_map_pair_skipped pair=%r", pair)
-            continue
-        role, _, group = pair.partition("=")
-        role = role.strip().lower()
-        group = group.strip().lower()
-        if not role or not group:
-            logger.debug("azure_app_role_map_pair_skipped pair=%r", pair)
-            continue
-        mapping[role] = group
-    return mapping
-
-
-def _map_app_roles_to_group(app_roles: Optional[list]) -> Optional[str]:
-    """Map Entra application roles to a MindRouter group name, or None.
-
-    Exact, case-insensitive matching against AZURE_AD_APP_ROLE_GROUP_MAP —
-    NOT substring guessing like jobTitle. Role names are arbitrary strings
-    the operator defines in Entra ("ai.faculty", "research-staff", ...), so
-    a substring rule would silently mis-map them; the env var exists precisely
-    so the operator states the mapping. First configured role that matches
-    wins (mapping order, not role order, decides when several match).
-    Returns None when nothing is configured or nothing matches, so the caller
-    falls through to jobTitle and then the default group.
-    """
-    if not app_roles:
-        return None
-    mapping = _parse_app_role_group_map(get_settings().azure_ad_app_role_group_map)
-    if not mapping:
-        return None
-    for role in app_roles:
-        if not isinstance(role, str):
-            continue
-        group = mapping.get(role.strip().lower())
-        if group:
-            return group
-    return None
-
-
-def _resolve_group_from_directory(
-    app_roles: Optional[list], job_title: Optional[str]
-) -> str:
-    """Decide a MindRouter group name from the directory signals at hand.
-
-    Precedence: Entra application roles (when AZURE_AD_APP_ROLE_GROUP_MAP is
-    configured and a role matches) beat jobTitle, which beats the default
-    group. Roles are an explicit assignment in Entra; jobTitle is an inferred
-    attribute — the explicit one wins, consistent with the rule that a
-    deliberate placement outranks an inferred one.
-    """
-    mapped = _map_app_roles_to_group(app_roles)
-    if mapped:
-        return mapped
-    return _map_job_title_to_group(job_title)
 
 
 def _map_group_to_role(group_name: str) -> UserRole:
@@ -207,14 +223,15 @@ async def azure_login(request: Request):
     redirect_url = f"{authorize_url}?{urlencode(params)}"
 
     response = RedirectResponse(url=redirect_url, status_code=302)
-    # Store state in cookie for validation on callback. SameSite=None (never
-    # Lax): the return hop from Entra/MSAL is cross-site and browsers withhold
-    # Lax state cookies on non-GET returns or behind an SSO intermediary,
-    # which would fail state validation and bounce the user to /login. See
-    # sso/base.py::set_state_cookie.
-    from backend.app.dashboard.sso.base import set_state_cookie
-
-    set_state_cookie(response, "azure_oauth_state", signed_state)
+    # Store state in cookie for validation on callback
+    response.set_cookie(
+        key="azure_oauth_state",
+        value=signed_state,
+        httponly=True,
+        samesite="lax",
+        secure=settings.session_cookie_secure,
+        max_age=600,  # 10 minutes
+    )
     return response
 
 
@@ -263,6 +280,11 @@ async def azure_callback(
         "scope": AZURE_SCOPES,
     }
 
+    # Read who decides about groups now and give the connection back: the
+    # calls below wait for Microsoft, and inference uses the same pool.
+    assignment = await group_assignment.load(db)
+    await db.commit()
+
     async with httpx.AsyncClient() as client:
         token_response = await client.post(token_url, data=token_data)
         if token_response.status_code != 200:
@@ -278,16 +300,6 @@ async def azure_callback(
                 url="/login?error=No+access+token+received", status_code=302
             )
 
-        # The id_token may carry the `roles` claim (Entra application roles)
-        # when MindRouter's own app registration defines App Roles. Read it
-        # for group classification. This token arrives straight from the token
-        # endpoint over TLS in response to MindRouter's own client-authenticated
-        # request — the same trust precedent as sso/oidc.py's
-        # _decode_id_token_claims (documented safe there). It is NOT
-        # attacker-supplied, unlike the tokens security/entra_tokens.py
-        # verifies for registered apps, whose roles-refusal must stay intact.
-        app_roles = _roles_from_id_token(tokens.get("id_token"))
-
         # Fetch user profile from Microsoft Graph
         graph_response = await client.get(
             GRAPH_ME_URL,
@@ -299,8 +311,12 @@ async def azure_callback(
             )
 
         profile = graph_response.json()
-        if app_roles:
-            profile["appRoles"] = app_roles
+
+        lookup_problem = None
+        if assignment.asks_entra:
+            profile["directoryMatches"], lookup_problem = await _fitting_rules(
+                client, access_token, tokens.get("id_token"), assignment
+            )
 
     # Log only the minimal claims the login flow uses — never the full Graph
     # /me object, which carries phone, job title, office location and other
@@ -325,6 +341,8 @@ async def azure_callback(
         )
 
     await db.commit()
+    if assignment.asks_entra:
+        await group_assignment.note_lookup(lookup_problem)
 
     # Set signed session cookie and redirect to dashboard (or agreement)
     from backend.app.dashboard.routes import set_session_cookie, _needs_agreement
@@ -332,19 +350,12 @@ async def azure_callback(
     target = "/dashboard/agreement" if await _needs_agreement(db, user) else "/dashboard"
     response = RedirectResponse(url=target, status_code=302)
     set_session_cookie(response, user.id)
-    # Clear the OAuth state cookie (SameSite=None + Secure, matching how it was
-    # set — a plain delete_cookie would emit no Secure flag).
-    from backend.app.dashboard.sso.base import delete_state_cookie
-
-    delete_state_cookie(response, "azure_oauth_state")
+    # Clear the OAuth state cookie
+    response.delete_cookie(key="azure_oauth_state")
     return response
 
 
-async def find_or_create_azure_user(
-    db: AsyncSession,
-    profile: dict,
-    direct: bool = True,
-):
+async def find_or_create_azure_user(db: AsyncSession, profile: dict, direct: bool = True):
     """Find or create a user from Azure AD profile (JIT provisioning).
 
     Profile fields from Microsoft Graph /me:
@@ -355,9 +366,10 @@ async def find_or_create_azure_user(
     - jobTitle: Job title (used to map to group)
     - department: Department name
     - officeLocation: Office/college location
-    - appRoles: optional list of Entra application roles (the token's `roles`
-      claim). When AZURE_AD_APP_ROLE_GROUP_MAP is configured, a matching role
-      decides the group ahead of jobTitle.
+
+    One more is added by the callback, when Entra was asked about groups:
+    - directoryMatches: keys of the group rules that fit this person
+      (core/group_assignment.py), or None when Entra's answer is unknown
 
     ``direct`` says whether a person is signing in to MindRouter itself (the
     web sign-in, the default) or a registered app is provisioning the account
@@ -371,7 +383,6 @@ async def find_or_create_azure_user(
     job_title = profile.get("jobTitle")
     department = profile.get("department")
     college = profile.get("officeLocation")
-    app_roles = profile.get("appRoles")
 
     if not azure_oid or not email:
         return None
@@ -398,7 +409,23 @@ async def find_or_create_azure_user(
                 return None
             user = candidate
 
+    # Who decides about the group. A registered app creating or refreshing an
+    # account is not the person signing in, so Entra's rules are left aside.
+    assignment = await group_assignment.load(db) if direct else Assignment()
+    matches = profile.get("directoryMatches") if direct and assignment.asks_entra else None
+    own_group = _map_job_title_to_group(job_title)
+    own_group_by = SET_BY_DEFAULT if own_group == get_settings().azure_ad_default_group else SET_BY_JOB_TITLE
+
     if user:
+        # Lock the row and read it again: an administrator may have chosen a
+        # group while Entra was being asked, and that choice must be seen.
+        # Nothing is changed yet; the commit ends the lookup's transaction,
+        # since newer MariaDB refuses to lock a row that changed after it
+        # began (error 1020), which would fail one of two sign-ins at once.
+        if direct:
+            await db.commit()
+            await db.refresh(user, with_for_update=True)
+
         # Update existing user with latest Azure AD info
         if not user.azure_oid:
             user.azure_oid = azure_oid
@@ -409,68 +436,46 @@ async def find_or_create_azure_user(
         if college:
             user.college = college
 
-        # Settle the group for accounts provisioned WITHOUT a directory
-        # attribute — a registered app provisions from an id_token, which
-        # carries neither jobTitle nor app roles, so those users land in the
-        # default group. This sign-in is the first point where Graph data
-        # (jobTitle) and the id_token's roles claim are available. Groups are
-        # otherwise never re-evaluated, and deliberately so: this runs only
-        # for accounts explicitly marked unclassified, never for anyone else.
+        # The group. Who decides it is set under Admin > Groups, and
+        # core/group_assignment.py holds the rules; nobody is ever moved out
+        # of an administrator or auditor group.
         #
-        # NEVER out of a privileged group. jobTitle maps to exactly four names
-        # and "admin" is not among them, and neither is an app role that maps
-        # to a privileged group unless the operator configured one — so an
-        # administrator who reached MindRouter through an app first would be
-        # demoted here on their first direct sign-in, silently, since losing
-        # admin produces no error, only 403s later. A deliberate placement
-        # outranks an inferred one.
-        current_group = user.group
-        privileged = bool(
-            current_group
-            and (current_group.is_admin or current_group.has_admin_read)
-        )
-        # Reclassify when EITHER directory signal is present: an app role
-        # (mapped through AZURE_AD_APP_ROLE_GROUP_MAP) or a jobTitle. The
-        # resolver applies the precedence — roles beat jobTitle, then the
-        # default group — so a mapped role that resolves to the default group
-        # still settles the flag rather than leaving the account unclassified.
-        directory_signal = bool(app_roles) or bool(job_title)
-        if not getattr(user, "group_classified", True) and directory_signal and not privileged:
-            mapped_name = _resolve_group_from_directory(app_roles, job_title)
-            mapped = await crud.get_group_by_name(db, mapped_name)
-            if mapped:
-                previous = user.group_id
-                user.group_id = mapped.id
-                user.role = _map_group_to_role(mapped_name)
-                user.group_classified = True
-                logger.info(
-                    "user_group_classified user_id=%s from_group=%s to_group=%s"
-                    " job_title=%s app_roles=%s",
-                    user.id, previous, mapped_name, job_title, app_roles,
-                )
-        elif not getattr(user, "group_classified", True) and privileged:
-            # Settle the flag so this never fires later, and record why.
-            user.group_classified = True
-            logger.info(
-                "user_group_classification_skipped user_id=%s group_id=%s"
-                " reason=%s",
-                user.id, user.group_id, "privileged group set deliberately",
+        # While MindRouter decides (the default), only one kind of account can
+        # move here: one a registered app created. It was made from an
+        # id_token, which carries no jobTitle, so it is marked unclassified,
+        # and this sign-in is the first point where Graph data is available.
+        unclassified = not getattr(user, "group_classified", True)
+        decision = Decision(reason="not_signing_in")
+        if direct:
+            decision = await group_assignment.decide_for(
+                db, assignment, user, matches,
+                own_group=own_group, own_group_by=own_group_by,
+                may_settle=unclassified and bool(job_title),
             )
+        await group_assignment.apply(db, user, decision)
+        if decision.group is not None:
+            user.role = _map_group_to_role(decision.group.name)
+        if unclassified and (
+            decision.reason == "privileged" or (matches is not None and assignment.mode != MINDROUTER)
+        ):
+            # Settled: placed deliberately, or Entra has given its answer.
+            user.group_classified = True
+        if direct:
+            group_assignment.remember_answer(user, matches)
 
         user.last_login_at = datetime.now(timezone.utc)
         if direct:
             user.last_direct_login_at = user.last_login_at
         await db.flush()
+        if direct:
+            await db.refresh(user, ["group"])  # the one they are in now
         return user
 
     # 3. Create new user via JIT provisioning
-    group_name = _resolve_group_from_directory(app_roles, job_title)
-    group = await crud.get_group_by_name(db, group_name)
-
-    # Fallback to "other" group if mapped group doesn't exist
-    if not group:
-        settings = get_settings()
-        group = await crud.get_group_by_name(db, settings.azure_ad_default_group)
+    decision = await group_assignment.decide_for(
+        db, assignment, None, matches, own_group=own_group, own_group_by=own_group_by
+    )
+    group = decision.group
     if group is None:
         # users.group_id is NOT NULL (migration 009): provisioning without
         # a group would raise IntegrityError and surface as a bare 500 at
@@ -484,7 +489,7 @@ async def find_or_create_azure_user(
         )
         return None
 
-    role = _map_group_to_role(group_name)
+    role = _map_group_to_role(group.name)
 
     # Use email prefix as username
     username = email.split("@")[0]
@@ -505,9 +510,11 @@ async def find_or_create_azure_user(
         department=department,
     )
     user.azure_oid = azure_oid
+    group_assignment.mark(user, group.id, decision.set_by)
     user.last_login_at = datetime.now(timezone.utc)
     if direct:
         user.last_direct_login_at = user.last_login_at
+        group_assignment.remember_answer(user, matches)
     await db.flush()
 
     await crud.create_quota(db=db, user_id=user.id)
