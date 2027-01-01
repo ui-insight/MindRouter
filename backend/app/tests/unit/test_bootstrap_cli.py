@@ -196,6 +196,17 @@ def test_sso_redirect_left_at_the_example_is_an_error():
     assert ("error", "AZURE_AD_REDIRECT_URI") in findings
 
 
+@pytest.mark.parametrize("secret", [None, "", "  "])
+def test_entra_without_a_client_secret_is_a_warning(secret):
+    """Never an error: an install that has run like this must still upgrade."""
+    entra = {"azure_ad_client_id": "c", "azure_ad_tenant_id": "t",
+             "azure_ad_redirect_uri": GOOD_ORIGIN + "/login/azure/authorized"}
+    findings = _check(_settings(**entra, azure_ad_client_secret=secret))
+    assert _by_setting(findings) == {("warning", "AZURE_AD_CLIENT_SECRET")}
+    assert _check(_settings(**entra, azure_ad_client_secret="a-secret")) == []
+    assert _check(_settings(azure_ad_client_secret=secret)) == []
+
+
 def test_debug_and_wildcard_cors_are_warnings():
     findings = _by_setting(_check(_settings(debug=True, reload=True, cors_origins=["*"])))
     assert {("warning", "DEBUG"), ("warning", "RELOAD"), ("warning", "CORS_ORIGINS")} <= findings
