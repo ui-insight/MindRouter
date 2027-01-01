@@ -63,7 +63,7 @@ The installation takes a while and asks nothing more.
 Install now? (yes, no, or a number to change that line) [yes]:
 ```
 
-If you stop before this yes, nothing was changed and your answers are not kept. If the installation stops after it, start `./install.sh` again: it carries on, and asks at most for the password of `admin`, which is not stored anywhere.
+If you stop before this yes, nothing was changed and your answers are not kept. The same holds until the line `Writing .env... done`, for example if `sudo` refuses to create the data directories. If the installation stops after that line, start `./install.sh` again: it carries on, and asks at most for the password of `admin`, which is not stored anywhere.
 
 **LibreOffice** lets the OCR endpoints (`/v1/ocr`, `/v1/ocrmd`) read Office documents. Without it the image is much smaller, and Office uploads are refused with a `415` asking for a PDF; images, PDFs and chat attachments work either way ([README: Building without LibreOffice](../README.md#building-without-libreoffice)).
 
@@ -116,7 +116,7 @@ Without a newer release, 1 is "Check that everything works". The menu appears on
 ./install.sh --status
 ```
 
-**2 and 3 change everything or nothing.** If a step fails, if you press Ctrl+C, or if HTTPS no longer answers, the previous settings are put back (by the next run, if this one was killed). Only the app and nginx restart: running requests get a minute to finish, and people stay signed in. (The databases read the same `.env`, so the next `docker compose up -d` restarts them as well.)
+**2 and 3 change everything or nothing.** If a step fails, if you press Ctrl+C, or if HTTPS no longer answers, the previous settings are put back (by the next run, if this one was killed). One exception: rules for groups are saved last. If only that fails, sign-in stays on, the status is 5, and you enter the rules on the page **Admin → Groups → Change**. Only the app and nginx restart: running requests get a minute to finish, and people stay signed in. (The databases read the same `.env`, so the next `docker compose up -d` restarts them as well.)
 
 ### Sign-in and groups (2)
 
@@ -130,7 +130,7 @@ Set up one provider in each run, or change its values; Enter keeps what is there
 ### Hostname, certificate or LibreOffice (3)
 
 - **A new hostname** also changes the addresses for sign-in, and makes a new certificate if the old one was self-signed. The end names the address to register at each provider; until then nobody can sign in through it. The SAML entity ID stays: it is the name by which your identity provider knows MindRouter.
-- **A renewed certificate:** enter both files. A renewal tool can run this as the user who installed MindRouter, who must be able to read them:
+- **A renewed certificate:** enter both files. Only nginx restarts for this, and it cuts off answers that still need more than about 10 seconds, so renew at a quiet time. A renewal tool can run this as the user who installed MindRouter, who must be able to read them:
 
   ```bash
   MR_INSTALL_TLS_CERT=/path/to/fullchain.pem MR_INSTALL_TLS_KEY=/path/to/privkey.pem \
@@ -198,7 +198,7 @@ MR_INSTALL_TLS_KEY=/etc/pki/tls/private/mindrouter.key
 MR_INSTALL_DATA_DIR=/srv/mindrouter
 # Blank or missing: a password is generated and shown once
 MR_INSTALL_ADMIN_PASSWORD=
-# Whoever signs in with this address gets the account admin
+# First install only: whoever signs in with this address gets the account admin
 MR_INSTALL_ADMIN_EMAIL=you@your-site.edu
 MR_INSTALL_LIBREOFFICE=yes
 # Take over a manual install (same as --yes)
@@ -228,7 +228,7 @@ The file is read as text and never run, so `$(...)` is not expanded. A `#` after
 | `MR_INSTALL_TLS_CERT`, `MR_INSTALL_TLS_KEY` | Certificate with the full chain, and its private key | The pair in `nginx/ssl/`, else self-signed |
 | `MR_INSTALL_DATA_DIR` | Data directory | `/srv/mindrouter` |
 | `MR_INSTALL_ADMIN_PASSWORD` | Password of `admin`, at least 12 characters | One is generated |
-| `MR_INSTALL_ADMIN_EMAIL` | Email of `admin`. Whoever signs in with it gets that account | `admin@mindrouter.local` |
+| `MR_INSTALL_ADMIN_EMAIL` | Email of `admin`, only for a first install. Whoever signs in with it gets that account | `admin@mindrouter.local` |
 | `MR_INSTALL_LIBREOFFICE` | `yes` or `no` | `yes` |
 | `MR_INSTALL_ADOPT` | `yes`: take over an install made by hand | It is not taken over (status 4) |
 | `MR_INSTALL_SSO` | `none`, `entra`, `google`, `oidc` or `saml` | No sign-in provider |
@@ -241,7 +241,7 @@ The file is read as text and never run, so `$(...)` is not expanded. A `#` after
 
 - **Everything is checked before anything is written.** An answer that is missing, wrong or refused by the provider ends the run with status 2 and is named. A provider that does not answer is only a warning.
 - **On a running install** use `--sso --non-interactive` or `--reconfigure --non-interactive`. What you do not give stays as it is, so a new client secret needs only `MR_INSTALL_SSO=entra` and `MR_INSTALL_ENTRA_CLIENT_SECRET`, and a change of groups only the two names for groups. `MR_INSTALL_SSO=none` changes nothing; it does not switch sign-in off.
-- **Rules for groups** from the answers apply at once, without a trial. Rules that are there already are never replaced: use the page or the [admin API](sso-configuration.md#entra-groups-and-mindrouter-groups) for that.
+- **Rules for groups** from the answers apply at once, without a trial. Rules that are there already are never replaced: use the page or the [admin API](sso-configuration.md#entra-groups-and-mindrouter-groups) for that. If the answers name other rules, nothing about groups is changed, not even who decides, and the status is 5.
 - **`--sso` without an install** makes a full install and needs `MR_INSTALL_SSO`. It also carries on with an unfinished one. With an unfinished upgrade, or an install made by hand, it stops with status 4: run `./install.sh` first.
 - **Upgrades and takeovers** leave sign-in and groups alone, and say so if the answers name them.
 - **In scripts always use `--non-interactive`**, also where there is a terminal. Without it the installer asks there for every answer that was not given, and without a terminal it stops with status 2.
@@ -258,7 +258,7 @@ The file is read as text and never run, so `$(...)` is not expanded. A `#` after
  "admin_password": "only when generated"}
 ```
 
-`status` is `verify_failed` when the checks at the end failed. `mode` is `install`, `adopt`, `upgrade`, `reconfigure`, `sso`, or `status` when there was nothing to upgrade. `sso` lists the providers that are on and is missing when there is none; `groups` is there only with Entra. On an error, standard output is empty. `--status --json` prints the installed and the running version and the health of each service.
+`status` is `verify_failed` when the exit status is 5. `mode` is `install`, `adopt`, `upgrade`, `reconfigure`, `sso`, or `status` when there was nothing to upgrade. `sso` lists the providers that are on and is missing when there is none; `groups` is there only with Entra. On an error, standard output is empty. `--status --json` prints the installed and the running version and the health of each service.
 
 | Exit status | Meaning |
 |---|---|
@@ -312,6 +312,8 @@ Those in the checkout are in `.gitignore`.
     https://mindrouter.your-site.edu/api/admin/users/1/reset-password
   ```
 
+  If `.admin_api_key` is missing as well, because the first install broke off while it created the administrator, nobody can get in, and the databases are still empty. Start afresh: `docker compose down`, remove the data directory, `.env` and `.install-state`, and run `./install.sh` again.
+
 ## When something fails
 
 The message names the step, and `.install.log` has its full output. Fix the cause and run `./install.sh` again. Common causes:
@@ -325,4 +327,4 @@ The message names the step, and `.install.log` has its full output. Fix the caus
 - **`... does not seem to know this address yet`**: compare the address in the message with the one at the provider, and add it there if it is missing. Nothing has to be changed in MindRouter.
 - **`another ./install.sh runs here at this moment`**: often an earlier run that goes on after its connection froze. Wait for it, or stop it with the command in the message; then start `./install.sh` again.
 - **Nobody can sign in with Entra any more**: the client secret has probably expired. See [sso-configuration.md](sso-configuration.md#when-the-client-secret-expires).
-- **`nginx is published on 127.0.0.1 only`**: only this host reaches MindRouter. Look for `com.docker.network.bridge.host_binding_ipv4` in `docker network inspect mindrouter_mindrouter_network` (or your project's network) or in a Compose override file. Docker's `"ip"` setting in `/etc/docker/daemon.json` is not the cause: it covers only Docker's default `bridge` network, and the stack has its own.
+- **`nginx is published on 127.0.0.1:443 only`**: only this host reaches MindRouter. Look for `com.docker.network.bridge.host_binding_ipv4` in `docker network inspect mindrouter_mindrouter_network` (or your project's network) or in a Compose override file. Docker's `"ip"` setting in `/etc/docker/daemon.json` is not the cause: it covers only Docker's default `bridge` network, and the stack has its own.

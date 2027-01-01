@@ -153,7 +153,12 @@ die() {
   local code=$1
   shift
   printf '\nError: %s\n' "$*" >&2
-  if [ "$code" -eq "$EXIT_FAILED" ] && [ "${STOP_TEXT:-}" = "${CARRY_ON:--}" ]; then printf 'Fix the cause, then start ./install.sh again: it carries on from here.\n' >&2; fi
+  if [ "$code" -eq "$EXIT_FAILED" ]; then
+    case "${STOP_TEXT:-}" in
+      "${CARRY_ON:--}") printf 'Fix the cause, then start ./install.sh again: it carries on from here.\n' >&2 ;;
+      "Nothing is installed yet"*) printf '%s\n' "$STOP_TEXT" >&2 ;;
+    esac
+  fi
   [ ! -s "$LOG_FILE_PATH" ] || printf 'Details: %s\n' "$LOG_FILE_PATH" >&2
   exit "$code"
 }
@@ -1342,7 +1347,7 @@ create_admin() {
   say "failed"
   sed 's/^/    /' "$err" >&2
   rm -f "$err"
-  if [ "$code" -eq 3 ]; then warn "an earlier run created admin already. The password of that run counts; the one of this run was not used"; ADMIN_PASSWORD=; ADMIN_UNSHOWN=0; return 0; fi
+  if [ "$code" -eq 3 ]; then warn "an earlier run created admin already. The password of that run counts; the one of this run was not used. If nobody has it: docs/installer.md, \"Secrets\""; ADMIN_PASSWORD=; ADMIN_UNSHOWN=0; return 0; fi
   ADMIN_UNSHOWN=0
   die "$EXIT_FAILED" "the first admin was not created"
 }
@@ -1360,7 +1365,9 @@ save_groups() {
   WHY=${WHY:-see $LOG_FILE_PATH}
   case "$code" in
     0) say "done" ;;
-    3) say "not changed"; warn "$WHY" ;;
+    # Other rules are there. An install that carries on leaves them; otherwise
+    # a change that was asked for was not made.
+    3) say "not changed"; if [ -n "$RESUME" ]; then warn "$WHY"; else vfail "$WHY"; fi ;;
     *) say "failed"; return 1 ;;
   esac
 }
@@ -2362,7 +2369,7 @@ $(mount_table)
 EOF
   [ -z "$problems" ] || die "$EXIT_REFUSED" "taking over would move data:$(printf '%b' "$problems")
 Fix .env first (deploy/DEPLOYMENT.md, \"Upgrading an install from before 2.9.124\"). Nothing was changed."
-  art=$(getv MRO ARTIFACT_HOST_PATH)
+  art=$(as_compose "$(getv MRO ARTIFACT_HOST_PATH)")
   DATA_DIR=$(dirname "$art")
 
   local old_db new_db
@@ -2484,10 +2491,11 @@ do_upgrade() {
   keep_image "$current-rollback"
   RESUME=upgrade FROM_VERSION=$current RESUME_COMMIT=$new_commit
   # The state and the checkout change together: no stop between them, and when
-  # git fails, nothing is left to carry on with.
+  # git fails, nothing is left to carry on with. Git catches these signals even
+  # when they are ignored here, so it runs apart.
   trap '' INT TERM HUP PIPE
   write_state upgrade "$current"
-  ( run_step "Checking out $ref" git -C "$REPO_DIR" checkout --quiet "$new_commit" ) \
+  ( run_step "Checking out $ref" apart git -C "$REPO_DIR" checkout --quiet "$new_commit" ) \
     || [ "$(git -C "$REPO_DIR" rev-parse HEAD)" = "$new_commit" ] \
     || { cp -p "$BACKUP_DIR/install-state" "$STATE_FILE"; exit "$EXIT_FAILED"; }
   trap stopped INT TERM HUP PIPE
@@ -2925,9 +2933,8 @@ do_reconfigure() {
   say_answers_unused
   load_state_answers
   local url version provider note
-  url=$(env_value APP_BASE_URL) url=${url#*://}
-  HOST=${url%%[:/]*}   # what MindRouter uses now
-  valid_hostname "$HOST" || HOST=$(state_get HOSTNAME)
+  url=$(env_value APP_BASE_URL) url=${url#*://} url=${url%%[:/]*}   # the name MindRouter uses now
+  ! valid_hostname "$url" || HOST=$url
   local old_host=$HOST old_lo=$LIBREOFFICE
   say "This changes the hostname, the certificate or LibreOffice."
   preflight "$DATA_DIR" "" 0
@@ -2938,6 +2945,8 @@ do_reconfigure() {
     drop_typed_ahead
   fi
   q_hostname
+  # Somebody gave the name, so one in .env that is none for the public goes.
+  [ -z "$url" ] || { ! interactive && ! given HOSTNAME; } || old_host=$url
   q_certificate
   q_libreoffice
   say ""

@@ -210,17 +210,17 @@ def test_nothing_is_asked_when_every_answer_was_given(host):
 
 
 def test_a_server_without_a_full_name_is_offered_its_address(untouched):
-    nameless = {"FAKE_HOSTNAME": "mrinstalltest", "FAKE_IP": "172.27.192.238"}
+    nameless = {"FAKE_HOSTNAME": "gateway", "FAKE_IP": "192.0.2.10"}
     dialog = untouched.dialog(env=nameless)
     dialog.expect("This server has no full name yet. Its address is enough for a test.")
-    dialog.answer("Public hostname [172.27.192.238]: ")
+    dialog.answer("Public hostname [192.0.2.10]: ")
     dialog.expect("Certificate file")
     dialog.type(CTRL_C)
     assert dialog.end() == 130
     # Nobody chose it in a run without questions.
     untouched.write_answers(MR_INSTALL_HOSTNAME=None)
     result = untouched.run(env=nameless)
-    assert result.returncode == 2 and "MR_INSTALL_HOSTNAME: 'mrinstalltest' is not a usable" in result.stderr
+    assert result.returncode == 2 and "MR_INSTALL_HOSTNAME: 'gateway' is not a usable" in result.stderr
 
 
 def test_the_end_of_input_stops(untouched):
@@ -586,7 +586,8 @@ def test_the_other_providers_and_who_gets_the_account_admin(untouched):
 def test_a_stop_before_env_leaves_a_fresh_start(host):
     """.env comes after the data directories and the certificate, and the state at once after .env."""
     host.write_answers(MR_INSTALL_DATA_DIR=f"{host.answers}/below-a-file")
-    assert "Creating the data directories" in host.run().stderr
+    stopped = host.run().stderr
+    assert "Creating the data directories" in stopped and "Nothing is installed yet, and your answers were not kept." in stopped
     assert not (host.repo / ".env").exists() and not (host.repo / ".install-state").exists()
     host.write_answers()
     fake = host.bin / "openssl"

@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 import pytest
 import yaml
@@ -224,7 +225,7 @@ def test_version_comparison(host):
 
 
 @pytest.mark.parametrize("name,good", [
-    ("mindrouter.uidaho.edu", True), ("gw.research.example-univ.org", True), ("10.1.2.3", True),
+    ("mindrouter.your-site.edu", True), ("gw.research.example-univ.org", True), ("10.1.2.3", True),
     ("mindrouter.example.edu", False), ("example.com", False), ("localhost", False),
     ("box.localdomain", False), ("gateway", False), ("bad_name.edu", False), ("-x.edu", False),
 ])
@@ -543,17 +544,17 @@ def test_a_busy_port_names_who_holds_it(host, ss, ps, named):
     assert "failed=1" in result.stdout
 
 
-ROUTE = "1.1.1.1 via 172.27.192.1 dev ens192 src 172.27.192.238 uid 0"
+ROUTE = "1.1.1.1 via 192.0.2.1 dev ens192 src 192.0.2.10 uid 0"
 
 
 @pytest.mark.parametrize("full,reverse,offered", [
-    ("gw.research.uidaho.edu", "other.uidaho.edu", "gw.research.uidaho.edu"),  # a full name wins
-    ("mrinstalltest", "mrinstallrocky.nkn.uidaho.edu", "mrinstallrocky.nkn.uidaho.edu"),  # as on the Rocky host
-    ("box.localdomain", "gw.uidaho.edu", "gw.uidaho.edu"),
-    ("mrinstalltest", "", "mrinstalltest"),  # nothing better: refused later, with a message
+    ("gw.research.your-site.edu", "other.your-site.edu", "gw.research.your-site.edu"),  # a full name wins
+    ("gateway", "gw.lab.your-site.edu", "gw.lab.your-site.edu"),  # as on a Rocky Linux host
+    ("box.localdomain", "gw.your-site.edu", "gw.your-site.edu"),
+    ("gateway", "", "gateway"),  # nothing better: refused later, with a message
 ])
 def test_the_offered_hostname_is_a_usable_dns_name(host, full, reverse, offered):
-    getent = f"echo '172.27.192.238  {reverse}'" if reverse else "return 2"
+    getent = f"echo '192.0.2.10  {reverse}'" if reverse else "return 2"
     result = _shell(host, f"hostname() {{ echo {full}; }}; ip() {{ echo '{ROUTE}'; }}; "
                           f"getent() {{ {getent}; }}; default_hostname")
     assert result.stdout == offered
@@ -569,7 +570,7 @@ def _firewalld(zones, default="public"):
 
 
 def test_firewalld_is_checked_in_the_zone_of_the_default_route(host):
-    """The Rocky host's ens192 was in a "management" zone that allowed 443; "public" did not."""
+    """On a Rocky Linux host ens192 was in a "management" zone that allowed 443; "public" did not."""
     fw = _firewalld({"management": ("ens192", "ssh https"), "public": ("", "ssh")})
     result = _shell(host, f"ip() {{ echo '{ROUTE}'; }}; {fw} check_firewall")
     assert "ok  firewalld allows HTTPS (zone management)" in result.stdout
@@ -797,6 +798,8 @@ def test_adopting_keeps_every_password_setting_and_directory(host):
 
 def test_adopting_backs_up_both_databases_before_migrating(host):
     _manual_install(host)
+    env = host.repo / ".env"
+    env.write_text(env.read_text().replace(f"PATH={host.tmp}/old/artifacts", f'PATH="{host.tmp}/old/artifacts"'))
     host.install("--yes")
     dumps = [i for i, c in enumerate(host.calls()) if c.get("dumped")]
     assert [host.calls()[i]["dumped"] for i in dumps] == ["mariadb", "mariadb-archive"]
@@ -997,17 +1000,20 @@ def test_an_upgrade_whose_checkout_fails_leaves_nothing_unfinished(running):
 
 
 def test_ctrl_c_does_not_come_between_the_state_and_the_checkout(running):
-    """Git is stopped with the installer. Unless both ignore it, the next run cannot carry on."""
-    new = _next_version(VERSION)
-    running.release(new)
-    git = running.bin / "git"
-    git.write_text(f'''#!/bin/bash
-if [ "$3" = checkout ]; then kill -INT "$(cat "$2/.install-pid")" $$; fi
-exec "{shutil.which("git")}" "$@"
-''')
-    git.chmod(0o755)
-    running.install()
-    assert running.state_values()["INSTALLED_VERSION"] == new
+    """Git catches it even when its caller ignores it, and would leave half a release."""
+    def edit(maint):
+        (maint / ".gitattributes").write_text("slow.txt filter=slow\n")
+        (maint / "slow.txt").write_text("of the release\n")
+    new, busy = _next_version(VERSION), running.tmp / "busy"
+    running.git("config", "filter.slow.smudge", f"touch '{busy}'; sleep 1; cat")
+    running.release(new, edit=edit)
+    dialog = running.dialog("--yes")
+    end = time.monotonic() + 20
+    while not busy.exists() and time.monotonic() < end:
+        time.sleep(0.02)
+    dialog.type("\x03")
+    assert dialog.end() == 0, dialog.out
+    assert running.state_values()["INSTALLED_VERSION"] == new and running.git("status", "--porcelain") == ""
 
 
 def test_a_moved_checkout_stops_an_unfinished_upgrade(host):
@@ -1053,6 +1059,16 @@ def test_a_certificate_copied_over_the_installers_own_stays(running):
     assert (ssl / "fullchain.crt").read_bytes() == cert.read_bytes() and (ssl / "server.key").read_bytes() == key.read_bytes()
     state = running.state_values()
     assert state["CERTIFICATE"] == "provided" and state["HOSTNAME"] == HOST and running.env_values()["INSTALL_LIBREOFFICE"] == "true"
+
+
+@pytest.mark.parametrize("given,after", [(HOST, HOST), ("", "mindrouter.local")])
+def test_a_given_hostname_replaces_one_that_is_not_public(running, given, after):
+    """Also when it is the one in the state. A run that only renews a certificate changes no address."""
+    _shell(running, 'env_set "$ENV_FILE" APP_BASE_URL https://mindrouter.local AZURE_AD_REDIRECT_URI https://mindrouter.local/login')
+    running.write_answers(MR_INSTALL_HOSTNAME=given)
+    running.install("--reconfigure")
+    env = running.env_values()
+    assert env["APP_BASE_URL"] == f"https://{after}" and env["AZURE_AD_REDIRECT_URI"] == f"https://{after}/login"
 
 
 def test_a_checkout_that_is_ahead_is_not_built_by_reconfigure(running):

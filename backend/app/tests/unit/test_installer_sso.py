@@ -350,8 +350,8 @@ def test_other_rules_that_are_there_already_stay(running):
     running.state["groups"] = there
     running.save()
     result = _sso(running, **RULES)
-    assert result.returncode == 0
-    assert f"!!  there are 1 rules already, so nothing was changed. Change rules here: https://{HOST}/admin/group-rules" in result.stdout
+    assert result.returncode == 5   # what was asked for was not done
+    assert f"XX  there are 1 rules already, so nothing was changed. Change rules here: https://{HOST}/admin/group-rules" in result.stdout
     assert running.state["groups"]["rules"] == there["rules"]
 
 
