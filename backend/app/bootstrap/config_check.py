@@ -191,6 +191,9 @@ def _check_sso(c: _Checker, settings, origin: str | None) -> None:
     uris = []
     if settings.azure_ad_enabled:
         uris.append(("AZURE_AD_REDIRECT_URI", settings.azure_ad_redirect_uri))
+        if not (settings.azure_ad_client_secret or "").strip():
+            # Not an error: the install works, and an upgrade must not stop here.
+            c.warning("AZURE_AD_CLIENT_SECRET", "is not set: nobody can sign in with Microsoft Entra without it.")
     if settings.google_sso_enabled and settings.google_sso_redirect_uri:
         uris.append(("GOOGLE_SSO_REDIRECT_URI", settings.google_sso_redirect_uri))
     if settings.oidc_sso_enabled and settings.oidc_sso_redirect_uri:
