@@ -203,10 +203,11 @@ async def test_base64_is_what_openai_sends(world):
 
 
 async def test_a_long_list_is_sent_in_groups(world):
-    """Ollama works on all texts of a request at once, and a real one failed with 3,000."""
-    texts = [f"{'x' * (n % 7)} {n}" for n in range(2500)]
+    """Ollama works on all texts of a request at once: a real one failed with one list
+    of 3,000, and with 16 lists of 1,000 at the same moment."""
+    texts = [f"{'x' * (n % 7)} {n}" for n in range(250)]
     answer = await world.ask("/v1/embeddings", input=texts)
-    assert [len(body["input"]) for _, body in world.sent] == [1000, 1000, 500]
+    assert [len(body["input"]) for _, body in world.sent] == [100, 100, 50]
     assert answer["data"] == [
         {"object": "embedding", "embedding": vector(t), "index": i} for i, t in enumerate(texts)]
     assert answer["usage"]["prompt_tokens"] == world.row["prompt"] == sum(len(t.split()) + 2 for t in texts)
@@ -214,7 +215,7 @@ async def test_a_long_list_is_sent_in_groups(world):
 
 async def test_the_sum_of_the_groups_fits_its_column(world):
     world.server = lambda body: (200, {**an_ollama(body)[1], "prompt_eval_count": 2**30 - 1})
-    await world.ask("/v1/embeddings", input=["a"] * 2001)
+    await world.ask("/v1/embeddings", input=["a"] * 201)
     assert (len(world.sent), world.row["prompt"]) == (3, 2**30 - 1)
 
 
@@ -303,9 +304,9 @@ PROCESS_ENDED = 'do embedding request: Post "http://127.0.0.1:41234/v1/embedding
 async def test_ollamas_own_fault_goes_to_another_server(world, said, group):
     """It says 400 for these too. The client did nothing wrong."""
     world.server = lambda body: an_ollama(body) if world.servers > 1 or len(world.sent) < group else (400, {"error": said})
-    texts = ["a"] * 1500
+    texts = ["a"] * 150
     answer = await world.ask("/v1/embeddings", input=texts)
-    assert (len(answer["data"]), world.row["server"], len(world.sent)) == (1500, 2, group + 2)
+    assert (len(answer["data"]), world.row["server"], len(world.sent)) == (150, 2, group + 2)
     world.registry.report_live_failure.assert_awaited_once_with(1)
     world.scheduler.on_job_failed.assert_awaited_once()
 

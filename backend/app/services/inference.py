@@ -231,9 +231,9 @@ async def _tiktoken_estimate(request: "CanonicalChatRequest") -> int:
 # Hard cap on max_tokens to prevent any single response from being excessively large
 _MAX_OUTPUT_TOKENS = 65536
 
-# Texts in one request to Ollama's /api/embed. It works on all of them at the
-# same time, and with about 3,000 it ran out of connections to its own model process.
-OLLAMA_EMBED_TEXTS = 1000
+# Texts in one request to Ollama's /api/embed. It opens a connection to its own model
+# process for every text at once: one list of 3,000, or 16 of 1,000, were too many.
+OLLAMA_EMBED_TEXTS = 100
 # What its 400 says when it could not reach its own model process. Every other 400
 # counts as the client's: held against the server, a few would switch it off for all.
 _OLLAMA_EMBED_SERVER_FAULT = re.compile(
