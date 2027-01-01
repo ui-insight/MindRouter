@@ -18,6 +18,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import secrets
 from datetime import datetime, timezone
 from typing import Optional
@@ -172,6 +173,24 @@ async def _fitting_rules(
     return None, [], f"{problem} Nobody is moved without an answer."
 
 
+def _log_refused_code(response: httpx.Response) -> None:
+    """Say why Entra did not exchange the sign-in code: an expired client
+    secret, for example, is error number 7000222. Only its short error and the
+    numbers are logged, because its description can repeat what was sent."""
+    try:
+        answer = response.json()
+        error, numbers = answer.get("error"), answer.get("error_codes")
+    except (ValueError, AttributeError):
+        error = numbers = None
+    if not isinstance(error, str) or not re.fullmatch(r"[A-Za-z_]{1,60}", error):
+        error = None
+    numbers = [n for n in numbers if isinstance(n, int)] if isinstance(numbers, list) else []
+    logger.warning(
+        "sso_code_refused provider=azure status=%s error=%s error_codes=%s",
+        response.status_code, error, ",".join(map(str, numbers)) or None,
+    )
+
+
 def _get_serializer() -> URLSafeTimedSerializer:
     """Get a timed serializer for CSRF state and session cookies."""
     settings = get_settings()
@@ -302,6 +321,7 @@ async def azure_callback(
     async with httpx.AsyncClient() as client:
         token_response = await client.post(token_url, data=token_data)
         if token_response.status_code != 200:
+            _log_refused_code(token_response)
             return RedirectResponse(
                 url="/login?error=Failed+to+exchange+authorization+code",
                 status_code=302,
