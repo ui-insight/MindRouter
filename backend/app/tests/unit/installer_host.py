@@ -28,6 +28,21 @@ VERSION = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["versi
 HOST = "gateway.mindrouter-test.edu"
 
 
+def _knows_names(program):
+    """Can this openssl say whether a certificate names a host? LibreSSL cannot."""
+    said = subprocess.run([program, "x509", "-help"], capture_output=True, text=True)
+    return "-checkhost" in said.stdout + said.stderr
+
+
+# The pretend host gets an OpenSSL as on Linux when there is one.
+OPENSSL = shutil.which("openssl")
+KNOWS_NAMES = False
+for _program in (OPENSSL, "/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl"):
+    if _program and os.path.exists(_program) and _knows_names(_program):
+        OPENSSL, KNOWS_NAMES = _program, True
+        break
+
+
 def next_version(version, step=1):
     major, minor, patch = (int(x) for x in version.split("."))
     return f"{major}.{minor}.{patch + step}"
@@ -165,6 +180,10 @@ def by_id(cid):
             return svc, c
     return None, None
 
+
+if any(re.match("MR_INSTALL_.*(PASSWORD|SECRET)$", name) for name in os.environ):
+    print("a secret answer was handed on to docker", file=sys.stderr)
+    finish(95)
 
 if argv[:1] == ["info"]:
     if st.get("daemon_down"):
@@ -347,7 +366,7 @@ finish(98)
 '''
 
 FAKE_CURL = r'''
-import json, os, re, sys
+import json, os, re, sys, time
 
 with open(os.environ["FAKE_STATE"]) as f:
     st = json.load(f)
@@ -357,6 +376,8 @@ config = sys.stdin.read() if "--config" in args else ""
 with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(json.dumps({"curl": args, "config_has_header": "Authorization" in config}) + "\n")
 if not url.startswith(tuple("https://" + name + "/" for name in os.environ["FAKE_HOST"].split())):
+    if os.environ.get("FAKE_SLOW_NETWORK"):
+        time.sleep(0.3)
     sys.exit(0)  # the build's download sites
 code = "200"
 if url.endswith("/api/admin/nodes"):
@@ -401,6 +422,7 @@ class Host:
         _write_exe(self.bin / "docker", f"#!{python} -I\n" + FAKE_DOCKER)
         _write_exe(self.bin / "curl", f"#!{python} -I\n" + FAKE_CURL)
         _write_exe(self.bin / "sudo", FAKE_SUDO)
+        _write_exe(self.bin / "openssl", f'#!/bin/bash\nexec "{OPENSSL}" "$@"\n')
         _write_exe(self.bin / "ss", '#!/bin/bash\nprintf "%s" "${FAKE_SS:-}"\n')
         _write_exe(self.bin / "getent", "#!/bin/bash\nexit 0\n")
         _write_exe(self.bin / "df", '#!/bin/bash\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\n'
@@ -620,11 +642,20 @@ def shell(host, script, env=None):
                           timeout=60)
 
 
-def make_cert(host, name, cn=HOST):
+def openssl(*args):
+    subprocess.run(["openssl", *map(str, args)], check=True, capture_output=True)
+
+
+def make_cert(host, name, cn=HOST, issuer=None):
+    """A certificate and key for cn: self-signed, or signed by an authority of that name."""
     key, cert = host.tmp / f"{name}.key", host.tmp / f"{name}.crt"
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "90", "-subj", f"/CN={cn}",
-                    "-addext", f"subjectAltName=DNS:{cn}", "-keyout", str(key), "-out", str(cert)],
-                   check=True, capture_output=True)
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "90", "-subj", f"/CN={cn}",
+            "-addext", f"subjectAltName=DNS:{cn}", "-keyout", key, "-out", cert)
+    if issuer:
+        ca_cert, ca_key = make_cert(host, f"{name}-ca", cn=issuer)
+        request, names = host.tmp / f"{name}.csr", host.tmp / f"{name}.ext"
+        names.write_text(f"subjectAltName=DNS:{cn}\n")
+        openssl("req", "-new", "-key", key, "-subj", f"/CN={cn}", "-out", request)
+        openssl("x509", "-req", "-in", request, "-CA", ca_cert, "-CAkey", ca_key, "-CAcreateserial", "-days", "90",
+                "-extfile", names, "-out", cert)
     return cert, key
-
-

@@ -143,7 +143,7 @@ EOF
 # --- output ---------------------------------------------------------------------
 
 JSON=0
-exec 3>&1
+exec 3>&1 4>&2   # the screen, also while the output of a step goes to the log
 say() { printf '%s\n' "$*" >&3; }
 ok() { printf '  ok  %s\n' "$*" >&3; }
 warn() { printf '  !!  %s\n' "$*" >&3; }
@@ -170,13 +170,39 @@ run_step() {  # description command...
   shift
   printf '%s... ' "$desc" >&3
   log "--- $desc: $*"
-  if "$@" >>"$LOG_FILE_PATH" 2>&1; then
+  if "$@" </dev/null >>"$LOG_FILE_PATH" 2>&1; then
     say "done"
     return 0
   fi
   say "failed"
   tail -n 25 "$LOG_FILE_PATH" | sed 's/^/    /' >&2
   die "$EXIT_FAILED" "$desc failed."
+}
+
+# --- stopping -------------------------------------------------------------------
+
+ADMIN_UNSHOWN=0                    # 1: a generated password waits for the JSON summary
+STOP_TEXT="Nothing was changed."   # what a stop means at this moment
+CARRY_ON="Start ./install.sh again: it carries on from here. Details: $LOG_FILE_PATH"
+TTY_SAVED=                         # the terminal's settings while its echo is off
+
+stopped() {  # Ctrl-C, the end of input, a closed terminal
+  set +e
+  trap '' INT TERM HUP
+  printf '\n\nStopped. %s\n' "$STOP_TEXT" >&4
+  exit 130
+}
+
+at_exit() {  # however the run ends
+  local code=$?
+  set +e
+  trap '' INT TERM HUP PIPE
+  [ -z "$TTY_SAVED" ] || stty "$TTY_SAVED" 2>/dev/null
+  rm -f "$ENV_FILE.tmp" "$SSL_DIR/fullchain.crt.tmp" "$SSL_DIR/server.key.tmp"
+  if [ "$ADMIN_UNSHOWN" -eq 1 ]; then
+    printf 'The password made for admin was not shown. Set a new one: docs/installer.md, "Secrets".\n' >&4
+  fi
+  exit "$code"
 }
 
 # --- small helpers --------------------------------------------------------------
@@ -202,7 +228,7 @@ trim() {  # text without spaces, tabs and line ends around it
 }
 
 abspath() {  # path relative to where the installer was started
-  case "$1" in ''|/*) printf '%s' "$1" ;; *) printf '%s/%s' "$START_DIR" "$1" ;; esac
+  case "$1" in ''|/*) printf '%s' "$1" ;; \~/*) printf '%s/%s' "${HOME:-}" "${1#*/}" ;; *) printf '%s/%s' "$START_DIR" "$1" ;; esac
 }
 is_yes() { case "$(lower "${1:-}")" in y|yes|true|1|on) return 0 ;; esac; return 1; }
 
@@ -412,39 +438,137 @@ answer() {  # name [secret] -> value, status 1 when not given
 
 interactive() { [ "$NONINTERACTIVE" -eq 0 ]; }
 
-ask() {  # answer-name prompt default -> value
-  local value
-  if value=$(answer "$1"); then printf '%s' "${value:-$3}"; return 0; fi
-  if ! interactive; then printf '%s' "$3"; return 0; fi
-  [ -t 0 ] || die "$EXIT_USAGE" "no terminal to ask on; use --non-interactive with --answers"
-  if [ -n "$3" ]; then printf '%s [%s]: ' "$2" "$3" >&3; else printf '%s: ' "$2" >&3; fi
-  IFS= read -r value || value=
-  printf '%s' "${value:-$3}"
+# One question: the answer given up front, else what is typed, else the default.
+# The check may tidy ANSWER up; when it refuses, it sets WHY. Then a typed
+# answer is asked for again, and a given one ends the run.
+ANSWER=
+WHY=
+GIVEN=0    # 1: the last answer was given up front
+TYPED=0    # 1: something was typed, so a summary follows
+RETYPE=0   # 1: a line of the summary changes, so given answers do not count
+ask() {  # answer-name prompt default check [secret] -> ANSWER
+  local status
+  while :; do
+    WHY='' GIVEN=0
+    if [ "$RETYPE" -eq 0 ]; then
+      status=0
+      ANSWER=$(answer "$1" "${5:-}") || status=$?
+      [ "$status" -lt 2 ] || exit "$status"  # the message is out already
+      [ "$status" -ne 0 ] || GIVEN=1
+    fi
+    if [ "$GIVEN" -eq 0 ]; then
+      if interactive; then read_answer "$2" "$3" "${5:-}"; else ANSWER=; fi
+    fi
+    ANSWER=${ANSWER:-$3}
+    "$4" && return 0
+    if [ "$GIVEN" -eq 1 ] || ! interactive; then die "$EXIT_USAGE" "MR_INSTALL_$1: $WHY"; fi
+    complain "$WHY"
+  done
 }
 
-ask_secret() {  # answer-name prompt -> value (blank allowed)
-  local value status=0
-  value=$(answer "$1" secret) || status=$?
-  [ "$status" -lt 2 ] || exit "$status"  # the message is out already
-  if [ "$status" -eq 0 ]; then printf '%s' "$value"; return 0; fi
-  interactive || return 0
+read_answer() {  # prompt default [secret] -> ANSWER; the end of input stops the run
   [ -t 0 ] || die "$EXIT_USAGE" "no terminal to ask on; use --non-interactive with --answers"
-  # read prints the prompt itself, after turning echo off, so keys typed or
-  # pasted the moment the prompt appears are not shown.
-  IFS= read -r -s -p "$2: " value || value=
-  printf '\n' >&2
-  printf '%s' "$value"
+  TYPED=1
+  if [ "${3:-}" != secret ]; then
+    printf '%s: ' "$1${2:+ [$2]}" >&3
+    IFS= read -r ANSWER || stopped
+    ANSWER=$(trim "$ANSWER")
+    return
+  fi
+  # The echo goes off before the prompt appears, so that nothing typed or
+  # pasted at that moment is shown.
+  TTY_SAVED=$(stty -g)
+  stty -echo
+  printf '%s: ' "$1" >&3
+  IFS= read -r ANSWER || stopped
+  printf '\n' >&3
+  ANSWER=${ANSWER%$'\r'}
+  drop_typed_ahead
+}
+
+# Throws away keys pressed or pasted before the next question appears.
+drop_typed_ahead() {
+  interactive && [ -t 0 ] || return 0
+  [ -n "$TTY_SAVED" ] || TTY_SAVED=$(stty -g)
+  stty -icanon -echo min 0 time 1
+  while [ "$(dd bs=4096 count=1 2>/dev/null | wc -c)" -gt 0 ]; do :; done
+  stty "$TTY_SAVED"
+  TTY_SAVED=
+}
+
+complain() { local nl=$'\n'; warn "${1//$nl/$nl      }"; }
+
+intro() {  # answer-name text: above a question, when a person will see it
+  interactive || return 0
+  if [ "$RETYPE" -eq 0 ] && answer "$1" >/dev/null; then return 0; fi
+  say ""
+  say "$2"
+}
+
+# The checks: each reads ANSWER, may tidy it up, and says in WHY what is wrong.
+chk_hostname() {
+  ANSWER=$(lower "$ANSWER")
+  ANSWER=${ANSWER#https://} ANSWER=${ANSWER#http://} ANSWER=${ANSWER%%/*}
+  valid_hostname "$ANSWER" || WHY="'$ANSWER' is not a usable public hostname (a full DNS name or an IPv4 address; not localhost or an example.* domain)"
+  [ -z "$WHY" ]
+}
+
+chk_certificate() {
+  ANSWER=$(abspath "$ANSWER")
+  [ -n "$ANSWER" ] || return 0
+  if [ ! -f "$ANSWER" ] || [ ! -r "$ANSWER" ]; then WHY="cannot read the certificate $ANSWER"
+  elif ! openssl x509 -inform PEM -in "$ANSWER" -noout 2>/dev/null; then WHY="$ANSWER is not a PEM certificate"; fi
+  [ -z "$WHY" ]
+}
+
+chk_key() {  # of the certificate $CERT
+  ANSWER=$(abspath "$ANSWER")
+  if [ ! -f "$ANSWER" ] || [ ! -r "$ANSWER" ]; then WHY="cannot read the key ${ANSWER:-(none given)}"
+  elif grep -q ENCRYPTED "$ANSWER"; then
+    WHY="$ANSWER has a passphrase, and nobody is there to type it when nginx starts."$'\n'"Make a copy without one and enter that: openssl pkey -in $ANSWER -out NEW-FILE"
+  elif ! openssl pkey -inform PEM -passin pass: -in "$ANSWER" -noout </dev/null 2>/dev/null; then WHY="$ANSWER is not a private key"
+  elif ! same_key "$CERT" "$ANSWER"; then WHY="the key $ANSWER does not belong to the certificate $CERT"; fi
+  [ -z "$WHY" ]
+}
+
+chk_data_dir() {
+  ANSWER=${ANSWER%/}
+  case "$ANSWER/" in
+    "$REPO_DIR"/*) WHY="keep the data directory outside the checkout, so git cannot touch it" ;;
+    *[[:space:]]#*|*[:\$\'\"\\]*) WHY="the data directory must not contain ' #', a colon, \$, quotes or backslashes" ;;  # special in .env
+    /?*) ;;
+    *) WHY="the data directory must be an absolute path (one that starts with /)" ;;
+  esac
+  local dir
+  for dir in "$ANSWER/mariadb" "$ANSWER/archive-db"; do
+    [ -z "$WHY" ] && [ -d "$dir" ] || continue
+    [ -z "$(ls -A "$dir" 2>/dev/null || as_root_quiet ls -A "$dir" 2>/dev/null || echo unreadable)" ] \
+      || WHY="$dir is not empty. A new install cannot open a database that is there already: enter another directory."
+  done
+  [ -z "$WHY" ]
+}
+
+chk_password() {  # the limits of backend/app/bootstrap/first_admin.py
+  [ -z "$ANSWER" ] || [ ${#ANSWER} -ge 12 ] || WHY="the admin password must have at least 12 characters"
+  [ ${#ANSWER} -le 1024 ] || WHY="the admin password must have at most 1024 characters"
+  [ -z "$WHY" ]
+}
+
+chk_yes_no() {
+  case "$(lower "$ANSWER")" in
+    y|yes|true|1|on) ANSWER=yes ;;
+    n|no|false|0|off) ANSWER=no ;;
+    *) WHY="Please type yes or no."; return 1 ;;
+  esac
 }
 
 confirm() {  # prompt -> 0 for yes
   is_yes "$ASSUME_YES" && return 0
   is_yes "$(answer ADOPT 2>/dev/null || true)" && return 0
-  interactive || return 1
-  [ -t 0 ] || return 1
-  local reply
-  printf '%s [y/N]: ' "$1" >&3
-  IFS= read -r reply || reply=
-  is_yes "$reply"
+  interactive && [ -t 0 ] || return 1
+  drop_typed_ahead
+  read_answer "$1" "y/N"
+  is_yes "$ANSWER"
 }
 
 # --- state ------------------------------------------------------------------------
@@ -476,6 +600,7 @@ write_state() {  # last-run version
   } >"$STATE_FILE.tmp"
   chmod 644 "$STATE_FILE.tmp"
   mv "$STATE_FILE.tmp" "$STATE_FILE"
+  if [ -n "$RESUME" ]; then STOP_TEXT=$CARRY_ON; else STOP_TEXT="MindRouter is installed; only the last checks are missing."; fi
 }
 
 # --- preflight ------------------------------------------------------------------
@@ -569,12 +694,16 @@ free_gb() {  # directory (or its nearest existing parent)
   df -Pk "$d" | awk 'NR==2 {printf "%d", $4/1048576}'
 }
 
-check_disk() {  # data directory
+check_disk() {
   local root gb
   root=$($DOCKER info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
   gb=$(free_gb "$root")
   if [ "$gb" -lt 10 ]; then pf_fail "only $gb GB free for Docker images in $root (10 GB needed)"
   else ok "$gb GB free for images in $root"; fi
+}
+
+check_data_space() {  # data directory
+  local gb
   gb=$(free_gb "$1")
   if [ "$gb" -lt 20 ]; then warn "only $gb GB free for data under $1; the databases grow with use"
   else ok "$gb GB free for data under $1"; fi
@@ -661,12 +790,13 @@ preflight_basics() {
   BASICS_DONE=1
 }
 
-preflight() {  # data-dir host strict-checkout
+preflight() {  # data-dir host strict-checkout (data-dir and host blank: not known yet)
   preflight_basics
   say ""
   say "Checking ports, disk and network..."
   check_ports
-  check_disk "$1"
+  check_disk
+  [ -z "$1" ] || check_data_space "$1"
   check_memory
   [ -z "$2" ] || check_dns "$2"
   check_firewall
@@ -767,8 +897,8 @@ EOF
 # have are kept at the end.
 write_env() {
   local tmp line key written=" " extra=
-  tmp=$(mktemp "$REPO_DIR/.env.XXXXXX")
-  chmod 600 "$tmp"
+  tmp="$ENV_FILE.tmp"
+  (umask 077 && rm -f "$tmp" && : >"$tmp")
   {
     echo "# Written by install.sh $(repo_version) on $(date -u '+%Y-%m-%d'). Settings for"
     echo "# docker-compose.prod.yml; see .env.prod.example for what each one does."
@@ -848,42 +978,77 @@ EOF
 
 # --- certificate --------------------------------------------------------------------
 
-# Before anything is written, so that a run with a wrong path leaves nothing
-# behind and can simply be repeated.
-check_certificate() {  # cert key (cert blank: self-signed, nothing to check)
-  [ -n "$1" ] || return 0
-  [ -r "$1" ] || die "$EXIT_USAGE" "cannot read the certificate $1"
-  [ -r "$2" ] || die "$EXIT_USAGE" "cannot read the key ${2:-(none given)}"
-  openssl x509 -in "$1" -noout 2>/dev/null || die "$EXIT_USAGE" "$1 is not a PEM certificate"
+CERT=          # the new certificate and key; blank: self-signed
+KEY=
+KEEP_CERT=1    # 1: the pair in nginx/ssl stays
+CERT_FILE="$SSL_DIR/fullchain.crt"
+CERT_KEY="$SSL_DIR/server.key"
+
+same_key() {  # certificate key: do they belong together?
   local a b
-  a=$(openssl x509 -in "$1" -noout -pubkey 2>/dev/null | openssl sha256)
-  b=$(openssl pkey -in "$2" -pubout 2>/dev/null | openssl sha256) || die "$EXIT_USAGE" "$2 is not a private key"
-  [ "$a" = "$b" ] || die "$EXIT_USAGE" "the key $2 does not belong to the certificate $1"
+  a=$(openssl x509 -in "$1" -noout -pubkey 2>/dev/null) \
+    && b=$(openssl pkey -passin pass: -in "$2" -pubout </dev/null 2>/dev/null) && [ "$a" = "$b" ]
 }
 
-install_certificate() {  # cert key, checked before (both blank: self-signed)
+cert_kind() {  # file -> self-signed or provided
+  local issuer subject
+  issuer=$(openssl x509 -in "$1" -noout -issuer 2>/dev/null | sed 's/^issuer=//')
+  subject=$(openssl x509 -in "$1" -noout -subject 2>/dev/null | sed 's/^subject=//')
+  if [ -n "$issuer" ] && [ "$issuer" = "$subject" ]; then echo self-signed; else echo provided; fi
+}
+
+cert_faults() {  # file -> what browsers will not like about it, a line each
+  local check=-checkhost
+  ! is_ip "$HOST" || check=-checkip
+  openssl x509 -in "$1" -noout -checkend 2592000 >/dev/null 2>&1 || echo "the certificate expires within 30 days"
+  case "$(openssl x509 -in "$1" -noout "$check" "$HOST" 2>/dev/null)" in
+    *"NOT match"*) echo "the certificate does not name $HOST; browsers will reject it" ;;
+  esac
+}
+
+# Can the pair in nginx/ssl stay? One that the installer made only while it
+# names the host and is valid. (A key only root can read is not compared.)
+cert_can_stay() {
+  [ -s "$CERT_FILE" ] && [ -s "$CERT_KEY" ] || return 1
+  [ ! -r "$CERT_KEY" ] || same_key "$CERT_FILE" "$CERT_KEY" || return 1
+  CERT_KIND=${CERT_KIND:-$(cert_kind "$CERT_FILE")}
+  [ "$CERT_KIND" != self-signed ] || [ -z "$(cert_faults "$CERT_FILE")" ]
+}
+
+review_certificate() {  # the chosen certificate against HOST, which may be new
+  local file=$CERT line
+  if [ "$KEEP_CERT" -eq 1 ]; then
+    if cert_can_stay; then file=$CERT_FILE; else KEEP_CERT=0; fi
+  fi
+  [ -n "$file" ] || return 0
+  while IFS= read -r line; do [ -z "$line" ] || warn "$line"; done <<<"$(cert_faults "$file")"
+}
+
+# Installs CERT and KEY, or a self-signed pair. Both new files are complete
+# before the old ones move to SAVED.
+install_certificate() {
   mkdir -p "$SSL_DIR"
-  if [ -z "$1" ]; then
+  if [ -z "$CERT" ]; then
     local san="DNS:$HOST"
-    is_ip "$HOST" && san="IP:$HOST"
+    ! is_ip "$HOST" || san="IP:$HOST"
     run_step "Creating a self-signed certificate for $HOST" \
       openssl req -x509 -newkey rsa:2048 -sha256 -days 825 -nodes \
-        -keyout "$SSL_DIR/server.key" -out "$SSL_DIR/fullchain.crt" \
-        -subj "/CN=$HOST" -addext "subjectAltName=$san"
-    chmod 600 "$SSL_DIR/server.key"
+        -keyout "$CERT_KEY.tmp" -out "$CERT_FILE.tmp" -subj "/CN=$HOST" -addext "subjectAltName=$san"
     CERT_KIND=self-signed
-    return
+  else
+    cp "$CERT" "$CERT_FILE.tmp"
+    (umask 077 && cp "$KEY" "$CERT_KEY.tmp")
+    CERT_KIND=provided
   fi
-  openssl x509 -in "$1" -noout -checkend 2592000 >/dev/null 2>&1 || warn "the certificate expires within 30 days"
-  local check=-checkhost
-  is_ip "$HOST" && check=-checkip
-  if ! openssl x509 -in "$1" -noout "$check" "$HOST" 2>/dev/null | has_line 'does match'; then
-    warn "the certificate does not name $HOST; browsers will reject it"
+  chmod 600 "$CERT_KEY.tmp"
+  if [ -e "$CERT_FILE" ] || [ -e "$CERT_KEY" ]; then
+    [ -n "$SAVED" ] || new_config_backup install
+    [ ! -e "$CERT_FILE" ] || mv "$CERT_FILE" "$SAVED/"
+    [ ! -e "$CERT_KEY" ] || mv "$CERT_KEY" "$SAVED/"
+    ok "the certificate that was in nginx/ssl is now in $SAVED"
   fi
-  cp "$1" "$SSL_DIR/fullchain.crt.tmp" && mv "$SSL_DIR/fullchain.crt.tmp" "$SSL_DIR/fullchain.crt"
-  (umask 077 && cp "$2" "$SSL_DIR/server.key.tmp") && mv "$SSL_DIR/server.key.tmp" "$SSL_DIR/server.key"
-  chmod 600 "$SSL_DIR/server.key"
-  CERT_KIND=provided
+  mv "$CERT_FILE.tmp" "$CERT_FILE"
+  mv "$CERT_KEY.tmp" "$CERT_KEY"
   ok "certificate installed"
 }
 
@@ -1004,8 +1169,9 @@ create_admin() {
     rm -f "$err"
     say "done"
     # Shown now as well as at the end, so a later failure cannot lose it.
-    if [ "$ADMIN_PASSWORD_GENERATED" -eq 1 ] && [ "$JSON" -eq 0 ]; then
-      say "  Admin login admin, password $ADMIN_PASSWORD (shown once more at the end; store it)"
+    if [ "$ADMIN_PASSWORD_GENERATED" -eq 1 ]; then
+      if [ "$JSON" -eq 1 ]; then ADMIN_UNSHOWN=1
+      else say "  Admin login admin, password $ADMIN_PASSWORD (shown once more at the end; store it)"; fi
     fi
     return 0
   fi
@@ -1086,6 +1252,7 @@ summary() {  # mode
       [ -z "$BACKUP_DIR" ] || printf ', "backup_dir": %s' "$(json_str "$BACKUP_DIR")"
       printf '}\n'
     }
+    ADMIN_UNSHOWN=0
     return
   fi
   say ""
@@ -1195,72 +1362,194 @@ new_backup_dir() {  # label -> path
   printf '%s' "$dir"
 }
 
+SAVED=
+new_config_backup() {  # label -> SAVED, a private folder for the files this run replaces
+  SAVED="$CONFIG_BACKUPS/$(date '+%Y%m%d-%H%M%S')-$1"
+  mkdir -p "$CONFIG_BACKUPS"
+  chmod 700 "$CONFIG_BACKUPS"
+  mkdir -m 700 "$SAVED"
+}
+
+# --- the questions -----------------------------------------------------------------------
+#
+# One function for each, so that the summary can ask it again. --reconfigure
+# uses them too; the values present are then the defaults.
+
+q_hostname() {
+  local offer=${HOST:-$(default_hostname)} text="The name people will type in their browser."
+  if interactive && ! valid_hostname "$offer"; then
+    offer=$(route_field src || true)
+    text="$text"$'\n'"This server has no full name yet.${offer:+ Its address is enough for a test.}"
+  fi
+  intro HOSTNAME "$text"
+  ask HOSTNAME "Public hostname" "$offer" chk_hostname
+  HOST=$ANSWER
+  check_dns "$HOST"
+}
+
+q_certificate() {
+  local prompt="Certificate file (Enter = make one for testing)"
+  KEEP_CERT=0
+  if cert_can_stay; then KEEP_CERT=1 prompt="Certificate file [nginx/ssl/fullchain.crt, already here]"; fi
+  intro TLS_CERT "Certificate for HTTPS: a PEM file with the full chain. Without one the installer
+makes its own. That is enough for a test, but browsers will show a warning."
+  ask TLS_CERT "$prompt" "" chk_certificate
+  CERT=$ANSWER KEY=
+  if [ -n "$CERT" ]; then
+    KEEP_CERT=0
+    ask TLS_KEY "Private key that belongs to it" "" chk_key
+    KEY=$ANSWER
+  fi
+  review_certificate
+}
+
+q_data() {
+  intro DATA_DIR "Databases, uploaded files, logs and backups go here. They grow with use."
+  ask DATA_DIR "Data directory" "${DATA_DIR:-$DEFAULT_DATA_DIR}" chk_data_dir
+  DATA_DIR=$ANSWER
+  check_data_space "$DATA_DIR"
+}
+
+q_password() {
+  intro ADMIN_PASSWORD 'Password of the first administrator, whose name is "admin". At least 12
+characters. You do not see it while you type.'
+  while :; do
+    ask ADMIN_PASSWORD "Password (Enter = make one and show it at the end)" "" chk_password secret
+    ADMIN_PASSWORD=$ANSWER
+    [ -n "$ADMIN_PASSWORD" ] && [ "$GIVEN" -eq 0 ] || break
+    read_answer "The same password again" "" secret
+    [ "$ANSWER" != "$ADMIN_PASSWORD" ] || break
+    complain "The two passwords are not the same. Please enter it again."
+  done
+  ADMIN_PASSWORD_GENERATED=0
+  [ -n "$ADMIN_PASSWORD" ] || { ADMIN_PASSWORD=$(gen_password); ADMIN_PASSWORD_GENERATED=1; }
+}
+
+q_libreoffice() {
+  intro LIBREOFFICE "LibreOffice lets the OCR service read Word, Excel and PowerPoint files. Without
+it the image is much smaller. You can change this later."
+  ask LIBREOFFICE "Include LibreOffice? (yes/no)" "$(yes_or_no "$LIBREOFFICE")" chk_yes_no
+  if [ "$ANSWER" = yes ]; then LIBREOFFICE=true; else LIBREOFFICE=false; fi
+}
+yes_or_no() { if [ "$1" = true ]; then echo yes; else echo no; fi; }
+
+PLAN_LINES=5   # the lines of the summary that can be changed
+plan() {
+  local cert=$CERT admin=", with your password"
+  if [ "$KEEP_CERT" -eq 1 ]; then cert="nginx/ssl/fullchain.crt, already here"; fi
+  if [ "$ADMIN_PASSWORD_GENERATED" -eq 1 ]; then admin="; the password is made now and shown at the end"; fi
+  say ""
+  say "Please check. Nothing has been changed yet."
+  say "  1  Address         https://$HOST"
+  say "  2  Certificate     ${cert:-made by the installer, for testing}"
+  say "  3  Data            $DATA_DIR"
+  say "  4  Administrator   admin$admin"
+  say "  5  LibreOffice     $(yes_or_no "$LIBREOFFICE")"
+}
+
+change_line() {  # number: asks the question behind that line of the summary again
+  case "$1" in
+    1) q_hostname; review_certificate ;;
+    2) q_certificate ;;
+    3) q_data ;;
+    4) q_password ;;
+    5) q_libreoffice ;;
+  esac
+}
+
+chk_go() {
+  [[ $ANSWER =~ ^[0-9]+$ ]] && [ "$ANSWER" -ge 1 ] && [ "$ANSWER" -le "$PLAN_LINES" ] && return 0
+  chk_yes_no || { WHY="Please type yes, no or a number from 1 to $PLAN_LINES."; return 1; }
+}
+
+# The summary and the last question, when anything was typed. A run that got
+# all answers up front goes on without.
+go_ahead() {
+  local rest=" and asks nothing more."
+  if [ "$(id -u)" -ne 0 ]; then
+    if [ "$DOCKER" != docker ]; then rest=". sudo may ask for your password again."
+    elif ! sudo -n true 2>/dev/null; then rest=". sudo may ask for your password."; fi
+  fi
+  while [ "$TYPED" -eq 1 ]; do
+    plan
+    say ""
+    say "The installation takes a while$rest"
+    drop_typed_ahead
+    RETYPE=1
+    ask INSTALL_NOW "Install now? (yes, no, or a number to change that line)" yes chk_go
+    case "$ANSWER" in
+      yes) break ;;
+      no) say "Nothing was changed."; exit "$EXIT_REFUSED" ;;
+      *) change_line "$ANSWER" ;;
+    esac
+  done
+  RETYPE=0
+}
+
+ask_everything() {
+  if interactive; then
+    say ""
+    say "First come a few questions, then a summary. Nothing is changed until you say yes"
+    say "to the summary. Enter takes what is in [brackets]. Ctrl+C stops."
+    STOP_TEXT="Nothing was changed, and your answers were not kept."
+    drop_typed_ahead
+  fi
+  q_hostname
+  q_certificate
+  q_data
+  q_password
+  q_libreoffice
+  go_ahead
+}
+
 # --- install ----------------------------------------------------------------------------
 
+# Files of an earlier try that no stack uses (detection found none): kept, but
+# not used, since copied example values would win over the answers.
+set_aside_leftovers() {
+  [ -f "$ENV_FILE" ] || [ -f "$KEY_FILE" ] || return 0
+  new_config_backup install
+  if [ -f "$ENV_FILE" ]; then
+    cp -p "$ENV_FILE" "$SAVED/env"
+    warn "the existing .env was saved as $SAVED/env; a new one replaces it"
+  fi
+  if [ -f "$KEY_FILE" ]; then
+    mv "$KEY_FILE" "$SAVED/admin_api_key"
+    warn "the existing .admin_api_key is now $SAVED/admin_api_key; a new one replaces it"
+  fi
+}
+
 do_install() {  # [resume]
-  local cert='' key='' pw='' lo resuming=0
+  local resuming=0
   [ "${1:-}" != resume ] || resuming=1
   if [ "$resuming" -eq 1 ]; then
     load_state_answers
     say "Carrying on with the install that stopped before it finished ($HOST)."
+    preflight "$DATA_DIR" "$HOST" 0
+    [ -s "$KEY_FILE" ] || q_password
+    [ -s "$CERT_FILE" ] && [ -s "$CERT_KEY" ] || KEEP_CERT=0
   else
     say "This installs MindRouter on this host."
-    ! interactive || say "Press Enter to accept a [default]."
-    say ""
-    HOST=$(ask HOSTNAME "Public hostname" "$(default_hostname)")
-    valid_hostname "$HOST" || die "$EXIT_USAGE" "'$HOST' is not a usable public hostname (a full DNS name or an IPv4 address; not localhost or an example.* domain)"
-    cert=$(abspath "$(ask TLS_CERT "TLS certificate (full-chain PEM file; blank = self-signed, for testing)" "")")
-    [ -z "$cert" ] || key=$(abspath "$(ask TLS_KEY "Its private key" "")")
-    check_certificate "$cert" "$key"
-    DATA_DIR=$(ask DATA_DIR "Data directory (databases, files, logs, backups)" "$DEFAULT_DATA_DIR")
-    DATA_DIR=${DATA_DIR%/}
-    case "$DATA_DIR" in /?*) ;; *) die "$EXIT_USAGE" "the data directory must be an absolute path" ;; esac
-    # It goes into .env, where that would start a comment.
-    case "$DATA_DIR" in *[[:space:]]#*) die "$EXIT_USAGE" "the data directory must not contain ' #'" ;; esac
-    case "$DATA_DIR/" in "$REPO_DIR"/*) die "$EXIT_USAGE" "keep the data directory outside the checkout, so git cannot touch it" ;; esac
-  fi
-  if [ ! -s "$KEY_FILE" ]; then
-    pw=$(ask_secret ADMIN_PASSWORD "Admin password (blank = generate one)")
-    if [ -z "$pw" ]; then pw=$(gen_password); ADMIN_PASSWORD_GENERATED=1
-    elif [ ${#pw} -lt 12 ]; then die "$EXIT_USAGE" "the admin password must have at least 12 characters"; fi
-    ADMIN_PASSWORD=$pw
-  fi
-  if [ "$resuming" -eq 0 ]; then
-    if ! answer LIBREOFFICE >/dev/null && interactive; then
-      say ""
-      say "LibreOffice lets the OCR endpoints read Office documents (DOCX, PPTX, XLSX,"
-      say "DOC, PPT, XLS) by laying them out into pages. Without it the image is much"
-      say "smaller, and Office uploads are refused with a request for a PDF."
-    fi
-    lo=$(ask LIBREOFFICE "Include LibreOffice? (yes/no)" yes)
-    if is_yes "$lo"; then LIBREOFFICE=true; else LIBREOFFICE=false; fi
+    preflight "" "" 0
+    ask_everything
     PROJECT=$(default_project)
+    STOP_TEXT="Nothing is installed yet, and your answers were not kept."
+    say ""
+    set_aside_leftovers
   fi
-
-  preflight "$DATA_DIR" "$HOST" 0
-
-  say ""
-  if [ "$resuming" -eq 0 ] && [ -f "$ENV_FILE" ]; then
-    # A .env no stack has used (detection found none): kept, not merged, since
-    # copied example values would win over the answers.
-    local saved
-    saved="$CONFIG_BACKUPS/$(date '+%Y%m%d-%H%M%S')-install"
-    mkdir -p "$CONFIG_BACKUPS" && chmod 700 "$CONFIG_BACKUPS"
-    mkdir -m 700 "$saved"
-    cp -p "$ENV_FILE" "$saved/env"
-    warn "the existing .env was saved as $saved/env; a new one replaces it"
-  fi
+  # Before .env: a run that stops here leaves nothing that the next one would
+  # take for an install.
+  if [ "$KEEP_CERT" -eq 0 ]; then install_certificate; else ok "the certificate in nginx/ssl stays"; fi
   printf 'Writing .env... ' >&3
   OLD_KEYS=
   [ "$resuming" -eq 0 ] || load_existing   # keeps the passwords the databases were created with
   resolve_settings
-  write_env
-  say "done"
-  if [ "$resuming" -eq 0 ] || [ ! -s "$SSL_DIR/fullchain.crt" ] || [ ! -s "$SSL_DIR/server.key" ]; then
-    install_certificate "$cert" "$key"
-  fi
   RESUME=install
+  trap '' INT TERM HUP   # .env without .install-state would look like an install made by hand
+  write_env
   write_state install "$(repo_version)"
+  trap stopped INT TERM HUP
+  say "done"
   run_step "Creating the data directories under $DATA_DIR" as_root mkdir -p \
     "$DATA_DIR/artifacts" "$DATA_DIR/chat_files" "$DATA_DIR/video" "$DATA_DIR/mesh" "$DATA_DIR/logs" \
     "$DATA_DIR/mariadb" "$DATA_DIR/archive-db"
@@ -1303,14 +1592,10 @@ $COMPOSE_NAME, so it leaves this install alone. Nothing was changed." ;;
   local url art
   url=$(unquote "$(getv MRO APP_BASE_URL)")
   HOST=${url#https://}; HOST=${HOST#http://}; HOST=${HOST%%/*}; HOST=${HOST%%:*}
-  valid_hostname "$HOST" || HOST=$(ask HOSTNAME "Public hostname" "$(default_hostname)")
-  valid_hostname "$HOST" || die "$EXIT_USAGE" "'$HOST' is not a usable public hostname"
+  valid_hostname "$HOST" || { HOST=; q_hostname; }
   if ! hasv MRO INSTALL_LIBREOFFICE || is_yes "$(unquote "$(getv MRO INSTALL_LIBREOFFICE)")"; then LIBREOFFICE=true; else LIBREOFFICE=false; fi
   [ -s "$SSL_DIR/fullchain.crt" ] && [ -s "$SSL_DIR/server.key" ] || die "$EXIT_REFUSED" "no certificate in nginx/ssl/ (fullchain.crt and server.key)"
-  local issuer subject
-  issuer=$(openssl x509 -in "$SSL_DIR/fullchain.crt" -noout -issuer 2>/dev/null | sed 's/^issuer=//')
-  subject=$(openssl x509 -in "$SSL_DIR/fullchain.crt" -noout -subject 2>/dev/null | sed 's/^subject=//')
-  if [ -n "$issuer" ] && [ "$issuer" = "$subject" ]; then CERT_KIND=self-signed; else CERT_KIND=provided; fi
+  CERT_KIND=$(cert_kind "$CERT_FILE")
   art=$(unquote "$(getv MRO ARTIFACT_HOST_PATH)")
   DATA_DIR=$(dirname "${art:-/opt/mindrouter/artifacts}")
 
@@ -1363,10 +1648,9 @@ Fix .env first (deploy/DEPLOYMENT.md, \"Upgrading an install from before 2.9.124
   confirm "Take over this install?" || die "$EXIT_REFUSED" "not taken over. Nothing was changed. (Non-interactive: pass --yes.)"
 
   # Back up the settings files, then write the merged .env.
-  local cfg
-  cfg="$CONFIG_BACKUPS/$(date '+%Y%m%d-%H%M%S')-adopt"
-  mkdir -p "$CONFIG_BACKUPS" && chmod 700 "$CONFIG_BACKUPS"
-  mkdir -m 700 "$cfg"
+  STOP_TEXT=$CARRY_ON
+  new_config_backup adopt
+  local cfg=$SAVED
   [ ! -f "$ENV_FILE" ] || cp -p "$ENV_FILE" "$cfg/env"
   [ ! -f "$LEGACY_ENV_FILE" ] || cp -p "$LEGACY_ENV_FILE" "$cfg/env.prod"
   ok "settings files backed up to $cfg"
@@ -1481,6 +1765,7 @@ do_upgrade() {
 }
 
 continue_upgrade() {
+  STOP_TEXT=$CARRY_ON
   load_state_answers
   RESUME=upgrade
   RESUME_COMMIT=$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true)
@@ -1493,6 +1778,7 @@ continue_upgrade() {
 
 # Carries on with a run that stopped before it finished (the state says which).
 resume_run() {
+  STOP_TEXT=$CARRY_ON
   local what
   what=$(state_get RESUME)
   FROM_VERSION=$(state_get RESUME_FROM)
@@ -1537,27 +1823,21 @@ apply_upgrade() {  # mode
 
 do_reconfigure() {
   load_state_answers
-  local cert='' key='' lo old_lo=$LIBREOFFICE new_host
-  say "Reconfigure: press Enter to keep the current value."
-  new_host=$(ask HOSTNAME "Public hostname" "$HOST")
-  valid_hostname "$new_host" || die "$EXIT_USAGE" "'$new_host' is not a usable public hostname"
-  cert=$(abspath "$(ask TLS_CERT "New TLS certificate (blank = keep the current one$([ "$new_host" = "$HOST" ] || [ "$CERT_KIND" != self-signed ] || echo '; a new self-signed one is made for the new name'))" "")")
-  [ -z "$cert" ] || key=$(abspath "$(ask TLS_KEY "Its private key" "")")
-  check_certificate "$cert" "$key"
-  lo=$(ask LIBREOFFICE "Include LibreOffice? (yes/no)" "$([ "$LIBREOFFICE" = true ] && echo yes || echo no)")
-  if is_yes "$lo"; then LIBREOFFICE=true; else LIBREOFFICE=false; fi
-  preflight "$DATA_DIR" "$new_host" 0
+  local old_host=$HOST old_lo=$LIBREOFFICE
+  say "This changes the hostname, the certificate or LibreOffice."
+  preflight "$DATA_DIR" "" 0
+  ! interactive || { say ""; say "Enter keeps what is in [brackets]. Ctrl+C stops."; drop_typed_ahead; }
+  q_hostname
+  q_certificate
+  q_libreoffice
   say ""
-  if [ "$new_host" != "$HOST" ]; then
-    HOST=$new_host
+  if [ "$HOST" != "$old_host" ]; then
     env_set "$ENV_FILE" APP_BASE_URL "$(derive url)"
     env_set "$ENV_FILE" CORS_ORIGINS "$(derive cors)"
     env_set "$ENV_FILE" AZURE_AD_REDIRECT_URI "$(derive azure_redirect)"
     ok "hostname set to $HOST (update single sign-on redirect URIs at your identity provider, if you use it)"
-    if [ -z "$cert" ] && [ "$CERT_KIND" = self-signed ]; then install_certificate "" ""; fi
-    if [ -z "$cert" ] && [ "$CERT_KIND" != self-signed ]; then warn "the current certificate may not name $HOST; give a new one with --reconfigure"; fi
   fi
-  [ -z "$cert" ] || install_certificate "$cert" "$key"
+  [ "$KEEP_CERT" -eq 1 ] || install_certificate
   env_set "$ENV_FILE" INSTALL_LIBREOFFICE "$LIBREOFFICE"
   [ "$LIBREOFFICE" = "$old_lo" ] || build_app
   check_config
@@ -1607,6 +1887,11 @@ show_banner() {
 
 main() {
   parse_args "$@"
+  # Programs started from here do not need to get the secret answers.
+  local name
+  for name in $(compgen -v MR_INSTALL_ || true); do
+    case "$name" in *_PASSWORD|*_SECRET) export -n "${name?}" ;; esac
+  done
   # Checked here because answer() runs in subshells, where stopping ends only
   # those. Not in the middle of an upgrade, which an older release may have
   # started with a file that is gone by now.
@@ -1619,7 +1904,8 @@ main() {
   fi
   (umask 077 && : >>"$LOG_FILE_PATH")
   log "=== install.sh $(repo_version) $*"
-  trap 'printf "\nInterrupted. Run ./install.sh again to carry on; details in %s\n" "$LOG_FILE_PATH" >&2; exit 130' INT TERM
+  trap stopped INT TERM HUP
+  trap at_exit EXIT
   command -v docker >/dev/null 2>&1 && pick_docker || true
 
   if [ "$UPGRADE_CONTINUE" -eq 1 ]; then

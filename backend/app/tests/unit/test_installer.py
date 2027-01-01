@@ -353,6 +353,8 @@ def test_an_answers_file_that_cannot_be_read_stops_the_run(host, kind, args):
     ({"MR_INSTALL_ADMIN_PASSWORD": "correct horse #1 battery"}, "put the value in quotes"),
     ({"MR_INSTALL_ADMIN_PASSWORD": '"correct"horse #1 battery"'}, "put the value in quotes"),
     ({"MR_INSTALL_DATA_DIR": '"/srv/data #2"'}, "must not contain ' #'"),
+    ({"MR_INSTALL_DATA_DIR": "/srv/data:fast"}, "must not contain"),
+    ({"MR_INSTALL_LIBREOFFICE": "maybe"}, "MR_INSTALL_LIBREOFFICE: Please type yes or no"),
     ({"MR_INSTALL_TLS_CERT": "/nowhere/site.crt", "MR_INSTALL_TLS_KEY": "/nowhere/site.key"}, "cannot read the certificate"),
 ])
 def test_bad_answers_stop_before_anything_is_written(host, answers, message):
@@ -380,6 +382,38 @@ def test_an_unused_env_is_saved_before_a_fresh_install(host):
     assert "AZURE_AD_CLIENT_ID=my-app-id" in (saved / "env").read_text()
     assert "saved as" in result.stdout
     assert re.fullmatch(r"[0-9a-f]{64}", host.env_values()["REDIS_PASSWORD"])
+
+
+def test_the_key_of_an_earlier_install_is_set_aside(host):
+    """It does not belong to the new, empty database; taken for the new one, it
+    would leave the install without an admin."""
+    (host.repo / ".admin_api_key").write_text("mr2_of_an_earlier_install\n")
+    host.install()
+    saved = next((host.repo / ".install-backups").glob("*-install"))
+    assert (saved / "admin_api_key").read_text() == "mr2_of_an_earlier_install\n"
+    assert (host.repo / ".admin_api_key").read_text().strip() == host.state["admin_key"]
+
+
+def test_a_database_in_the_data_directory_is_refused(host):
+    """It was made with other passwords, so the new install could not open it."""
+    (host.data / "archive-db").mkdir(parents=True)
+    (host.data / "mariadb").mkdir()
+    host.install()
+    shutil.rmtree(host.repo / "nginx/ssl")
+    for name in (".env", ".install-state"):
+        (host.repo / name).unlink()
+    host.state["containers"] = {}
+    host.save()
+    (host.data / "mariadb/ibdata1").write_text("a database")
+    result = host.run()
+    assert result.returncode == 2 and f"{host.data}/mariadb is not empty" in result.stderr
+    assert not (host.repo / ".env").exists() and not (host.repo / "nginx/ssl").exists()
+
+
+def test_a_secret_answer_from_the_environment_goes_no_further(host):
+    """The stand-in for docker refuses to run with a secret answer around."""
+    host.install(env={"MR_INSTALL_ADMIN_PASSWORD": "correct horse battery"})
+    assert host.state["admin_password"] == "correct horse battery"
 
 
 def test_an_ip_address_host_gets_an_ip_certificate(host):
@@ -581,6 +615,15 @@ def test_a_failure_after_the_admin_exists_does_not_make_a_second(host):
     host.install()
     admins = [c for c in host.compose_calls() if "bootstrap admin" in c]
     assert len(admins) == 1
+
+
+def test_a_failure_with_json_says_that_the_password_was_not_shown(host):
+    host.state["fail"] = {"up_all": 1}
+    host.save()
+    result = host.run("--json")
+    assert result.returncode == 1 and result.stdout == ""
+    assert "The password made for admin was not shown." in result.stderr
+    assert host.state["admin_password"] not in result.stderr
 
 
 def test_configuration_problems_stop_before_the_databases_start(host):
