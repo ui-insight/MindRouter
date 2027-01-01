@@ -747,6 +747,12 @@ def test_a_key_that_does_not_match_the_certificate_is_refused(host):
     host.install()
 
 
+def test_an_upgrade_under_way_does_not_stop_for_a_missing_answers_file(host):
+    """An older release hands its --answers on to this one."""
+    result = _shell(host, "continue_upgrade() { echo went on; }; main --upgrade-continue --answers /nowhere/answers.env")
+    assert result.stdout.strip() == "went on", result.stderr
+
+
 @pytest.mark.parametrize("kind", ["missing", "directory"])
 @pytest.mark.parametrize("args", [(), ("--reconfigure",)])
 def test_an_answers_file_that_cannot_be_read_stops_the_run(host, kind, args):

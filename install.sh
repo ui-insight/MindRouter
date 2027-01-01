@@ -1607,8 +1607,10 @@ show_banner() {
 
 main() {
   parse_args "$@"
-  # Checked here because answer() runs in subshells, where stopping ends only those.
-  [ -z "$ANSWERS_FILE" ] || { [ -f "$ANSWERS_FILE" ] && [ -r "$ANSWERS_FILE" ]; } \
+  # Checked here because answer() runs in subshells, where stopping ends only
+  # those. Not in the middle of an upgrade, which an older release may have
+  # started with a file that is gone by now.
+  [ -z "$ANSWERS_FILE" ] || [ "$UPGRADE_CONTINUE" -eq 1 ] || { [ -f "$ANSWERS_FILE" ] && [ -r "$ANSWERS_FILE" ]; } \
     || die "$EXIT_USAGE" "cannot read the answers file $ANSWERS_FILE (it must be an ordinary file)"
   cd "$REPO_DIR"
   [ -f "$EXAMPLE_FILE" ] && [ -f "$REPO_DIR/$COMPOSE_NAME" ] || die "$EXIT_USAGE" "run this from a MindRouter checkout"

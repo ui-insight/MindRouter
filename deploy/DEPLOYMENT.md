@@ -793,7 +793,7 @@ docker compose -f docker-compose.prod.yml exec mariadb sh -c \
 **Only if you first installed with `./install.sh --answers` (2.9.128 to 2.9.151) and a copy of the sample answers file from the guide:** set a new password for `admin`. The sample had a comment behind the password, and the installer took it as part of the password. If you had left the password empty, the comment is the password, and everybody can read it in the guide. If you had entered one, it does not log in, because the comment is attached to it.
 
 - **Set the new password** on the gateway host with the admin API key; no login is needed. The command is in [docs/installer.md, Secrets](../docs/installer.md#secrets).
-- **Look for logins that were not yours** under Admin → Admin Audit (`auth.login_success`). A new password does not end a session that is open already; a session lasts up to 7 days. If there are any, also check the users, the admins and the API keys.
+- **Look for logins that were not yours** under Admin → Admin Audit (`auth.login_success`). If there are any, also check the users, the admins and the API keys. A new password does not end a session that is open already (it lasts up to 7 days); a new `SECRET_KEY` in `.env`, then `docker compose up -d`, signs everybody out.
 
 Comments in the answers file are now read as comments. A wrong certificate path, an answers file that cannot be read, and a data directory with ` #` in it now stop the installer before it writes anything.
 
