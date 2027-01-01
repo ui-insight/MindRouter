@@ -127,8 +127,9 @@ with the highest limits at the top.
 Administrator and auditor rights are never given or taken away by a rule. A rule
 cannot point to such a group, a group with rules cannot get these rights, and
 nobody is moved out of one. A group into which a rule has put people cannot get
-them either, also after the rule is deleted. Use separate groups for
-administrators and auditors.
+them either, also after the rule is deleted, unless an administrator had chosen
+the group for each of these people, too. Use separate groups for administrators
+and auditors.
 
 > **Use only Entra groups whose members are controlled by administrators.**
 > Whoever can join the group, or owns it, can give out the limits of the

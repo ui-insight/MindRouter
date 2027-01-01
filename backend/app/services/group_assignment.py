@@ -339,7 +339,7 @@ class PreviewRow:
         return self.then is not None and (self.now is None or self.then.id != self.now.id)
 
 
-def changed_since(user: User, group_set_at: datetime) -> bool:
+def changed_since(user: User, group_set_at: Optional[datetime]) -> bool:
     """Was the person's group decided anew after a client read it?"""
     return _utc(user.group_set_at) != _utc(group_set_at)
 

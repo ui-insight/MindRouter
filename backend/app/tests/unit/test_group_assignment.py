@@ -487,6 +487,29 @@ async def test_an_app_never_moves_anyone(db, entra_ready):
     assert (await sign_in(db)).group.name == "vip"
 
 
+async def test_an_app_gives_no_new_account_administrator_rights(db, entra_ready):
+    """The page says such people cannot sign in: that holds for an app's new accounts, too."""
+    profile = {"id": OID, "mail": "p@example.edu", "displayName": "P"}
+    other = await crud.get_group_by_name(db, "other")
+    for mode in ("both", "entra"):
+        other.is_admin = False
+        await switch(db, mode)
+        other.is_admin = True
+        await db.commit()
+        for direct in (False, True):
+            assert await azure_auth.find_or_create_azure_user(db, profile, direct=direct) is None, (mode, direct)
+    await switch(db, "mindrouter")
+    assert (await sign_in(db, title=None, direct=False)).group.name == "other", "as before"
+
+
+@pytest.mark.parametrize("mode, group", [("both", "staff"), ("entra", "other")])
+async def test_an_app_creates_accounts_as_if_entra_had_not_answered(db, entra_ready, mode, group):
+    await switch(db, mode)
+    user = await sign_in(db, direct=False, title="Staff scientist")
+    assert (user.group.name, user.directory_checked_at) == (group, None)
+    assert (await sign_in(db, {FACULTY_KEY})).group.name == "faculty", "the first sign-in in person decides"
+
+
 async def test_an_account_an_app_created_is_settled_at_the_first_sign_in(db, entra_ready):
     user = await sign_in(db, direct=False, title=None)
     user.group_classified = False

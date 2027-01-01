@@ -199,13 +199,25 @@ async def test_choosing_and_releasing_a_group_through_the_api(world):
     assert user.pinned_group_id == user.group_id == staff
 
     # Read, then decided anew, then everything sent back: that undoes nothing.
-    read = (await w.client.get("/api/admin/users?search=p@example.edu")).json()["users"][0]
-    service.choose(user, await group_id(w, "vip"))
+    # After the upgrade nobody has a time yet (None), and the group an
+    # administrator chose in between can be the one the person was in.
+    for set_at in (user.group_set_at, None):
+        for chosen in ("vip", "staff"):
+            user.group_id, user.pinned_group_id = staff, None
+            user.group_set_by, user.group_set_at = None, set_at
+            await w.db.commit()
+            read = (await w.client.get("/api/admin/users?search=p@example.edu")).json()["users"][0]
+            service.choose(user, await group_id(w, chosen))
+            await w.db.commit()
+            stale = await w.client.patch(url, json={**read, "full_name": "Stale"})
+            assert stale.status_code == 409 and "changed since you read it" in stale.json()["detail"], (set_at, chosen)
+            await w.db.refresh(user)
+            assert user.pinned_group_id == user.group_id == await group_id(w, chosen) and user.full_name == "Changed"
+    # A fresh copy with another group is a choice, with or without a time.
+    user.group_set_at = None
     await w.db.commit()
-    stale = await w.client.patch(url, json={**read, "pinned_group_id": user.pinned_group_id, "full_name": "Stale"})
-    assert stale.status_code == 409 and "changed since you read it" in stale.json()["detail"]
-    await w.db.refresh(user)
-    assert user.group_id == await group_id(w, "vip") and user.full_name == "Changed"
+    read = (await w.client.get("/api/admin/users?search=p@example.edu")).json()["users"][0]
+    assert (await w.client.patch(url, json={**read, "group_id": await group_id(w, "vip")})).status_code == 200
 
     assert (await w.client.patch(url, json={"pinned_group_id": 3})).status_code == 400
     assert (await w.client.patch(url, json={"pinned_group_id": None, "group_id": 3})).status_code == 400

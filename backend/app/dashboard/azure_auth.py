@@ -431,8 +431,9 @@ async def find_or_create_azure_user(db: AsyncSession, profile: dict, direct: boo
             user = candidate
 
     # Who decides about the group. A registered app creating or refreshing an
-    # account is not the person signing in, so Entra's rules are left aside.
-    assignment = await group_assignment.load(db) if direct else Assignment()
+    # account is not the person signing in: Entra is not asked, and a new
+    # account gets its group as if Entra had not answered.
+    assignment = await group_assignment.load(db)
     matches = profile.get("directoryMatches") if direct and assignment.asks_entra else None
     asked = profile.get("directoryAsked")
     if asked is not None and not {r.key for r in assignment.rules} <= set(asked):

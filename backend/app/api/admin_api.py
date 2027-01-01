@@ -2054,9 +2054,15 @@ async def update_user(
         )
     await group_assignment.lock(db, user)
 
+    # null counts too: nobody has a time yet right after the upgrade.
+    as_read = "group_set_at" in updates
     read_at = updates.pop("group_set_at", None)
     if (
-        read_at is not None and updates.get("group_id") not in (None, user.group_id)
+        as_read and updates.get("group_id") is not None
+        and (
+            updates["group_id"] != user.group_id
+            or updates.get("pinned_group_id", user.pinned_group_id) != user.pinned_group_id
+        )
         and group_assignment.changed_since(user, read_at)
     ):
         raise HTTPException(
