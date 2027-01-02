@@ -42,7 +42,8 @@ from typing import Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.auth import require_scope
@@ -74,6 +75,13 @@ MAX_LIVE_KEYS_PER_APP_USER = 10
 # deliberate CPU work. Recovering a lost key cache is a rare event; retrying a
 # minute later is not a hardship.
 MIN_FORCED_ROTATE_INTERVAL_SECONDS = 60
+
+# How often a session may start when others of the same person get in its way.
+# The second attempt waits for them, so more are hardly ever needed.
+MAX_PROVISION_ATTEMPTS = 4
+
+# MariaDB: the row changed since this transaction began; deadlock.
+_RETRYABLE_ERRORS = {1020, 1213}
 
 
 def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
@@ -174,18 +182,7 @@ async def create_app_session(
             detail="The supplied identity token was not accepted",
         )
 
-    try:
-        user, created = await _provision_user(db, identity)
-    except IntegrityError:
-        # users.username and users.email are both UNIQUE, and provisioning is a
-        # read-then-insert with no lock. Prod runs two uvicorn workers, so a
-        # user opening the app in two tabs at once can have both processes
-        # decide the account does not exist. Whoever loses retries and finds
-        # the row the winner committed. An app fires these far more readily
-        # than a human clicking a login link.
-        await db.rollback()
-        logger.info("app_session_provision_raced", app_id=app.id, oid=identity.oid)
-        user, created = await _provision_user(db, identity)
+    user, created = await _provision_in_turn(db, slug, identity)
 
     if user is None:
         # find_or_create refuses when the email is already bound to another
@@ -247,6 +244,57 @@ async def create_app_session(
         username=user.username,
         key_prefix=key_row.key_prefix,
     )
+
+
+async def _provision_in_turn(
+    db: AsyncSession, slug: str, identity
+) -> Tuple[Optional[User], bool]:
+    """``_provision_user``, for sessions of one person that start together.
+
+    users.username and users.email are both UNIQUE, and provisioning is a
+    read-then-write with no lock. Somebody who opens the app in two tabs can
+    have two requests, often in two workers, which both decide that the account
+    does not exist. An app fires these far more readily than a human clicking a
+    login link. An existing account is written to as well, and newer MariaDB
+    refuses that when another request changed it in the meantime. Whoever loses
+    starts over here, and then finds what the other request wrote.
+    """
+    attempt = 1
+    while True:
+        try:
+            return await _provision_user(db, identity)
+        except IntegrityError:
+            # Another request created the account first.
+            if attempt == MAX_PROVISION_ATTEMPTS:
+                raise
+        except OperationalError as e:
+            # It changed the account meanwhile, or the two blocked each other.
+            code = e.orig.args[0] if e.orig is not None and e.orig.args else None
+            if attempt == MAX_PROVISION_ATTEMPTS or code not in _RETRYABLE_ERRORS:
+                raise
+        # Start over, so that _provision_user finds what the other one wrote.
+        await db.rollback()
+        # The lock comes first in the new transaction: it waits for the other
+        # request, and everything after it sees what that one committed.
+        locked = await db.execute(
+            select(User.id).where(User.azure_oid == identity.oid).with_for_update()
+        )
+        if locked.first() is None:
+            # No account has this oid yet. MariaDB then locks the gap where it
+            # would go, which blocks whoever is about to write it there.
+            await db.rollback()
+        # A rollback also expires what was loaded before it, so the app has to
+        # be read again. It may have been disabled while this request waited.
+        app = await crud.get_app_by_slug(db, slug)
+        if app is None or app.status != "active":
+            raise HTTPException(status_code=404, detail="Unknown application")
+        logger.info(
+            "app_session_provision_raced",
+            app_id=app.id,
+            oid=identity.oid,
+            attempt=attempt,
+        )
+        attempt += 1
 
 
 async def _provision_user(db: AsyncSession, identity) -> Tuple[Optional[User], bool]:
